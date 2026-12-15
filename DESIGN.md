@@ -1,7 +1,7 @@
 ---
 version: alpha
-name: Aurora Glass Shell
-description: One big frosted-glass app shell floating over dark-navy aurora blobs; left glass sidebar, icon KPI cards with honest percentages, glowing multi-line charts, donut and bar statistics — all from real DB data.
+name: Aurora Glass, human type (v6)
+description: The v4 Aurora Glass Shell restored at the user request (2026-12-16, the dry solid v5 surface was rejected) with the v5 human touches kept where they do not fight the glass: bundled IBM Plex Sans/Mono instead of a generic AI font, and plain sentence-case copy. One big frosted-glass shell over dark-navy aurora blobs; glass sidebar, icon KPI cards with honest percentages, glowing charts, donut and bars, all from real DB data.
 # Source v3: user reference image 2026-12-16 (glass shell, sidebar, KPI
 # icon tiles, multi-line chart, donut, bars) + old-dashboard screenshot. All color/size values below are APPROXIMATE, read from that image
 # at the user's explicit request for this look; they are not measured from
@@ -29,27 +29,27 @@ colors:
   red-deep: "#f43f5e"
 typography:
   display:
-    fontFamily: '"Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif'
+    fontFamily: '"IBM Plex Sans", "Segoe UI", system-ui, sans-serif'
     fontSize: 2.35rem
     fontWeight: 800
     lineHeight: 1.12
     letterSpacing: -0.02em
   heading:
-    fontFamily: '"Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif'
+    fontFamily: '"IBM Plex Sans", "Segoe UI", system-ui, sans-serif'
     fontSize: 1.22rem
     fontWeight: 750
     lineHeight: 1.25
   body-md:
-    fontFamily: '"Segoe UI", system-ui, Tahoma, sans-serif'
+    fontFamily: '"IBM Plex Sans", "Segoe UI", system-ui, Tahoma, sans-serif'
     fontSize: 0.95rem
     lineHeight: 1.55
   label-caps:
-    fontFamily: '"Segoe UI", system-ui, sans-serif'
+    fontFamily: '"IBM Plex Sans", "Segoe UI", system-ui, sans-serif'
     fontSize: 0.72rem
     fontWeight: 700
     letterSpacing: 0.09em
   data-mono:
-    fontFamily: 'Consolas, "Cascadia Mono", ui-monospace, "SF Mono", monospace'
+    fontFamily: '"IBM Plex Mono", Consolas, ui-monospace, "SF Mono", monospace'
     fontSize: 0.84rem
     lineHeight: 1.5
 rounded:
@@ -145,7 +145,7 @@ reduced motion gets the same glass, perfectly still.
 
 ## Typography
 
-Local system stacks only (offline + CSP: no external fonts). Display stack
+IBM Plex Sans/Mono are bundled locally as woff2 in static/fonts (SIL OFL 1.1, LICENSE.txt beside them); no CDN, CSP-safe. Segoe UI/system fallbacks only. Display stack
 for the hero title and panel headings; body stack for prose and labels;
 monospace for all telemetry and table data. KPI numbers use the display stack
 at ~2.1rem/800 with tabular figures where available.
@@ -195,7 +195,7 @@ chart panel (inline SVG from real event buckets).
 - Do derive every status pill and number from real queried data.
 - Do keep monospace for telemetry and small-caps labels above big numbers.
 - Do respect `prefers-reduced-motion` and visible focus rings.
-- Don't use flat opaque panels, external fonts, or CDN assets.
+- Don't use flat opaque panels (tried in v5, rejected by the user), CDN assets, or Inter/Roboto/Poppins.
 - Don't use purple-on-white or any light theme; this system is dark glass.
 - Don't invent status values (no fake "UNDER ATTACK" without real incidents).
 - Don't hard-code colors/radii/spacing outside these tokens.
@@ -225,5 +225,51 @@ Catmull-Rom paths, shared axis, adaptive window always labelled.
 
 Do: keep glass translucent enough that aurora blobs show through; keep
 text near-white; respect prefers-reduced-motion; collapse sidebar to a
-top bar on mobile. Don't: opaque panels, external fonts/CDN, emoji icons
+top bar on mobile. Don't: opaque panels, CDN assets, generic AI fonts (Inter etc.), emoji icons
 (inline SVG only), decorative numbers without a definition.
+
+## SOC Overview (v4, 2026-12-16)
+
+Competitor-informed density inside the same Aurora Glass Shell (research in
+`docs/COMPETITOR_NOTES.md`: Wazuh, Elastic Security, Splunk ES, Microsoft
+Sentinel, Graylog, Datadog Cloud SIEM, CrowdStrike Falcon, Security Onion).
+The Live page is now a working SOC overview, sectioned as: control bar
+(time window 15m/1h/24h/all that really filters every statistic,
+auto-refresh polling `/api/stats` with live/paused indicator, quick-filter
+chips) → critical ticker → KPI row → Security posture (overall risk gauge
+with documented formula, severity donut, incident-operations funnel +
+aging) → velocity + stacked severity trend → Threat picture (MITRE ATT&CK
+tactic heatmap of techniques *observed* in incidents, top IPs/users/
+targets, entity risk, authentication panel, detector hits) → Data &
+pipeline (database activity, events by type, ingest health, weekday×hour
+heatmap, events stream, target health).
+
+Rules unchanged and binding: every number from real DB rows in the selected
+window, labelled with its definition; synthetic labelled; honest empty
+states; no GeoIP/countries, no MITRE "coverage" claim, no MTTR without a
+closed-at timestamp, no invented deltas. Dynamic widths/intensities are
+SVG attributes or intensity classes (CSP `style-src 'self'`); auto-refresh
+is an external JS file. Heatmap/MITRE intensity uses the existing signal
+colors (teal→blue→violet→amber→red) as levels 0–4.
+
+
+## v6 note — glass restored, human type (2026-12-16)
+
+The user rejected the v5 "Quiet SOC" solid surface ("keep the previous
+glass shape, it is better") and asked for the v4 glass back. v6 therefore
+restores the v4 visual layer exactly — transparent frosted shell and
+panels, aurora blobs, glass sidebar, glowing accents, KPI icon tiles,
+pill nav, rounded panels, chart glow — and keeps only the v5 changes
+that do not fight the glass:
+
+- **Type:** IBM Plex Sans (400–700) + IBM Plex Mono (400–600), bundled
+  woff2, tabular numbers, mono for timestamps/IPs/event types/IDs.
+- **Copy:** plain human wording, sentence case ("Overview", "Critical,
+  still open:", "What happened", "Recent events"), factual microcopy,
+  no marketing hero line. Disposition values stay uppercase (stored data).
+- **Restraint inside the glass:** axis labels stay on the event-rate
+  chart, section headings are sentence case, severity colour stays
+  functional. Everything else is glass again.
+
+Research that informed the kept parts: docs/HUMAN_DESIGN_NOTES.md.
+Competitor widget research: docs/COMPETITOR_NOTES.md.
