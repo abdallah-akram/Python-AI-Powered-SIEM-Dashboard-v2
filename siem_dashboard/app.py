@@ -354,8 +354,31 @@ def create_app(config=None):
         }
         recent = c.execute(
             'SELECT * FROM events ORDER BY id DESC LIMIT 25').fetchall()
+        # Honest chart: events per 10s bucket over the last 5 minutes,
+        # computed from real received_at timestamps (30 buckets).
+        now = datetime.now(timezone.utc)
+        buckets = [0] * 30
+        for row in c.execute(
+                "SELECT received_at FROM events WHERE received_at >= "
+                "datetime('now','-5 minutes')"):
+            try:
+                ts = datetime.fromisoformat(row['received_at'])
+            except (TypeError, ValueError):
+                continue
+            age = (now - ts).total_seconds()
+            idx = 29 - int(age // 10)
+            if 0 <= idx < 30:
+                buckets[idx] += 1
+        peak = max(buckets) if buckets else 0
+        pts = []
+        for i, v in enumerate(buckets):
+            x = round(i * 720 / 29, 1)
+            y = round(168 - (v / peak * 148 if peak else 0), 1)
+            pts.append(f'{x},{y}')
+        chart = {'points': ' '.join(pts), 'peak': peak,
+                 'total_5m': sum(buckets)}
         return render_template('index.html', kpis=kpis, recent=recent,
-                               health=_target_health(c))
+                               health=_target_health(c), chart=chart)
 
     @app.route('/incidents')
     @login_required
