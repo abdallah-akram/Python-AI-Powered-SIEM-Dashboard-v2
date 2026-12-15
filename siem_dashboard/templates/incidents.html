@@ -1,0 +1,24 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card"><h1>Unified Live Incidents</h1>
+<form method="get" class="filters">
+<label>User <input name="username" value="{{ filters.username }}"></label>
+<label>Source IP <input name="source_ip" value="{{ filters.source_ip }}"></label>
+<label>Severity <select name="severity"><option value="">any</option>
+{% for s in ['critical','high','medium','low'] %}<option {% if filters.severity==s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></label>
+<label>Target <select name="target_id"><option value="">any</option>
+{% for t in targets %}<option value="{{ t.id }}" {% if filters.target_id==t.id|string %}selected{% endif %}>{{ t.name }}</option>{% endfor %}</select></label>
+<button type="submit">Filter</button>
+{% if user.role in ('Admin','Analyst') %}<a class="button" href="{{ url_for('export_csv') }}">Export CSV</a>{% endif %}
+</form>
+{% if rows %}<div class="tablewrap"><table>
+<tr><th>ID</th><th>Title</th><th>Method</th><th>Severity</th><th>Risk</th><th>User / IP</th><th>Target</th><th>Disposition</th><th></th></tr>
+{% for r in rows %}<tr><td>INC-{{ r.id }}</td><td>{{ r.title }}{% if r.synthetic %} <span class="tag warn">synthetic fixture</span>{% endif %}</td>
+<td>{{ r.method }}</td><td><span class="tag sev-{{ r.severity }}">{{ r.severity }}</span></td><td>{{ r.risk_score }}</td>
+<td>{{ r.username }} / {{ r.source_ip }}</td><td>{{ r.target_name or '' }}</td><td>{{ r.disposition }}</td>
+<td><a href="{{ url_for('incident_detail', incident_id=r.id) }}">AI Story &amp; Triage</a></td></tr>{% endfor %}
+</table></div>
+<p>Page {{ page }} — {{ total }} incident(s) total.
+{% if page > 1 %}<a href="?page={{ page-1 }}">prev</a>{% endif %}
+{% if page * per_page < total %}<a href="?page={{ page+1 }}">next</a>{% endif %}</p>
+{% else %}<p class="empty">No incidents match. Nothing is being hidden; the list is genuinely empty for this filter.</p>{% endif %}
+</section>{% endblock %}

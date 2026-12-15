@@ -1,0 +1,23 @@
+{% extends 'base.html' %}{% block content %}
+<section class="kpis">
+<div class="kpi"><span>Live events (total)</span><b>{{ kpis.events }}</b></div>
+<div class="kpi"><span>Open incidents</span><b>{{ kpis.open_incidents }}</b></div>
+<div class="kpi"><span>Monitored targets</span><b>{{ kpis.targets }}</b></div>
+<div class="kpi"><span>Dropped / parse errors</span><b>{{ kpis.counters.dropped_events }} / {{ kpis.counters.parse_errors }}</b></div>
+</section>
+<section class="card"><h2>Target connection health</h2>
+{% if health %}<div class="tablewrap"><table>
+<tr><th>Target</th><th>State</th><th>Last event</th><th>Events last minute</th><th>Key last used</th></tr>
+{% for h in health %}<tr><td>{{ h.name }}</td><td><span class="tag">{{ h.state }}</span></td>
+<td>{{ h.last_event or 'never — no log source yet' }}</td><td>{{ h.events_last_min }}</td>
+<td>{{ h.last_used_at or 'never' }}</td></tr>{% endfor %}</table></div>
+{% else %}<p class="empty">No targets registered yet. An Admin can add one under “+ Add Website / Targets”. Registering a target alone sends no telemetry.</p>{% endif %}
+</section>
+<section class="card"><h2>Live Events Stream</h2>
+{% if recent %}<div class="tablewrap"><table>
+<tr><th>Time</th><th>Source IP</th><th>Event</th><th>Status</th><th>User</th><th>Synthetic</th></tr>
+{% for e in recent %}<tr><td>{{ e.ts }}</td><td>{{ e.source_ip }}</td><td>{{ e.event_type }}</td>
+<td>{{ e.http_status or '' }}</td><td>{{ e.username }}</td><td>{{ 'yes' if e.synthetic else 'no' }}</td></tr>{% endfor %}
+</table></div>{% else %}<p class="empty">No events received yet. This is an honest empty state, not “normal traffic”.</p>{% endif %}
+</section>
+{% endblock %}

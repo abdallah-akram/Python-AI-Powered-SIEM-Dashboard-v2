@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}SIEM Dashboard v2{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head><body>
+<header class="top">
+  <div class="brand">Python AI-Powered SIEM — Live Real-Time SOC <span class="tag">Dashboard v2</span>
+  {% if lab_mode %}<span class="tag warn">LAB_MODE</span>{% endif %}</div>
+  {% if user %}
+  <nav>
+    <a href="{{ url_for('index') }}">Live</a>
+    <a href="{{ url_for('incidents') }}">Unified Live Incidents</a>
+    {% if user.role == 'Admin' %}
+    <a href="{{ url_for('targets') }}">+ Add Website / Targets</a>
+    <a href="{{ url_for('audit_log') }}">Audit Log</a>
+    {% if lab_mode %}<a href="{{ url_for('lab') }}">Historical Academic Lab</a>{% endif %}
+    {% endif %}
+    <a href="{{ url_for('change_password') }}">{{ user.username }} ({{ user.role }})</a>
+    <form method="post" action="{{ url_for('logout') }}" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit">Logout</button></form>
+  </nav>{% endif %}
+</header>
+<div class="banner">Authorized monitoring only: monitor websites you own or have written permission to monitor. The system never blocks anything itself — the analyst decides.</div>
+{% with messages = get_flashed_messages() %}{% for m in messages %}
+<div class="flash">{{ m }}</div>{% endfor %}{% endwith %}
+<main>{% block content %}{% endblock %}</main>
+<footer>Live data and historical lab data are kept separate. Historical metrics are synthetic-sample results, never live performance.</footer>
+</body></html>

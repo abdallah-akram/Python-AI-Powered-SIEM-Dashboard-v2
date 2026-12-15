@@ -1,0 +1,7 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card"><h1>Analyst Audit Log</h1>
+{% if rows %}<div class="tablewrap"><table>
+<tr><th>Time</th><th>Actor</th><th>Action</th><th>Detail</th></tr>
+{% for r in rows %}<tr><td>{{ r.created_at }}</td><td>{{ r.actor }}</td><td>{{ r.action }}</td><td>{{ r.detail }}</td></tr>{% endfor %}
+</table></div>{% else %}<p class="empty">No audit entries yet.</p>{% endif %}
+</section>{% endblock %}

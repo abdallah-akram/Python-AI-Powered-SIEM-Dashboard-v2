@@ -1,0 +1,31 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card"><h1>INC-{{ incident.id }} — {{ incident.title }}</h1>
+<p><span class="tag sev-{{ incident.severity }}">{{ incident.severity }}</span>
+<span class="tag">{{ incident.method }}</span>
+{% if incident.synthetic %}<span class="tag warn">synthetic fixture</span>{% endif %}
+Risk {{ incident.risk_score }}/100 · MITRE {{ incident.mitre }} ·
+{{ incident.username }} / {{ incident.source_ip }} · {{ incident.target_name or '' }}</p>
+<p><a href="?lang=en">English</a> · <a href="?lang=ar">العربية</a></p>
+<h2>AI Story</h2><p>{{ explanation.summary }}</p>
+<ul>{% for reason in explanation.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>
+<p>{{ explanation.action }}</p><p class="muted">{{ explanation.guardrail }}</p>
+<h2>Attack Sequence Timeline</h2>
+{% if timeline %}<div class="tablewrap"><table>
+<tr><th>Time</th><th>Event</th><th>User</th><th>Source IP</th><th>Evidence (redacted, untrusted telemetry)</th></tr>
+{% for e in timeline %}<tr><td>{{ e.ts }}</td><td>{{ e.event_type }}</td><td>{{ e.username }}</td>
+<td>{{ e.source_ip }}</td><td><code>{{ e.evidence }}</code></td></tr>{% endfor %}</table></div>
+{% else %}<p class="empty">No linked events.</p>{% endif %}
+<h2>Triage</h2>
+{% if user.role in ('Admin','Analyst') %}
+<form method="post" action="{{ url_for('triage', incident_id=incident.id) }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Disposition <select name="disposition">
+{% for d in ['OPEN','INVESTIGATING','CONTAINED','FALSE_POSITIVE'] %}
+<option {% if incident.disposition==d %}selected{% endif %}>{{ d }}</option>{% endfor %}</select></label>
+<label>Forensic notes <textarea name="notes" rows="3"></textarea></label>
+<button type="submit">Save Triage Decision</button></form>
+<p class="muted">CONTAINED means a human documented a containment action. The SIEM blocked nothing.</p>
+{% else %}<p class="muted">Viewer role is read-only.</p>{% endif %}
+{% if history %}<h3>History</h3><ul>
+{% for h in history %}<li>{{ h.created_at }} — {{ h.analyst }} → {{ h.disposition }}: {{ h.notes }}</li>{% endfor %}</ul>{% endif %}
+</section>{% endblock %}

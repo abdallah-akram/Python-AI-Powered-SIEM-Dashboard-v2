@@ -1,0 +1,20 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card"><h1>Register Owned Website for Live Monitoring</h1>
+<p class="muted">A URL alone cannot see attacks. Registration creates a per-target API key for the ingest contract; the website connector itself is Part B (deferred). Only register sites you own or have written authorization to monitor. There is deliberately no log-path field and no trust flags.</p>
+{% if new_key %}<div class="flash">API key for {{ new_key_for }} (shown once, store it as a secret): <code>{{ new_key }}</code></div>{% endif %}
+<form method="post" action="{{ url_for('create_target') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Website Name <input name="name" required></label>
+<label>Website URL <input name="url" placeholder="https://example.com"></label>
+<button type="submit">Register Target &amp; Generate API Key</button></form>
+<h2>Targets</h2>
+{% if rows %}<div class="tablewrap"><table>
+<tr><th>Name</th><th>URL</th><th>Key ID</th><th>Revoked</th><th>Last used</th><th>Actions</th></tr>
+{% for r in rows %}<tr><td>{{ r.name }}</td><td>{{ r.url }}</td><td><code>{{ r.key_id }}</code></td>
+<td>{{ 'yes' if r.revoked else 'no' }}</td><td>{{ r.last_used_at or 'never' }}</td>
+<td><form method="post" action="{{ url_for('rotate_target', target_id=r.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button>Rotate key</button></form>
+<form method="post" action="{{ url_for('revoke_target', target_id=r.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button>Revoke</button></form></td></tr>{% endfor %}
+</table></div>{% else %}<p class="empty">No targets yet.</p>{% endif %}
+</section>{% endblock %}
