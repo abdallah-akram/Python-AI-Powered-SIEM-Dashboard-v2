@@ -48,6 +48,16 @@ CREATE TABLE IF NOT EXISTS counters(
   name TEXT PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0);
 INSERT OR IGNORE INTO counters(name,value) VALUES
   ('dropped_events',0),('parse_errors',0),('ingested_events',0);
+CREATE TABLE IF NOT EXISTS lab_runs(
+  id INTEGER PRIMARY KEY, action TEXT NOT NULL, actor TEXT NOT NULL,
+  detail TEXT DEFAULT '', created_at TEXT NOT NULL);
+-- Audit log is append-only evidence: block UPDATE/DELETE at the DB layer.
+CREATE TRIGGER IF NOT EXISTS audit_log_no_update
+  BEFORE UPDATE ON audit_log
+  BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_log_no_delete
+  BEFORE DELETE ON audit_log
+  BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 """
 
 

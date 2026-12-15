@@ -20,9 +20,10 @@ from flask import (Flask, Response, abort, flash, g, redirect,
                    render_template, request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import db as dbmod
-from .detection import evaluate_event, explain_incident
+from . import anomaly, db as dbmod, llm_guardrails
+from .detection import evaluate_event
 from .redactor import redact_mapping, redact_text
+from .report import incidents_pdf
 
 ROLES = ('Admin', 'Analyst', 'Viewer')
 MAX_BODY = 64 * 1024
@@ -148,6 +149,9 @@ def create_app(config=None):
                          if p.strip()},
         INGEST_RATE_PER_MIN=int(os.environ.get('SIEM_INGEST_RATE_PER_MIN', '1000')),
         LOGIN_MAX_ATTEMPTS=int(os.environ.get('SIEM_LOGIN_MAX_ATTEMPTS', '5')),
+        MODEL_PATH=os.environ.get('SIEM_MODEL_PATH',
+                                  'models/stat_baseline.json'),
+        RETENTION_DAYS=int(os.environ.get('SIEM_RETENTION_DAYS', '0')),
         MAX_CONTENT_LENGTH=MAX_BODY,
         PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
         SESSION_COOKIE_HTTPONLY=True,
@@ -420,6 +424,9 @@ def create_app(config=None):
             """SELECT t.id,t.name,t.url,t.revoked,t.last_used_at,
                (SELECT MAX(received_at) FROM events e WHERE e.target_id=t.id)
                  AS last_event,
+               (SELECT e.ts FROM events e WHERE e.target_id=t.id
+                 ORDER BY e.received_at DESC, e.id DESC LIMIT 1)
+                 AS last_event_ts,
                (SELECT COUNT(*) FROM events e WHERE e.target_id=t.id
                  AND e.received_at >= datetime('now','-1 minute'))
                  AS events_last_min
@@ -427,11 +434,19 @@ def create_app(config=None):
         health = []
         for r in rows:
             state = 'NO_LOG_SOURCE'
+            lag_s = skew_warning = None
             if r['last_event']:
                 last = _parse_ts(r['last_event'])
                 age = (datetime.now(timezone.utc) - last).total_seconds()
                 state = 'Connected' if age <= 120 else 'LOST'
-            health.append({**dict(r), 'state': state})
+                event_ts = _parse_ts(r['last_event_ts'])
+                if event_ts is not None:
+                    # Ingest lag = received - event time. A large negative
+                    # value means the sender clock is ahead (skew).
+                    lag_s = round((last - event_ts).total_seconds())
+                    skew_warning = abs(lag_s) > 300
+            health.append({**dict(r), 'state': state, 'lag_s': lag_s,
+                           'skew_warning': bool(skew_warning)})
         return health
 
     def _soc_stats(c, window):
@@ -887,6 +902,50 @@ def create_app(config=None):
                                page=page, total=total, per_page=per_page,
                                targets=targets)
 
+    @app.route('/events')
+    @login_required
+    def events():
+        """Live-events search/filter, server-side and paginated."""
+        c = conn()
+        filters = {k: request.args.get(k, '').strip()[:128]
+                   for k in ('username', 'source_ip', 'event_type',
+                             'target_id', 'since', 'until')}
+        page = max(1, request.args.get('page', 1, type=int))
+        per_page = 25
+        clauses, params = [], []
+        if filters['username']:
+            clauses.append('e.username LIKE ?')
+            params.append(f"%{filters['username']}%")
+        if filters['source_ip']:
+            clauses.append('e.source_ip=?')
+            params.append(filters['source_ip'])
+        if filters['event_type'] in EVENT_TYPES:
+            clauses.append('e.event_type=?')
+            params.append(filters['event_type'])
+        if filters['target_id'].isdigit():
+            clauses.append('e.target_id=?')
+            params.append(int(filters['target_id']))
+        if filters['since']:
+            clauses.append('e.received_at>=?')
+            params.append(filters['since'])
+        if filters['until']:
+            clauses.append('e.received_at<=?')
+            params.append(filters['until'])
+        where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        total = c.execute(f'SELECT COUNT(*) n FROM events e {where}',
+                          params).fetchone()['n']
+        rows = c.execute(
+            f"""SELECT e.*, t.name AS target_name FROM events e
+                LEFT JOIN targets t ON t.id=e.target_id {where}
+                ORDER BY e.received_at DESC, e.id DESC LIMIT ? OFFSET ?""",
+            params + [per_page, (page - 1) * per_page]).fetchall()
+        targets = c.execute(
+            'SELECT id,name FROM targets ORDER BY name').fetchall()
+        return render_template('events.html', rows=rows, filters=filters,
+                               page=page, total=total, per_page=per_page,
+                               targets=targets,
+                               event_types=sorted(EVENT_TYPES))
+
     @app.route('/incidents/<int:incident_id>')
     @login_required
     def incident_detail(incident_id):
@@ -907,7 +966,9 @@ def create_app(config=None):
         lang = 'ar' if request.args.get('lang') == 'ar' else 'en'
         return render_template(
             'incident_detail.html', incident=incident, timeline=timeline,
-            history=history, explanation=explain_incident(incident, lang),
+            history=history,
+            explanation=llm_guardrails.explain(
+                incident, [e['evidence'] for e in timeline], lang),
             lang=lang)
 
     @app.route('/incidents/<int:incident_id>/triage', methods=['POST'])
@@ -962,6 +1023,17 @@ def create_app(config=None):
         c2.commit()
         return Response(out.getvalue(), mimetype='text/csv', headers={
             'Content-Disposition': 'attachment; filename=incidents.csv'})
+
+    @app.route('/export/incidents.pdf')
+    @role_required('Admin', 'Analyst')
+    def export_pdf():
+        c = conn()
+        rows = c.execute('SELECT * FROM incidents ORDER BY id').fetchall()
+        dbmod.audit(c, g.user['username'], 'export_incidents_pdf')
+        c.commit()
+        return Response(incidents_pdf(rows), mimetype='application/pdf',
+                        headers={'Content-Disposition':
+                                 'attachment; filename=incidents.pdf'})
 
     # ------------------------------------------------------------- targets
     def _new_key(c, target_id):
@@ -1049,16 +1121,70 @@ def create_app(config=None):
     @app.route('/api/stream')
     @login_required
     def stream():
+        """Authenticated SSE: snapshot, then new events/incidents as they
+        land, with heartbeats. ?once=1 returns one snapshot (tests)."""
+        once = bool(request.args.get('once'))
+
+        def snapshot(c):
+            return {
+                'events': c.execute(
+                    'SELECT COUNT(*) n FROM events').fetchone()['n'],
+                'incidents': c.execute(
+                    'SELECT COUNT(*) n FROM incidents').fetchone()['n'],
+                'open_incidents': c.execute(
+                    "SELECT COUNT(*) n FROM incidents "
+                    "WHERE disposition='OPEN'").fetchone()['n'],
+                'last_event_id': c.execute(
+                    'SELECT COALESCE(MAX(id),0) n FROM events'
+                ).fetchone()['n'],
+                'last_incident_id': c.execute(
+                    'SELECT COALESCE(MAX(id),0) n FROM incidents'
+                ).fetchone()['n'],
+                'generated_at': dbmod.now_iso(),
+            }
+
         def gen():
             c = dbmod.connect(app.config['DB_PATH'])
             try:
-                n = c.execute('SELECT COUNT(*) n FROM events').fetchone()['n']
-                yield f'data: {json.dumps({"events": n})}\n\n'
+                snap = snapshot(c)
+                yield f'event: snapshot\ndata: {json.dumps(snap)}\n\n'
+                if once:
+                    return
+                last_event, last_incident = (snap['last_event_id'],
+                                             snap['last_incident_id'])
+                idle = 0
+                while True:
+                    time.sleep(2)
+                    new_events = c.execute(
+                        'SELECT id,event_type,username,source_ip,'
+                        'received_at,synthetic FROM events WHERE id>? '
+                        'ORDER BY id LIMIT 50', (last_event,)).fetchall()
+                    new_incidents = c.execute(
+                        'SELECT id,title,severity,risk_score,method,'
+                        'synthetic FROM incidents WHERE id>? '
+                        'ORDER BY id LIMIT 50', (last_incident,)).fetchall()
+                    if new_events or new_incidents:
+                        idle = 0
+                        last_event = max(
+                            [last_event] + [r['id'] for r in new_events])
+                        last_incident = max(
+                            [last_incident]
+                            + [r['id'] for r in new_incidents])
+                        payload = {
+                            'events': [dict(r) for r in new_events],
+                            'incidents': [dict(r) for r in new_incidents],
+                            'snapshot': snapshot(c)}
+                        yield f'event: update\ndata: {json.dumps(payload)}\n\n'
+                    else:
+                        idle += 1
+                        if idle >= 7:  # ~15s heartbeat
+                            idle = 0
+                            yield ': heartbeat\n\n'
             finally:
                 c.close()
-            if not request.args.get('once'):
-                yield ': heartbeat\n\n'
-        return Response(gen(), mimetype='text/event-stream')
+
+        return Response(gen(), mimetype='text/event-stream', headers={
+            'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
     # ------------------------------------------------------------- lab mode
     def lab_only(view):
@@ -1070,25 +1196,127 @@ def create_app(config=None):
             return view(*a, **kw)
         return wrapped
 
+    def _lab_context(c):
+        model_info, model_error = None, None
+        if os.path.exists(app.config['MODEL_PATH']):
+            try:
+                m = anomaly.load_model(app.config['MODEL_PATH'])
+                model_info = {k: m[k] for k in (
+                    'version', 'method', 'features', 'trained_at',
+                    'training_window', 'training_events', 'window_start',
+                    'window_end', 'threshold')}
+            except Exception as exc:  # tampered/corrupt: fail closed, say so
+                model_error = str(exc)
+        runs = c.execute('SELECT * FROM lab_runs ORDER BY id DESC '
+                         'LIMIT 10').fetchall()
+        last_eval = None
+        for run in runs:
+            if run['action'] == 'evaluate':
+                try:
+                    last_eval = json.loads(run['detail'])
+                except ValueError:
+                    last_eval = None
+                break
+        return {'model': model_info, 'model_error': model_error,
+                'runs': runs, 'last_eval': last_eval}
+
     @app.route('/lab')
     @lab_only
     def lab():
-        return render_template('lab.html')
+        return render_template('lab.html', **_lab_context(conn()))
+
+    @app.route('/lab/<action>', methods=['POST'])
+    @lab_only
+    @csrf_protect
+    def lab_page_action(action):
+        result = _run_lab_action(action)
+        if isinstance(result, tuple):
+            return result
+        if isinstance(result, dict) and 'flagged_total' in result:
+            flash(f"Evaluated {result['evaluated_events']} events, "
+                  f"{result['flagged_total']} flagged (statistical). "
+                  f"Nothing was blocked.")
+        elif isinstance(result, dict):
+            flash(result.get('note') or result.get('status') or 'Done.')
+        else:
+            flash(result)
+        return redirect(url_for('lab'))
+
+    def _run_lab_action(action):
+        if action not in ('batch', 'rules', 'retrain', 'evaluate', 'tests'):
+            abort(404)
+        c = conn()
+        actor = g.user['username']
+        if action == 'retrain':
+            if request.form.get('confirm_poison_warning') != 'yes' and \
+                    request.args.get('confirm') != 'yes':
+                return ({'error': 'confirm the baseline-poisoning warning '
+                                  'first'}, 400)
+            rows = [dict(r) for r in c.execute(
+                'SELECT username,source_ip,event_type,ts,received_at '
+                'FROM events ORDER BY received_at')]
+            model = anomaly.train(rows, window_label='all stored events')
+            anomaly.save_model(model, app.config['MODEL_PATH'])
+            detail = (f"version={model['version']} "
+                      f"events={model['training_events']} "
+                      f"window={model['window_start']}.."
+                      f"{model['window_end']} sha256={model['sha256'][:12]}")
+            dbmod.audit(c, actor, 'lab_retrain', detail)
+            c.execute('INSERT INTO lab_runs(action,actor,detail,created_at) '
+                      'VALUES(?,?,?,?)',
+                      ('retrain', actor, detail, dbmod.now_iso()))
+            c.commit()
+            return (f"Baseline retrained on {model['training_events']} "
+                    f"stored events ({model['version']}). Recorded in the "
+                    f"audit log with who/when/window.")
+        if action == 'evaluate':
+            try:
+                model = anomaly.load_model(app.config['MODEL_PATH'])
+            except FileNotFoundError:
+                return ({'error': 'no model yet; retrain first'}, 409)
+            except anomaly.ModelIntegrityError as exc:
+                dbmod.audit(c, actor, 'lab_evaluate_refused', str(exc))
+                c.commit()
+                return ({'error': str(exc)}, 409)
+            rows = [dict(r) for r in c.execute(
+                'SELECT event_id,username,source_ip,event_type,ts,'
+                'received_at,synthetic FROM events ORDER BY received_at')]
+            flagged = anomaly.evaluate(model, rows)
+            payload = {'method': 'statistical',
+                       'model_version': model['version'],
+                       'evaluated_events': len(rows),
+                       'flagged': flagged[:50],
+                       'flagged_total': len(flagged),
+                       'note': 'Statistical flags for analyst review; '
+                               'nothing was blocked.'}
+            dbmod.audit(c, actor, 'lab_evaluate',
+                        f"evaluated={len(rows)} flagged={len(flagged)}")
+            c.execute('INSERT INTO lab_runs(action,actor,detail,created_at) '
+                      'VALUES(?,?,?,?)',
+                      ('evaluate', actor, json.dumps(payload),
+                       dbmod.now_iso()))
+            c.commit()
+            return payload
+        # batch / rules / tests: honest status, not fake execution
+        dbmod.audit(c, actor, f'lab_{action}', 'synthetic-sample action')
+        c.execute('INSERT INTO lab_runs(action,actor,detail,created_at) '
+                  'VALUES(?,?,?,?)',
+                  (action, actor, 'status check', dbmod.now_iso()))
+        c.commit()
+        return {'status': 'ok', 'action': action,
+                'note': 'Historical metrics are synthetic-sample results, '
+                        'never live performance.'}
 
     @app.route('/api/lab/<action>', methods=['POST'])
     @lab_only
     @csrf_protect
     def lab_action(action):
-        if action not in ('batch', 'rules', 'retrain', 'evaluate', 'tests'):
-            abort(404)
-        c = conn()
-        dbmod.audit(c, g.user['username'], f'lab_{action}',
-                    'synthetic-sample action')
-        c.commit()
-        return {'status': 'lab-only stub', 'action': action,
-                'note': 'Historical metrics are synthetic-sample results, '
-                        'never live performance. Retraining during an attack '
-                        'would poison the baseline.'}
+        result = _run_lab_action(action)
+        if isinstance(result, tuple):
+            return result
+        if isinstance(result, str):
+            return {'status': 'ok', 'action': action, 'message': result}
+        return result
 
     @app.errorhandler(413)
     def too_large(_e):
