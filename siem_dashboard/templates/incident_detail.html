@@ -1,19 +1,28 @@
 {% extends 'base.html' %}{% block content %}
-<section class="card"><h1>INC-{{ incident.id }} — {{ incident.title }}</h1>
-<p><span class="tag sev-{{ incident.severity }}">{{ incident.severity }}</span>
+<section class="card reveal reveal-4">
+<h1>INC-{{ incident.id }} — {{ incident.title }}</h1>
+<div class="meta">
+<span class="tag sev-{{ incident.severity }}">{{ incident.severity }}</span>
 <span class="tag">{{ incident.method }}</span>
 {% if incident.synthetic %}<span class="tag warn">synthetic fixture</span>{% endif %}
-Risk {{ incident.risk_score }}/100 · MITRE {{ incident.mitre }} ·
-{{ incident.username }} / {{ incident.source_ip }} · {{ incident.target_name or '' }}</p>
-<p><a href="?lang=en">English</a> · <a href="?lang=ar">العربية</a></p>
+<span>Risk <span class="risk">{{ incident.risk_score }}/100</span></span>
+<span>MITRE {{ incident.mitre }}</span>
+<span>{{ incident.username }} / {{ incident.source_ip }}</span>
+<span>{{ incident.target_name or '' }}</span>
+<span class="disp">{{ incident.disposition }}</span>
+</div>
+<p class="langrow"><a href="?lang=en">English</a> · <a href="?lang=ar">العربية</a></p>
+<div class="story">
 <h2>AI Story</h2><p>{{ explanation.summary }}</p>
 <ul>{% for reason in explanation.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>
 <p>{{ explanation.action }}</p><p class="muted">{{ explanation.guardrail }}</p>
+</div>
 <h2>Attack Sequence Timeline</h2>
 {% if timeline %}<div class="tablewrap"><table>
-<tr><th>Time</th><th>Event</th><th>User</th><th>Source IP</th><th>Evidence (redacted, untrusted telemetry)</th></tr>
+<thead><tr><th>Time</th><th>Event</th><th>User</th><th>Source IP</th><th>Evidence (redacted, untrusted telemetry)</th></tr></thead>
+<tbody>
 {% for e in timeline %}<tr><td>{{ e.ts }}</td><td>{{ e.event_type }}</td><td>{{ e.username }}</td>
-<td>{{ e.source_ip }}</td><td><code>{{ e.evidence }}</code></td></tr>{% endfor %}</table></div>
+<td>{{ e.source_ip }}</td><td><code>{{ e.evidence }}</code></td></tr>{% endfor %}</tbody></table></div>
 {% else %}<p class="empty">No linked events.</p>{% endif %}
 <h2>Triage</h2>
 {% if user.role in ('Admin','Analyst') %}
@@ -26,6 +35,6 @@ Risk {{ incident.risk_score }}/100 · MITRE {{ incident.mitre }} ·
 <button type="submit">Save Triage Decision</button></form>
 <p class="muted">CONTAINED means a human documented a containment action. The SIEM blocked nothing.</p>
 {% else %}<p class="muted">Viewer role is read-only.</p>{% endif %}
-{% if history %}<h3>History</h3><ul>
+{% if history %}<h3>History</h3><ul class="history">
 {% for h in history %}<li>{{ h.created_at }} — {{ h.analyst }} → {{ h.disposition }}: {{ h.notes }}</li>{% endfor %}</ul>{% endif %}
 </section>{% endblock %}
