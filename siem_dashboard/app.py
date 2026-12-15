@@ -35,6 +35,44 @@ EVENT_TYPES = {
     'db_revoke', 'db_drop', 'db_alter', 'db_bulk_export', 'db_query',
     'db_injection_pattern', 'honeytoken_access',
 }
+# MITRE ATT&CK tactics in kill-chain order; technique -> primary tactic for
+# the techniques our rules actually emit. The heatmap shows techniques
+# OBSERVED in incidents, never claimed detection coverage.
+TACTICS = ('Reconnaissance', 'Resource Development', 'Initial Access',
+           'Execution', 'Persistence', 'Privilege Escalation',
+           'Defense Evasion', 'Credential Access', 'Discovery',
+           'Lateral Movement', 'Collection', 'Command and Control',
+           'Exfiltration', 'Impact')
+TECHNIQUE_TACTIC = {
+    'T1110': 'Credential Access', 'T1078': 'Initial Access',
+    'T1068': 'Privilege Escalation', 'T1048': 'Exfiltration',
+    'T1485': 'Impact', 'T1565': 'Impact', 'T1190': 'Initial Access',
+}
+WINDOWS = {'15m': 900, '1h': 3600, '24h': 86400, 'all': None}
+SEVERITIES = ('critical', 'high', 'medium', 'low')
+SEV_COLORS = {'critical': '#fb7185', 'high': '#fbbf24',
+              'medium': '#60a5fa', 'low': '#2dd4bf'}
+
+
+def _parse_ts(value):
+    try:
+        ts = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def _age_label(seconds):
+    if seconds is None:
+        return 'never'
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f'{seconds}s ago'
+    if seconds < 3600:
+        return f'{seconds // 60}m ago'
+    if seconds < 86400:
+        return f'{seconds // 3600}h {(seconds % 3600) // 60}m ago'
+    return f'{seconds // 86400}d {(seconds % 86400) // 3600}h ago'
 
 
 def _env_bool(name, default=False):
@@ -71,6 +109,7 @@ def _series_paths(series_list, width=720, height=210, pad_top=18,
             x = round(i * width / max(n - 1, 1), 1)
             y = round(height - pad_bottom
                       - (v / peak * usable if peak else 0), 1)
+            y = max(pad_top - 6, min(height - pad_bottom, y))
             pts.append((x, y))
         if not pts:
             out.append(('', '', 0, height - pad_bottom))
@@ -389,97 +428,87 @@ def create_app(config=None):
         for r in rows:
             state = 'NO_LOG_SOURCE'
             if r['last_event']:
-                last = datetime.fromisoformat(r['last_event'])
+                last = _parse_ts(r['last_event'])
                 age = (datetime.now(timezone.utc) - last).total_seconds()
                 state = 'Connected' if age <= 120 else 'LOST'
             health.append({**dict(r), 'state': state})
         return health
 
-    @app.route('/')
-    @login_required
-    def index():
-        c = conn()
-        counters = dbmod.counters(c)
-        total_events = c.execute(
-            'SELECT COUNT(*) n FROM events').fetchone()['n']
-        open_incidents = c.execute(
-            "SELECT COUNT(*) n FROM incidents WHERE disposition='OPEN'"
-        ).fetchone()['n']
-        total_incidents = c.execute(
-            'SELECT COUNT(*) n FROM incidents').fetchone()['n']
-        crit_high_open = c.execute(
-            "SELECT COUNT(*) n FROM incidents WHERE disposition='OPEN' "
-            "AND severity IN ('critical','high')").fetchone()['n']
-        targets_n = c.execute(
-            'SELECT COUNT(*) n FROM targets WHERE revoked=0').fetchone()['n']
-        health = _target_health(c)
-        connected = sum(1 for h in health
-                        if not h['revoked'] and h['state'] == 'Connected')
-        failed_total = c.execute(
-            "SELECT COUNT(*) n FROM events WHERE event_type='login_failed'"
-        ).fetchone()['n']
-        synthetic_n = c.execute(
-            'SELECT COUNT(*) n FROM events WHERE synthetic=1'
-        ).fetchone()['n']
+    def _soc_stats(c, window):
+        """Every Live-page statistic, from real DB rows in the window.
 
-        # Adaptive honest window: sparse/new data reads best over 60s,
-        # a busy hour over 60m. The label always states the real window.
+        Events are windowed by received_at, incidents by first_seen.
+        Percentages always carry their definition in the template.
+        """
         now = datetime.now(timezone.utc)
-        rows_60m = c.execute(
-            "SELECT received_at,event_type FROM events "
-            "WHERE received_at >= datetime('now','-60 minutes')").fetchall()
-        inc_60m = c.execute(
-            "SELECT first_seen FROM incidents "
-            "WHERE first_seen >= datetime('now','-60 minutes')").fetchall()
+        window_s = WINDOWS[window]
+        cutoff = now - timedelta(seconds=window_s) if window_s else None
+        counters = dbmod.counters(c)
+        health = _target_health(c)
+        target_names = {h['id']: h['name'] for h in health}
 
-        def _parse(v):
-            try:
-                return datetime.fromisoformat(v)
-            except (TypeError, ValueError):
-                return None
+        events = [dict(r) for r in c.execute(
+            'SELECT id,target_id,ts,received_at,username,source_ip,'
+            'event_type,http_status,synthetic FROM events '
+            'ORDER BY received_at, id')]
+        incidents = [dict(r) for r in c.execute(
+            'SELECT * FROM incidents ORDER BY first_seen, id')]
+        for e in events:
+            e['_at'] = _parse_ts(e['received_at'])
+        for i in incidents:
+            i['_at'] = _parse_ts(i['first_seen'])
+            i['target_name'] = target_names.get(i['target_id'], '—')
+        ev = [e for e in events if e['_at'] and
+              (cutoff is None or e['_at'] >= cutoff)]
+        inc = [i for i in incidents if i['_at'] and
+               (cutoff is None or i['_at'] >= cutoff)]
+        total_ev, total_inc = len(ev), len(inc)
+        open_inc = [i for i in incidents if i['disposition'] == 'OPEN']
+        active_inc = [i for i in incidents
+                      if i['disposition'] in ('OPEN', 'INVESTIGATING')]
 
-        stamps = [t for t in (_parse(r['received_at']) for r in rows_60m)
-                  if t]
-        span = (max(stamps) - min(stamps)).total_seconds() if stamps else 0
-        if stamps and span <= 90:
-            window_s, bucket_s, label = 60, 2, 'last 60 seconds · 2s buckets'
-        elif stamps and span <= 600:
-            window_s, bucket_s, label = 300, 10, 'last 5 minutes · 10s buckets'
+        # ---- time buckets (30) for velocity + severity trend -------------
+        if window_s:
+            span_s, start = window_s, cutoff
         else:
-            window_s, bucket_s, label = 3600, 120, \
-                'last 60 minutes · 2m buckets'
-        n_buckets = window_s // bucket_s
+            stamps = [e['_at'] for e in ev] + [i['_at'] for i in inc]
+            start = min(stamps) if stamps else now - timedelta(hours=1)
+            span_s = max(60, (now - start).total_seconds())
+        n_buckets = 30
+        bucket_s = span_s / n_buckets
+
+        def bucket_idx(ts):
+            idx = int((ts - start).total_seconds() // bucket_s)
+            return idx if 0 <= idx < n_buckets else None
+
         total_b = [0] * n_buckets
         failed_b = [0] * n_buckets
         inc_b = [0] * n_buckets
-
-        def _bucket(ts):
-            age = (now - ts).total_seconds()
-            idx = n_buckets - 1 - int(age // bucket_s)
-            return idx if 0 <= idx < n_buckets else None
-
-        for r in rows_60m:
-            ts = _parse(r['received_at'])
-            if ts is None:
-                continue
-            idx = _bucket(ts)
+        sev_b = {s: [0] * n_buckets for s in SEVERITIES}
+        for e in ev:
+            idx = bucket_idx(e['_at'])
             if idx is None:
                 continue
             total_b[idx] += 1
-            if r['event_type'] == 'login_failed':
+            if e['event_type'] == 'login_failed':
                 failed_b[idx] += 1
-        for r in inc_60m:
-            ts = _parse(r['first_seen'])
-            if ts is None:
+        for i in inc:
+            idx = bucket_idx(i['_at'])
+            if idx is None:
                 continue
-            idx = _bucket(ts)
-            if idx is not None:
-                inc_b[idx] += 1
+            inc_b[idx] += 1
+            if i['severity'] in sev_b:
+                sev_b[i['severity']][idx] += 1
+        bucket_label = (f'{bucket_s:.0f}s buckets' if bucket_s < 120
+                        else f'{bucket_s / 60:.0f}m buckets')
+        window_label = {'15m': 'last 15 minutes', '1h': 'last 1 hour',
+                        '24h': 'last 24 hours',
+                        'all': 'all recorded data'}[window]
         paths = _series_paths([total_b, failed_b, inc_b])
         chart = {
-            'label': label, 'total_window': sum(total_b),
-            'failed_window': sum(failed_b), 'inc_window': sum(inc_b),
-            'peak': max(total_b) if total_b else 0,
+            'label': f'{window_label} · {bucket_label}',
+            'total_window': sum(total_b), 'failed_window': sum(failed_b),
+            'inc_window': sum(inc_b), 'peak': max(total_b) if total_b else 0,
             'series': [
                 {'name': 'All events', 'color': '#2dd4bf',
                  'path': paths[0][0], 'area': paths[0][1],
@@ -492,49 +521,48 @@ def create_app(config=None):
                  'x': paths[2][2], 'y': paths[2][3]},
             ],
         }
+        # Severity trend: stacked cumulative areas, low at the bottom.
+        cumulative, running = [], [0] * n_buckets
+        for sev in ('low', 'medium', 'high', 'critical'):
+            running = [a + b for a, b in zip(running, sev_b[sev])]
+            cumulative.append((sev, list(running)))
+        sev_paths = _series_paths([vals for _s, vals in cumulative],
+                                  width=720, height=190)
+        sev_trend = [{'severity': sev, 'color': SEV_COLORS[sev],
+                      'area': sev_paths[k][1], 'path': sev_paths[k][0],
+                      'n': sum(sev_b[sev])}
+                     for k, (sev, _v) in enumerate(cumulative)]
+        sev_trend.reverse()  # paint critical band last (on top)
 
-        # Donut: incidents by severity, with real percentages.
-        sev_colors = {'critical': '#fb7185', 'high': '#fbbf24',
-                      'medium': '#60a5fa', 'low': '#2dd4bf'}
-        sev_rows = {r['severity']: r['n'] for r in c.execute(
-            'SELECT severity, COUNT(*) n FROM incidents GROUP BY severity')}
+        # ---- donut + KPIs -------------------------------------------------
+        sev_counts = {s: sum(1 for i in inc if i['severity'] == s)
+                      for s in SEVERITIES}
         donut, offset = [], 0.0
         circumference = 439.8  # 2*pi*70
-        for sev in ('critical', 'high', 'medium', 'low'):
-            n = sev_rows.get(sev, 0)
-            share = _pct(n, total_incidents)
+        for sev in SEVERITIES:
+            n = sev_counts[sev]
+            share = _pct(n, total_inc)
             dash = round(share / 100 * circumference, 1)
             donut.append({'severity': sev, 'n': n, 'pct': share,
-                          'color': sev_colors[sev], 'dash': dash,
+                          'color': SEV_COLORS[sev], 'dash': dash,
                           'gap': round(circumference - dash, 1),
                           'offset': round(-offset, 1)})
             offset += dash
-
-        # Bars: events by type (top 8), share of all events.
-        type_rows = c.execute(
-            'SELECT event_type, COUNT(*) n FROM events '
-            'GROUP BY event_type ORDER BY n DESC LIMIT 8').fetchall()
-        type_peak = max([r['n'] for r in type_rows] + [0])
-        bars = [{'type': r['event_type'], 'n': r['n'],
-                 'pct': _pct(r['n'], total_events),
-                 'height': max(6, round(108 * r['n'] / type_peak)) if type_peak
-                 else 0,
-                 'label': r['event_type'].replace('_', ' ')} for r in type_rows]
-
+        targets_n = sum(1 for h in health if not h['revoked'])
+        connected = sum(1 for h in health
+                        if not h['revoked'] and h['state'] == 'Connected')
+        failed_total = sum(1 for e in ev
+                           if e['event_type'] == 'login_failed')
+        synthetic_n = sum(1 for e in ev if e['synthetic'])
         parse_errors = counters.get('parse_errors', 0)
+        crit_high_open = sum(1 for i in open_inc
+                             if i['severity'] in ('critical', 'high'))
         stats = {
-            'events_last5_pct': _pct(sum(total_b[-30:]) if bucket_s == 10
-                                     else c.execute(
-                                         "SELECT COUNT(*) n FROM events "
-                                         "WHERE received_at >= "
-                                         "datetime('now','-5 minutes')"
-                                     ).fetchone()['n'], total_events),
-            'crit_high_pct': _pct(crit_high_open, open_incidents),
+            'crit_high_pct': _pct(crit_high_open, len(open_inc)),
             'connected_pct': _pct(connected, targets_n),
-            'parse_rate_pct': _pct(parse_errors,
-                                   total_events + parse_errors),
-            'failed_share_pct': _pct(failed_total, total_events),
-            'synthetic_share_pct': _pct(synthetic_n, total_events),
+            'parse_rate_pct': _pct(parse_errors, len(events) + parse_errors),
+            'failed_share_pct': _pct(failed_total, total_ev),
+            'synthetic_share_pct': _pct(synthetic_n, total_ev),
             'failed_total': failed_total,
             'spark_events': _spark(total_b),
             'spark_incidents': _spark(inc_b),
@@ -542,14 +570,283 @@ def create_app(config=None):
             'wave_failed': _spark(failed_b, width=320, height=84),
             'spark_flat': _spark([0] * n_buckets),
         }
-        kpis = {'events': total_events, 'open_incidents': open_incidents,
-                'targets': targets_n, 'counters': counters}
-        recent = c.execute(
-            'SELECT * FROM events ORDER BY id DESC LIMIT 12').fetchall()
-        return render_template('index.html', kpis=kpis, recent=recent,
-                               health=health, chart=chart, stats=stats,
-                               donut=donut, donut_total=total_incidents,
-                               bars=bars)
+        kpis = {'events': total_ev, 'events_all': len(events),
+                'open_incidents': len(open_inc), 'targets': targets_n,
+                'counters': counters}
+
+        # ---- overall risk gauge -------------------------------------------
+        # Documented formula: 0.6*highest open risk + 0.4*mean open risk.
+        if open_inc:
+            risks = [i['risk_score'] for i in open_inc]
+            risk_score = round(0.6 * max(risks)
+                               + 0.4 * (sum(risks) / len(risks)))
+        else:
+            risk_score = 0
+        gauge_arc = 251.3  # pi*80 semicircle
+        risk = {'score': risk_score,
+                'level': ('critical' if risk_score >= 80 else
+                          'high' if risk_score >= 60 else
+                          'medium' if risk_score >= 35 else
+                          'low' if risk_score > 0 else 'none'),
+                'dash': round(gauge_arc * risk_score / 100, 1),
+                'gap': round(gauge_arc * (1 - risk_score / 100), 1),
+                'open_n': len(open_inc),
+                'max_risk': max([i['risk_score'] for i in open_inc],
+                                default=0),
+                'mean_risk': round(sum(i['risk_score'] for i in open_inc)
+                                   / len(open_inc), 1) if open_inc else 0}
+
+        # ---- MITRE tactic heatmap (observed in incidents) -----------------
+        tactic_counts = {t: 0 for t in TACTICS}
+        technique_counts = {}
+        for i in inc:
+            seen_tactics = set()
+            for tech in [t.strip() for t in (i['mitre'] or '').split(',')
+                         if t.strip()]:
+                technique_counts[tech] = technique_counts.get(tech, 0) + 1
+                tactic = TECHNIQUE_TACTIC.get(tech)
+                if tactic and tactic not in seen_tactics:
+                    tactic_counts[tactic] += 1
+                    seen_tactics.add(tactic)
+        tactic_peak = max(tactic_counts.values()) if tactic_counts else 0
+        mitre = [{'tactic': t, 'n': tactic_counts[t],
+                  'pct': _pct(tactic_counts[t], total_inc),
+                  'level': (0 if not tactic_counts[t] else
+                            min(4, 1 + int(3 * tactic_counts[t]
+                                           / tactic_peak)))}
+                 for t in TACTICS]
+        top_techniques = sorted(technique_counts.items(),
+                                key=lambda kv: -kv[1])[:6]
+
+        # ---- top entities + entity risk -----------------------------------
+        def top_list(key_fn, limit=6):
+            counts = {}
+            for e in ev:
+                key = key_fn(e)
+                if key:
+                    counts[key] = counts.get(key, 0) + 1
+            peak = max(counts.values()) if counts else 0
+            return [{'name': k, 'n': n, 'pct': _pct(n, total_ev),
+                     'width': round(100 * n / peak) if peak else 0}
+                    for k, n in sorted(counts.items(),
+                                       key=lambda kv: -kv[1])[:limit]]
+
+        top_ips = top_list(lambda e: e['source_ip'])
+        top_users = top_list(lambda e: e['username'])
+        top_targets = top_list(
+            lambda e: target_names.get(e['target_id'], ''))
+        entity = {}
+        for i in inc:
+            for kind, name in (('user', i['username']),
+                               ('ip', i['source_ip'])):
+                if not name:
+                    continue
+                row = entity.setdefault((kind, name),
+                                        {'kind': kind, 'name': name, 'n': 0,
+                                         'risk_sum': 0, 'max_risk': 0})
+                row['n'] += 1
+                row['risk_sum'] += i['risk_score']
+                row['max_risk'] = max(row['max_risk'], i['risk_score'])
+        entity_risk = sorted(entity.values(),
+                             key=lambda r: -r['risk_sum'])[:6]
+        for row in entity_risk:
+            row['mean_risk'] = round(row['risk_sum'] / row['n'], 1)
+
+        # ---- authentication ------------------------------------------------
+        auth_success = sum(1 for e in ev
+                           if e['event_type'] == 'login_success')
+        failures_before = {}
+        success_after_failures = 0
+        for e in ev:  # ev is chronological
+            key = (e['target_id'], e['username'])
+            if e['event_type'] == 'login_failed' and e['username']:
+                failures_before[key] = failures_before.get(key, 0) + 1
+            elif e['event_type'] == 'login_success' and e['username']:
+                if failures_before.get(key, 0) >= 3:
+                    success_after_failures += 1
+        auth = {'success': auth_success, 'failed': failed_total,
+                'total': auth_success + failed_total,
+                'success_pct': _pct(auth_success,
+                                    auth_success + failed_total),
+                'failed_pct': _pct(failed_total,
+                                   auth_success + failed_total),
+                'success_after_failures': success_after_failures,
+                'distinct_failed_users': len(
+                    {e['username'] for e in ev
+                     if e['event_type'] == 'login_failed' and e['username']}),
+                'distinct_failed_ips': len(
+                    {e['source_ip'] for e in ev
+                     if e['event_type'] == 'login_failed'
+                     and e['source_ip']})}
+
+        # ---- incident operations -------------------------------------------
+        dispositions = ('OPEN', 'INVESTIGATING', 'CONTAINED',
+                        'FALSE_POSITIVE')
+        funnel = [{'disposition': d,
+                   'n': sum(1 for i in inc if i['disposition'] == d),
+                   'pct': _pct(sum(1 for i in inc
+                                   if i['disposition'] == d), total_inc)}
+                  for d in dispositions]
+        aging_defs = (('< 15m', 900), ('15m–1h', 3600),
+                      ('1h–24h', 86400), ('> 24h', None))
+        aging = []
+        for label, limit in aging_defs:
+            n = 0
+            for i in active_inc:
+                if not i['_at']:
+                    continue
+                age = (now - i['_at']).total_seconds()
+                lower = {'< 15m': 0, '15m–1h': 900,
+                         '1h–24h': 3600, '> 24h': 86400}[label]
+                if age >= lower and (limit is None or age < limit):
+                    n += 1
+            aging.append({'label': label, 'n': n,
+                          'pct': _pct(n, len(active_inc))})
+        oldest_open = min([i['_at'] for i in open_inc if i['_at']],
+                          default=None)
+        ops = {'funnel': funnel, 'aging': aging,
+               'active_n': len(active_inc),
+               'mean_risk_window': round(
+                   sum(i['risk_score'] for i in inc) / total_inc, 1)
+               if total_inc else 0,
+               'oldest_open_age': _age_label(
+                   (now - oldest_open).total_seconds())
+               if oldest_open else 'none open',
+               'synthetic_inc_pct': _pct(
+                   sum(1 for i in inc if i['synthetic']), total_inc)}
+
+        # ---- detector hits + database activity ------------------------------
+        rule_counts = {}
+        for i in inc:
+            key = (i['title'], i['method'])
+            rule_counts[key] = rule_counts.get(key, 0) + 1
+        rule_peak = max(rule_counts.values()) if rule_counts else 0
+        detectors = [{'title': t, 'method': m, 'n': n,
+                      'pct': _pct(n, total_inc),
+                      'width': round(100 * n / rule_peak) if rule_peak else 0}
+                     for (t, m), n in sorted(rule_counts.items(),
+                                             key=lambda kv: -kv[1])[:7]]
+        db_types = ('db_login_failed', 'db_grant', 'db_revoke', 'db_drop',
+                    'db_alter', 'db_bulk_export', 'db_query',
+                    'db_injection_pattern', 'honeytoken_access')
+        db_counts = {t: sum(1 for e in ev if e['event_type'] == t)
+                     for t in db_types}
+        db_total = sum(db_counts.values())
+        db_peak = max(db_counts.values()) if db_counts else 0
+        db_panel = {'total': db_total,
+                    'share_pct': _pct(db_total, total_ev),
+                    'rows': [{'type': t, 'label': t.replace('_', ' '),
+                              'n': db_counts[t],
+                              'pct': _pct(db_counts[t], db_total),
+                              'width': round(100 * db_counts[t] / db_peak)
+                              if db_peak else 0,
+                              'hot': t in ('honeytoken_access',
+                                           'db_bulk_export', 'db_grant',
+                                           'db_drop',
+                                           'db_injection_pattern')}
+                             for t in db_types if db_counts[t]],
+                    'hot_incidents': [i for i in reversed(inc)
+                                      if i['title'] in (
+                                          'Honeytoken table accessed',
+                                          'Bulk database export',
+                                          'Database privilege GRANT',
+                                          'Database DROP statement',
+                                          'SQL injection pattern in DB '
+                                          'audit event')][:5]}
+
+        # ---- weekday x hour heatmap -----------------------------------------
+        heat = [[0] * 24 for _ in range(7)]
+        for e in ev:
+            if e['_at']:
+                heat[e['_at'].weekday()][e['_at'].hour] += 1
+        heat_peak = max([max(row) for row in heat] + [0])
+        heatmap = [{'day': day,
+                    'cells': [{'hour': h, 'n': heat[d][h],
+                               'level': 0 if not heat[d][h] else
+                               min(4, 1 + int(3 * heat[d][h] / heat_peak))}
+                              for h in range(24)]}
+                   for d, day in enumerate(
+                       ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'))]
+        distinct_days = len({e['_at'].date() for e in ev if e['_at']})
+
+        # ---- ingest health + ticker + bars ----------------------------------
+        last_event = max([e['_at'] for e in events if e['_at']],
+                         default=None)
+        ingest = {'events_per_min': sum(
+                      1 for e in events if e['_at'] and
+                      e['_at'] >= now - timedelta(minutes=1)),
+                  'dropped': counters.get('dropped_events', 0),
+                  'parse_errors': parse_errors,
+                  'ingested_total': counters.get('ingested_events', 0),
+                  'last_event_age': _age_label(
+                      (now - last_event).total_seconds())
+                  if last_event else 'never',
+                  'targets': health}
+        ticker = [i for i in reversed(incidents)
+                  if i['severity'] == 'critical'
+                  and i['disposition'] in ('OPEN', 'INVESTIGATING')][:5]
+        type_counts = {}
+        for e in ev:
+            type_counts[e['event_type']] = \
+                type_counts.get(e['event_type'], 0) + 1
+        type_peak = max(type_counts.values()) if type_counts else 0
+        bars = [{'type': t, 'n': n, 'pct': _pct(n, total_ev),
+                 'height': max(6, round(108 * n / type_peak))
+                 if type_peak else 0,
+                 'label': t.replace('_', ' ')}
+                for t, n in sorted(type_counts.items(),
+                                   key=lambda kv: -kv[1])[:8]]
+        recent = list(reversed(ev[-12:]))
+
+        return {'window': window, 'window_label': window_label,
+                'generated_at': now.isoformat(timespec='seconds'),
+                'kpis': kpis, 'stats': stats, 'chart': chart,
+                'sev_trend': sev_trend, 'donut': donut,
+                'donut_total': total_inc, 'bars': bars, 'recent': recent,
+                'health': health, 'risk': risk, 'mitre': mitre,
+                'top_techniques': top_techniques, 'top_ips': top_ips,
+                'top_users': top_users, 'top_targets': top_targets,
+                'entity_risk': entity_risk, 'auth': auth, 'ops': ops,
+                'detectors': detectors, 'db_panel': db_panel,
+                'heatmap': heatmap, 'distinct_days': distinct_days,
+                'ingest': ingest, 'ticker': ticker}
+
+    @app.route('/')
+    @login_required
+    def index():
+        window = request.args.get('window', '24h')
+        if window not in WINDOWS:
+            window = '24h'
+        soc = _soc_stats(conn(), window)
+        return render_template('index.html', soc=soc, window=window,
+                               windows=('15m', '1h', '24h', 'all'),
+                               **{k: soc[k] for k in (
+                                   'kpis', 'recent', 'health', 'chart',
+                                   'stats', 'donut', 'donut_total',
+                                   'bars')})
+
+    @app.route('/api/stats')
+    @login_required
+    def api_stats():
+        window = request.args.get('window', '24h')
+        if window not in WINDOWS:
+            window = '24h'
+        soc = _soc_stats(conn(), window)
+        return {'window': window, 'window_label': soc['window_label'],
+                'generated_at': soc['generated_at'],
+                'events': soc['kpis']['events'],
+                'events_all': soc['kpis']['events_all'],
+                'open_incidents': soc['kpis']['open_incidents'],
+                'incidents_window': soc['donut_total'],
+                'targets': soc['kpis']['targets'],
+                'risk': soc['risk'], 'auth': soc['auth'],
+                'funnel': soc['ops']['funnel'],
+                'mitre': soc['mitre'],
+                'top_ips': soc['top_ips'], 'top_users': soc['top_users'],
+                'detectors': soc['detectors'],
+                'ingest': {k: v for k, v in soc['ingest'].items()
+                           if k != 'targets'},
+                'synthetic_share_pct': soc['stats']['synthetic_share_pct']}
 
     @app.route('/incidents')
     @login_required
