@@ -1,0 +1,200 @@
+---
+version: alpha
+name: Frosted SOC Glass
+description: Premium glassmorphism for a live SOC dashboard — frosted panels floating over a deep-navy aurora field.
+# Source: the user's old-dashboard reference screenshot (2026-12-15 guide,
+# image 2). All color/size values below are APPROXIMATE, read from that image
+# at the user's explicit request for this look; they are not measured from
+# the old code (unavailable) and may be corrected by the user.
+colors:
+  bg-base: "#05070f"
+  bg-navy: "#0a1020"
+  glow-teal: "#0f766e"
+  glow-violet: "#4c1d95"
+  glass-fill: "rgba(148, 184, 255, 0.06)"
+  glass-fill-strong: "rgba(148, 184, 255, 0.10)"
+  glass-border: "rgba(186, 220, 255, 0.16)"
+  glass-highlight: "rgba(255, 255, 255, 0.10)"
+  text: "#f2f6ff"
+  text-muted: "#a7b6cf"
+  text-faint: "#7e90b0"
+  teal: "#2dd4bf"
+  teal-bright: "#5eead4"
+  blue: "#60a5fa"
+  violet: "#a78bfa"
+  green: "#4ade80"
+  amber: "#fbbf24"
+  red: "#fb7185"
+  red-deep: "#f43f5e"
+typography:
+  display:
+    fontFamily: '"Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif'
+    fontSize: 2.35rem
+    fontWeight: 800
+    lineHeight: 1.12
+    letterSpacing: -0.02em
+  heading:
+    fontFamily: '"Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif'
+    fontSize: 1.22rem
+    fontWeight: 750
+    lineHeight: 1.25
+  body-md:
+    fontFamily: '"Segoe UI", system-ui, Tahoma, sans-serif'
+    fontSize: 0.95rem
+    lineHeight: 1.55
+  label-caps:
+    fontFamily: '"Segoe UI", system-ui, sans-serif'
+    fontSize: 0.72rem
+    fontWeight: 700
+    letterSpacing: 0.09em
+  data-mono:
+    fontFamily: 'Consolas, "Cascadia Mono", ui-monospace, "SF Mono", monospace'
+    fontSize: 0.84rem
+    lineHeight: 1.5
+rounded:
+  sm: 10px
+  md: 16px
+  lg: 22px
+  pill: 999px
+spacing:
+  xs: 6px
+  sm: 10px
+  md: 16px
+  lg: 22px
+  xl: 30px
+motion:
+  reveal:
+    duration: 620ms
+    timingFunction: cubic-bezier(0.22, 1, 0.36, 1)
+  state-change:
+    duration: 180ms
+    timingFunction: ease
+components:
+  glass-panel:
+    backgroundColor: "{colors.glass-fill}"
+    rounded: "{rounded.lg}"
+    padding: 22px
+  button-primary:
+    backgroundColor: "{colors.teal}"
+    textColor: "#04231f"
+    rounded: "{rounded.sm}"
+    padding: 10px 18px
+  button-ghost:
+    backgroundColor: "{colors.glass-fill}"
+    textColor: "{colors.text}"
+    rounded: "{rounded.sm}"
+    padding: 10px 18px
+  pill-status:
+    rounded: "{rounded.pill}"
+    padding: 4px 12px
+---
+
+## Overview — the philosophy: Frosted SOC Glass
+
+A security operations center is a dark room full of lit glass. Frosted SOC
+Glass treats every surface as a pane suspended over a deep-navy aurora field:
+teal light breathing in from the upper right, violet pooling along the floor,
+and the data itself glowing through frosted layers. Nothing sits flat on the
+background; every panel floats, catches a hairline of light on its top edge,
+and casts a soft, deep shadow, so the eye reads depth before it reads words.
+This is a meticulously crafted surface — the product of painstaking attention
+to blur, border alpha, and shadow falloff, labored over until the glass feels
+physical rather than decorative.
+
+Color is signal, never decoration. Teal is the living system: connected,
+streaming, healthy. Violet is intelligence: the AI story, the guardrails.
+Amber is caution that must be read, red is attack and criticality, green is
+confirmation. Each hue appears only where its meaning is true, with master-level
+restraint — a pill glows because the state it names is real, derived from
+actual context, never invented for effect. The aurora behind the glass shifts
+hue slowly across the page so severity colors always sit against a calm,
+dark field and stay legible at a glance across a room.
+
+Typography carries the hierarchy the way an instrument panel does. One huge,
+tight-tracked display line names the system; small caps labels whisper what a
+number means; the number itself is enormous and unmissable. All telemetry —
+timestamps, addresses, event types, evidence — is set in monospace, because
+machine data should look machine-made, aligned in dense, quiet tables where a
+single teal pill can be found in a field of gray. Text is sparse and essential;
+the composition, not paragraphs, explains the state of the network.
+
+Motion is a single orchestrated breath, not scattered tricks. On load, panels
+rise and settle in a staggered cascade, as if the glass were being laid down
+pane by pane — expert craftsmanship in timing, each delay a deliberate beat.
+After that, only state changes move: a card lifts a breath on hover, a pill
+pulses its dot while connected, focus rings bloom teal. Anyone who prefers
+reduced motion gets the same glass, perfectly still.
+
+## Colors
+
+- **bg-base / bg-navy** — the near-black navy field everything floats over.
+- **glow-teal / glow-violet** — aurora light sources behind the glass; large,
+  blurred radial gradients only, never flat fills.
+- **glass-fill / glass-fill-strong** — translucent panel fills; always paired
+  with `backdrop-filter: blur(18px) saturate(150%)`.
+- **glass-border / glass-highlight** — 1px light border plus an inset top
+  highlight; together they sell the physical pane edge.
+- **text / text-muted / text-faint** — near-white primary; muted stays
+  readable on glass (never below ~4.5:1 against the panel fill).
+- **teal / teal-bright** — live, connected, primary action, chart line.
+- **blue** — secondary links and gradient partner for primary buttons.
+- **violet** — AI/intelligence accents. **green** — confirmed/connected.
+  **amber** — caution, LAB_MODE, synthetic-fixture labels.
+  **red / red-deep** — critical/high severity, attack state.
+
+## Typography
+
+Local system stacks only (offline + CSP: no external fonts). Display stack
+for the hero title and panel headings; body stack for prose and labels;
+monospace for all telemetry and table data. KPI numbers use the display stack
+at ~2.1rem/800 with tabular figures where available.
+
+## Layout
+
+Centered column, max-width 1280px, 22px gutters. Hero glass panel first,
+then amber banner strip, then pill navigation, then content panels with 18px
+rhythm. KPI row: 4 glass cards (auto-fit, min 210px). Tables scroll
+horizontally inside their panel on narrow screens; cards stack below 720px.
+
+## Elevation & Depth
+
+Three depths only: aurora field (background), glass panel (blur 18px,
+shadow `0 24px 60px rgba(0,0,0,.45)`), raised element (KPI hover, primary
+button: teal-tinted shadow). Every panel: 1px `{colors.glass-border}`,
+inset top highlight `{colors.glass-highlight}`.
+
+## Shapes
+
+Panels `{rounded.lg}`, inner cards/inputs/buttons `{rounded.sm}`–`{rounded.md}`,
+pills and nav tabs fully round. No sharp corners anywhere; glass is cut soft.
+
+## Motion & Micro-interaction
+
+Staggered fade-up reveal on load (60ms steps, `{motion.reveal}`), hover lift
+on KPI cards, pulsing dot on live/connected pills, teal focus-visible rings.
+`prefers-reduced-motion: reduce` disables all of it.
+
+## Voice & Content Strategy
+
+Honest states only: status pills show real context (role, LAB_MODE, counts
+actually queried). Empty states say the list is genuinely empty. Synthetic
+data is always labelled. Never invent a live value for visual effect.
+
+## Components
+
+Hand-rolled CSS in `siem_dashboard/static/style.css` (no design library in
+this repo). Components: hero panel, status pill, banner strip, pill nav,
+KPI card, glass panel, glass table, severity pill, filter bar, glass
+input/select/textarea, primary/ghost buttons, login card, timeline table,
+chart panel (inline SVG from real event buckets).
+
+## Do's and Don'ts
+
+- Do keep every panel translucent with backdrop blur over the aurora field.
+- Do derive every status pill and number from real queried data.
+- Do keep monospace for telemetry and small-caps labels above big numbers.
+- Do respect `prefers-reduced-motion` and visible focus rings.
+- Don't use flat opaque panels, external fonts, or CDN assets.
+- Don't use purple-on-white or any light theme; this system is dark glass.
+- Don't invent status values (no fake "UNDER ATTACK" without real incidents).
+- Don't hard-code colors/radii/spacing outside these tokens.
