@@ -62,3 +62,15 @@ Environment: Python 3.12.3, Flask 3.1.3 in repo-local `.venv`
 - No PDF export (CSV only). No user-management UI (CLI/env creation only).
 - Not production-deployed and not load-tested; do not expose beyond
   localhost without HTTPS + WSGI server + firewall.
+
+## Part 1 completion update (2026-12-16, local, not yet uploaded)
+
+The earlier "not done" items above were closed on the SIEM side:
+statistical baseline detector with hash-verified artifact and real
+retrain/evaluate (lab, Admin-only, poison warning, audited), LLM
+guardrails module (no external call), authenticated SSE live stream,
+events search/filter page, per-target ingest lag + clock-skew warning,
+PDF export, append-only audit log triggers, enforced retention purge,
+and tested backup/restore CLI. Full phase-by-phase evidence:
+`docs/PART1_COMPLIANCE.md`. Still not claimed: ML/Isolation Forest,
+Sigma, DDoS, GeoIP, async ingest queue, production deployment (Part B).
