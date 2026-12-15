@@ -1,0 +1,29 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>Events</h1>
+<span class="panelnote">{{ total }} event(s) match. Evidence is redacted and untrusted.</span></div>
+<form method="get" class="filters">
+<label>User <input name="username" value="{{ filters.username }}"></label>
+<label>Source IP <input name="source_ip" value="{{ filters.source_ip }}"></label>
+<label>Event type <select name="event_type"><option value="">any</option>
+{% for t in event_types %}<option {% if filters.event_type==t %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+<label>Target <select name="target_id"><option value="">any</option>
+{% for t in targets %}<option value="{{ t.id }}" {% if filters.target_id==t.id|string %}selected{% endif %}>{{ t.name }}</option>{% endfor %}</select></label>
+<label>Since <input name="since" value="{{ filters.since }}" placeholder="2026-12-16T00:00:00"></label>
+<label>Until <input name="until" value="{{ filters.until }}" placeholder="2026-12-16T23:59:59"></label>
+<button type="submit">Filter</button>
+</form>
+{% if rows %}<div class="tablewrap"><table>
+<thead><tr><th>Received</th><th>Event time</th><th>Type</th><th>User</th><th>Source IP</th><th>Target</th><th>Synthetic</th></tr></thead>
+<tbody>
+{% for e in rows %}<tr><td class="mono-cell">{{ e.received_at }}</td><td class="mono-cell">{{ e.ts }}</td>
+<td class="mono-cell">{{ e.event_type }}</td><td>{{ e.username }}</td><td class="mono-cell">{{ e.source_ip }}</td>
+<td>{{ e.target_name or '' }}</td>
+<td>{% if e.synthetic %}<span class="tag warn">synthetic</span>{% else %}no{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+<p class="pager">Page {{ page }} — {{ total }} event(s) total.
+{% if page > 1 %}<a href="?page={{ page-1 }}&username={{ filters.username }}&source_ip={{ filters.source_ip }}&event_type={{ filters.event_type }}&target_id={{ filters.target_id }}">prev</a>{% endif %}
+{% if page * per_page < total %}<a href="?page={{ page+1 }}&username={{ filters.username }}&source_ip={{ filters.source_ip }}&event_type={{ filters.event_type }}&target_id={{ filters.target_id }}">next</a>{% endif %}</p>
+{% else %}<p class="empty">No events match this filter. That means nothing arrived, not that everything is normal.</p>{% endif %}
+</section>
+{% endblock %}

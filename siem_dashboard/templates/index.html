@@ -260,7 +260,7 @@
 <div class="grid-main reveal reveal-6">
 <section class="card">
 <div class="panelhead"><h2>Recent events</h2>
-<span class="panelnote">newest first · credentials removed · {{ stats.synthetic_share_pct }}% synthetic</span></div>
+<span class="panelnote"><a href="{{ url_for('events') }}">search all events</a> · newest first · credentials removed · {{ stats.synthetic_share_pct }}% synthetic</span></div>
 {% if recent %}<div class="tablewrap"><table>
 <thead><tr><th>Time</th><th>Source IP</th><th>Event</th><th>Status</th><th>User</th><th>Synthetic</th></tr></thead>
 <tbody>
@@ -291,11 +291,12 @@
 <div class="panelhead"><h2>Target connection health</h2>
 <span class="panelnote">{{ stats.connected_pct }}% connected · last event · key activity</span></div>
 {% if health %}<div class="tablewrap"><table>
-<thead><tr><th>Target</th><th>State</th><th>Last event</th><th>Events last minute</th><th>Key last used</th></tr></thead>
+<thead><tr><th>Target</th><th>State</th><th>Last event</th><th>Events last minute</th><th>Ingest lag</th><th>Key last used</th></tr></thead>
 <tbody>
 {% for h in health %}<tr><td>{{ h.name }}</td>
 <td><span class="tag {% if h.state == 'Connected' %}state-connected{% elif h.state == 'LOST' %}state-lost{% else %}state-nolog{% endif %}">{{ h.state }}</span></td>
 <td>{{ h.last_event or 'never (no log source yet)' }}</td><td>{{ h.events_last_min }}</td>
+<td>{% if h.lag_s is not none %}{{ h.lag_s }}s{% if h.skew_warning %} <span class="tag warn">clock skew?</span>{% endif %}{% else %}—{% endif %}</td>
 <td>{{ h.last_used_at or 'never' }}</td></tr>{% endfor %}</tbody></table></div>
 {% else %}<p class="empty">No targets yet. An Admin can add one under Targets. Registering a target on its own sends no data; the site still needs its connector.</p>{% endif %}
 </section>

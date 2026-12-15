@@ -2,7 +2,42 @@
 <section class="card reveal reveal-4">
 <div class="panelhead"><h1>Lab</h1>
 <span class="tag warn">lab mode only</span></div>
-<p class="warn">These are old lab numbers (recall 72.90%, ROC-AUC 0.9331) from synthetic samples. They say nothing about live performance.</p>
-<p class="muted">Batch, retrain and evaluate actions are stubs in this dashboard. Retraining during an attack would poison the baseline, so it stays off. Lab data and live data are kept separate.</p>
+<p class="warn">Historical numbers (recall 72.90%, ROC-AUC 0.9331) come from synthetic samples. They say nothing about live performance. Lab data and live data stay separate.</p>
+<h2>Statistical baseline</h2>
+<p class="muted">A plain statistical detector, not a trained ML model: it learns how common each user, source IP, event type and hour are in stored events, then flags rare combinations for review. It blocks nothing.</p>
+{% if model_error %}<p class="warn">Model artifact refused: {{ model_error }}. Retrain to replace it.</p>
+{% elif model %}
+<div class="minigrid">
+<div class="ministat"><b>{{ model.version }}</b><small>model version · {{ model.method }}</small></div>
+<div class="ministat"><b>{{ model.training_events }}</b><small>training events</small></div>
+<div class="ministat"><b>{{ model.trained_at }}</b><small>trained at (UTC)</small></div>
+<div class="ministat"><b>{{ model.threshold }}</b><small>flag threshold</small></div>
+</div>
+<p class="panelnote">Features: {{ model.features|join(', ') }} · window {{ model.window_start or '—' }} to {{ model.window_end or '—' }} ({{ model.training_window }}). Artifact hash is verified on every load; a tampered file is refused.</p>
+{% else %}<p class="empty">No baseline yet. Retrain to build one from stored events.</p>{% endif %}
+<form method="post" action="{{ url_for('lab_page_action', action='retrain') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label><input type="checkbox" name="confirm_poison_warning" value="yes" required>
+I understand retraining during an attack poisons the baseline, because attack traffic becomes "normal".</label>
+<button type="submit">Retrain baseline</button>
+</form>
+<form method="post" action="{{ url_for('lab_page_action', action='evaluate') }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost">Evaluate stored events</button>
+</form>
+{% if last_eval %}
+<h2>Last evaluation</h2>
+<p class="panelnote">Method: {{ last_eval.method }} · model {{ last_eval.model_version }} · {{ last_eval.flagged_total }} flagged of {{ last_eval.evaluated_events }} evaluated events. {{ last_eval.note }}</p>
+{% if last_eval.flagged %}<div class="tablewrap"><table>
+<thead><tr><th>Score</th><th>Event</th><th>User</th><th>Source IP</th><th>Why flagged</th><th>Synthetic</th></tr></thead>
+<tbody>
+{% for f in last_eval.flagged %}<tr><td class="risk">{{ f.score }}</td><td class="mono-cell">{{ f.event_type }}</td>
+<td>{{ f.username }}</td><td class="mono-cell">{{ f.source_ip }}</td><td>{{ f.reasons|join('; ') }}</td>
+<td>{% if f.synthetic %}<span class="tag warn">synthetic</span>{% else %}no{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">Nothing flagged in the last evaluation.</p>{% endif %}
+{% endif %}
+{% if runs %}<h2>Recent lab runs</h2><ul class="history">
+{% for r in runs %}<li>{{ r.created_at }} — {{ r.actor }} · {{ r.action }}</li>{% endfor %}</ul>{% endif %}
 </section>
 {% endblock %}

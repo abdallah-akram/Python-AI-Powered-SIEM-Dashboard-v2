@@ -10,7 +10,7 @@
 <label>Target <select name="target_id"><option value="">any</option>
 {% for t in targets %}<option value="{{ t.id }}" {% if filters.target_id==t.id|string %}selected{% endif %}>{{ t.name }}</option>{% endfor %}</select></label>
 <button type="submit">Filter</button>
-{% if user.role in ('Admin','Analyst') %}<a class="button ghost" href="{{ url_for('export_csv') }}">Export CSV</a>{% endif %}
+{% if user.role in ('Admin','Analyst') %}<a class="button ghost" href="{{ url_for('export_csv') }}">Export CSV</a> <a class="button ghost" href="{{ url_for('export_pdf') }}">Export PDF</a>{% endif %}
 </form>
 {% if rows %}<div class="tablewrap"><table>
 <thead><tr><th>ID</th><th>Title</th><th>Method</th><th>Severity</th><th>Risk</th><th>User / IP</th><th>Target</th><th>Disposition</th><th></th></tr></thead>
