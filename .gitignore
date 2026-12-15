@@ -1,0 +1,10 @@
+.env
+*.log
+*.db
+*.db-wal
+*.db-shm
+.venv/
+__pycache__/
+*.pyc
+models/*.joblib
+.pytest_cache/
