@@ -1,7 +1,16 @@
-/* Aurora Glass Shell v3 — see DESIGN.md. One big frosted-glass app shell
-   floating over dark-navy aurora blobs; panels barely lighter than the
-   background, strong blur, thin bright borders, glow accents.
-   No external fonts/CDN (offline + CSP). */
+/* Aurora Glass, human type (v6) — see DESIGN.md. The v4 Aurora Glass Shell
+   restored at the user's request: one big frosted-glass app shell floating
+   over dark-navy aurora blobs, transparent panels, strong blur, thin bright
+   borders, glow accents. Human touches kept from v5: bundled IBM Plex
+   Sans/Mono (SIL OFL, fonts/LICENSE.txt) and plain sentence-case copy.
+   No CDN (offline + CSP). */
+@font-face{font-family:"IBM Plex Sans";src:url("fonts/ibm-plex-sans-400.woff2") format("woff2");font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:"IBM Plex Sans";src:url("fonts/ibm-plex-sans-500.woff2") format("woff2");font-weight:500;font-style:normal;font-display:swap}
+@font-face{font-family:"IBM Plex Sans";src:url("fonts/ibm-plex-sans-600.woff2") format("woff2");font-weight:600;font-style:normal;font-display:swap}
+@font-face{font-family:"IBM Plex Sans";src:url("fonts/ibm-plex-sans-700.woff2") format("woff2");font-weight:700;font-style:normal;font-display:swap}
+@font-face{font-family:"IBM Plex Mono";src:url("fonts/ibm-plex-mono-400.woff2") format("woff2");font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:"IBM Plex Mono";src:url("fonts/ibm-plex-mono-500.woff2") format("woff2");font-weight:500;font-style:normal;font-display:swap}
+@font-face{font-family:"IBM Plex Mono";src:url("fonts/ibm-plex-mono-600.woff2") format("woff2");font-weight:600;font-style:normal;font-display:swap}
 :root{
   --bg-base:#04060f; --bg-navy:#081026;
   --glass:rgba(150,190,255,.045); --glass-strong:rgba(150,190,255,.085);
@@ -14,9 +23,9 @@
   --r-sm:10px; --r-md:16px; --r-lg:20px; --r-xl:26px; --r-pill:999px;
   --shadow:0 30px 80px rgba(0,0,0,.55),0 6px 24px rgba(0,0,0,.4);
   --blur:blur(22px) saturate(160%);
-  --font-display:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
-  --font-body:"Segoe UI",system-ui,Tahoma,sans-serif;
-  --font-mono:Consolas,"Cascadia Mono",ui-monospace,"SF Mono",monospace;
+  --font-display:"IBM Plex Sans","Segoe UI",system-ui,sans-serif;
+  --font-body:"IBM Plex Sans","Segoe UI",system-ui,Tahoma,sans-serif;
+  --font-mono:"IBM Plex Mono",Consolas,ui-monospace,"SF Mono",monospace;
   --ease:cubic-bezier(.22,1,.36,1);
 }
 *{box-sizing:border-box}
@@ -246,3 +255,118 @@ code{font-family:var(--font-mono);background:rgba(150,190,255,.12);padding:2px 7
 td{white-space:normal}
 td:first-child{white-space:nowrap}
 .tablewrap .button.ghost{padding:7px 12px;font-size:.8rem;white-space:nowrap}
+
+/* ---------- v4 SOC overview (competitor-informed, see DESIGN.md) ---------- */
+.sectionhead{margin:8px 2px 0;font:800 .82rem var(--font-body);letter-spacing:.14em;
+  text-transform:uppercase;color:var(--faint)}
+.grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;align-items:stretch}
+.controlbar{display:flex;flex-wrap:wrap;gap:14px 26px;align-items:center;padding:14px 18px}
+.controlgroup{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.controllabel{color:var(--faint);font-size:.72rem;font-weight:750;letter-spacing:.09em;text-transform:uppercase}
+.chip{display:inline-flex;padding:6px 14px;border-radius:var(--r-pill);text-decoration:none;
+  color:var(--muted);font-weight:700;font-size:.82rem;border:1px solid var(--border-soft);
+  background:rgba(150,190,255,.06);transition:all .18s ease}
+.chip:hover{color:var(--text);background:rgba(150,190,255,.13)}
+.chip.active{color:#fff;background:linear-gradient(120deg,rgba(45,212,191,.55),rgba(59,130,246,.5));
+  border-color:rgba(94,234,212,.55);box-shadow:0 6px 20px rgba(45,212,191,.35)}
+.pill.paused{color:var(--amber)} .pill.paused .dot{animation:none;opacity:.6}
+.ticker{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:11px 16px;border-radius:var(--r-md);
+  background:linear-gradient(120deg,rgba(244,63,94,.18),rgba(244,63,94,.05));
+  border:1px solid rgba(251,113,133,.5);backdrop-filter:var(--blur);font-size:.84rem}
+.tickerlabel{color:#fecdd3;font-weight:850;letter-spacing:.1em;font-size:.72rem}
+.ticker a{color:#ffe4e6;text-decoration:none;font-family:var(--font-mono);font-size:.8rem;
+  padding:4px 10px;border:1px solid rgba(251,113,133,.35);border-radius:var(--r-pill)}
+.ticker a:hover{background:rgba(244,63,94,.22)}
+.gauge{width:100%;max-width:280px;display:block;margin:0 auto}
+.toplist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.toplist li{display:flex;align-items:center;gap:10px;font-size:.86rem}
+.toplist .topname{flex:0 1 42%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-family:var(--font-mono);font-size:.8rem;color:var(--text)}
+.toplist b{font-family:var(--font-mono);margin-left:auto}
+.toplist small{color:var(--faint);font-family:var(--font-mono);min-width:44px;text-align:right}
+.topbar-svg{flex:1;height:8px;min-width:40px}
+.topbar-svg .track{fill:rgba(150,190,255,.14)} .topbar-svg .fill{fill:#38bdf8}
+.funnel .topname{flex-basis:38%;font-family:var(--font-body);font-weight:700;font-size:.78rem;letter-spacing:.03em}
+.funnel .fill{fill:#a78bfa}
+.toplist.compact li{gap:8px}
+.entitymeta{color:var(--muted);font-size:.78rem;font-family:var(--font-mono)}
+.minigrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}
+.minigrid.two{grid-template-columns:repeat(2,1fr)}
+.ministat{padding:11px 12px;border-radius:var(--r-sm);background:rgba(150,190,255,.06);
+  border:1px solid var(--border-soft)}
+.ministat b{display:block;font:800 1.3rem var(--font-display)}
+.ministat b.ok{color:var(--green)} .ministat b.bad{color:var(--red)}
+.ministat small{color:var(--muted);font-size:.72rem;line-height:1.35;display:block}
+.mitre{display:grid;grid-template-columns:repeat(7,1fr);gap:10px}
+.mitrecell{padding:13px 10px;border-radius:var(--r-md);text-align:center;
+  border:1px solid var(--border-soft);background:rgba(150,190,255,.04)}
+.mitrecell b{display:block;font:800 1.45rem var(--font-display)}
+.mitrecell span{display:block;font-size:.72rem;font-weight:700;color:var(--muted);line-height:1.3;min-height:2.4em}
+.mitrecell small{color:var(--faint);font-family:var(--font-mono);font-size:.72rem}
+.mitrecell.lvl1{background:rgba(59,130,246,.14);border-color:rgba(96,165,250,.4)}
+.mitrecell.lvl2{background:rgba(124,58,237,.22);border-color:rgba(167,139,250,.5)}
+.mitrecell.lvl3{background:rgba(251,191,36,.2);border-color:rgba(251,191,36,.55)}
+.mitrecell.lvl4{background:rgba(244,63,94,.28);border-color:rgba(251,113,133,.65);
+  box-shadow:0 0 22px rgba(244,63,94,.35)}
+.heatmap{display:flex;flex-direction:column;gap:4px;overflow-x:auto;padding-bottom:4px}
+.heatrow{display:flex;gap:4px;align-items:center;min-width:760px}
+.heatday{flex:0 0 38px;color:var(--muted);font-size:.74rem;font-weight:700}
+.heatcell{flex:1;height:20px;border-radius:5px;background:rgba(150,190,255,.06);
+  border:1px solid rgba(190,225,255,.07)}
+.heatcell.head{height:auto;background:none;border:0;color:var(--faint);font-size:.66rem;
+  font-family:var(--font-mono);text-align:center}
+.heatcell.lvl1{background:rgba(45,212,191,.28)}
+.heatcell.lvl2{background:rgba(45,212,191,.5)}
+.heatcell.lvl3{background:rgba(251,191,36,.62)}
+.heatcell.lvl4{background:rgba(244,63,94,.75);box-shadow:0 0 10px rgba(244,63,94,.5)}
+@media (max-width:1180px){.grid-3{grid-template-columns:1fr}.mitre{grid-template-columns:repeat(4,1fr)}}
+@media (max-width:640px){.mitre{grid-template-columns:repeat(2,1fr)}.minigrid{grid-template-columns:repeat(2,1fr)}}
+.toplist li .topname.wide{flex-basis:54%}
+.entitylist li{flex-wrap:wrap}
+.entitylist .topname{flex:1 1 55%}
+.entitylist .entitymeta{flex:0 0 auto}
+
+/* ---------- v6: glass restored, human type + plain copy kept ----------
+   Rules for template classes introduced by the v5 copy pass, styled back
+   into the glass language (glow, translucency, rounded). */
+body{font-variant-numeric:tabular-nums}
+.brandmark{width:42px;height:42px;border-radius:50%;flex:0 0 auto;display:inline-flex;
+  align-items:center;justify-content:center;color:#e0f2fe;
+  background:radial-gradient(circle at 32% 28%,#a5f3fc,#38bdf8 38%,#6366f1 72%,#7c3aed);
+  box-shadow:0 0 26px rgba(56,189,248,.65),inset 0 -6px 14px rgba(0,0,0,.35)}
+.brandmark svg{width:22px;height:22px}
+.brandtext em{letter-spacing:.06em;text-transform:none}
+.hero h1{letter-spacing:-.01em}
+.sectionhead{text-transform:none;letter-spacing:.02em;font-size:.95rem;color:var(--text)}
+.mono-cell{font-family:var(--font-mono)}
+/* KPI sparklines (stroke colours removed from markup in v5) */
+.kpi .spark path{stroke:var(--teal);stroke-width:2;filter:drop-shadow(0 0 5px rgba(45,212,191,.55))}
+.kpi.blue .spark path{stroke:var(--blue);filter:drop-shadow(0 0 5px rgba(96,165,250,.55))}
+.kpi.violet .spark path{stroke:var(--violet);filter:drop-shadow(0 0 5px rgba(167,139,250,.55))}
+.kpi.coral .spark path{stroke:var(--red);filter:drop-shadow(0 0 5px rgba(251,113,133,.55))}
+/* gauge + donut severity colours */
+.gauge-track{stroke:rgba(148,184,255,.14)}
+.gauge-fill{stroke:var(--teal);filter:drop-shadow(0 0 8px rgba(45,212,191,.45))}
+.gauge-fill.lvl-critical{stroke:var(--red);filter:drop-shadow(0 0 8px rgba(251,113,133,.5))}
+.gauge-fill.lvl-high{stroke:var(--amber);filter:drop-shadow(0 0 8px rgba(251,191,36,.45))}
+.gauge-fill.lvl-medium{stroke:var(--blue);filter:drop-shadow(0 0 8px rgba(96,165,250,.45))}
+.sev-critical-s{stroke:var(--red)} .sev-high-s{stroke:var(--amber)}
+.sev-medium-s{stroke:var(--blue)} .sev-low-s{stroke:var(--teal)}
+.sev-critical-f{fill:var(--red)} .sev-high-f{fill:var(--amber)}
+.sev-medium-f{fill:var(--blue)} .sev-low-f{fill:var(--teal)}
+/* event-rate chart: glowing series over glass, plain axis labels kept */
+.gridline{stroke:rgba(186,220,255,.12);stroke-width:1;stroke-dasharray:4 7}
+.axislab{fill:var(--faint);font:600 12px var(--font-mono)}
+.chart-area{fill:rgba(45,212,191,.16)}
+.chart-line{fill:none;stroke-width:2.6;stroke-linecap:round}
+.chart-line.s1{stroke:var(--teal);filter:drop-shadow(0 0 6px rgba(45,212,191,.65))}
+.chart-line.s2{stroke:var(--violet);filter:drop-shadow(0 0 6px rgba(167,139,250,.6))}
+.chart-line.s3{stroke:var(--blue);filter:drop-shadow(0 0 6px rgba(96,165,250,.6))}
+.chart-dot.s1{fill:var(--teal)} .chart-dot.s2{fill:var(--violet)} .chart-dot.s3{fill:var(--blue)}
+.sev-area{fill-opacity:.45}
+.sev-line{fill:none;stroke-width:2}
+/* failed-login wave + event-type bars */
+.wave-area{fill:rgba(167,139,250,.22)}
+.wave-line{fill:none;stroke:#c4b5fd;stroke-width:2.4;stroke-linecap:round;
+  filter:drop-shadow(0 0 5px rgba(167,139,250,.55))}
+.bar-rect{fill:#4f8ef7;filter:drop-shadow(0 0 7px rgba(96,165,250,.5))}
