@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import time
@@ -219,6 +220,44 @@ class DashboardTest(unittest.TestCase):
             out = redact_text(case)
             self.assertNotIn('synthetic-secret', out, case)
             self.assertNotIn('signaturepart123', out, case)
+
+    # SOC overview stats ----------------------------------------------------
+    def test_stats_endpoint_auth_and_shape(self):
+        self.assertEqual(self.client.get('/api/stats').status_code, 401)
+        api_key = self.make_target()
+        self.ingest(api_key, {'event_id': 'st1',
+                              'event_type': 'honeytoken_access',
+                              'username': 'test_user', 'synthetic': True})
+        data = self.client.get('/api/stats?window=24h').get_json()
+        self.assertEqual(data['window'], '24h')
+        self.assertEqual(data['events'], 1)
+        self.assertEqual(data['open_incidents'], 1)
+        self.assertGreater(data['risk']['score'], 0)
+        self.assertEqual(len(data['mitre']), 14)
+        exfil = [m for m in data['mitre']
+                 if m['tactic'] == 'Exfiltration'][0]
+        self.assertEqual(exfil['n'], 1)
+        page = self.client.get('/?window=1h')
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b'MITRE ATT', page.data)
+        self.assertIn(b'Overall risk', page.data)
+
+    def test_stats_window_filter_excludes_old_events(self):
+        api_key = self.make_target()
+        self.ingest(api_key, {'event_id': 'old1',
+                              'event_type': 'page_view',
+                              'username': 'sara', 'synthetic': True})
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE events SET received_at="
+                     "datetime('now','-2 days')")
+        conn.commit(); conn.close()
+        self.assertEqual(
+            self.client.get('/api/stats?window=15m').get_json()['events'], 0)
+        self.assertEqual(
+            self.client.get('/api/stats?window=all').get_json()['events'], 1)
+        # invalid window falls back to 24h, never 500s
+        data = self.client.get('/api/stats?window=bogus').get_json()
+        self.assertEqual(data['window'], '24h')
 
 
 if __name__ == '__main__':
