@@ -20,7 +20,7 @@ from flask import (Flask, Response, abort, flash, g, redirect,
                    render_template, request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import anomaly, db as dbmod, llm_guardrails
+from . import anomaly, db as dbmod, detection, llm_guardrails, webdetect
 from .detection import evaluate_event
 from .redactor import redact_mapping, redact_text
 from .report import incidents_pdf
@@ -29,7 +29,10 @@ ROLES = ('Admin', 'Analyst', 'Viewer')
 MAX_BODY = 64 * 1024
 FIELD_LIMITS = {'event_id': 128, 'event_type': 64, 'username': 128,
                 'db_user': 128, 'table_name': 128, 'outcome': 32,
-                'query_fingerprint': 128, 'evidence': 2000}
+                'query_fingerprint': 128, 'evidence': 2000,
+                'http_method': 10, 'method': 10, 'path': 1024,
+                'url': 1024, 'request_uri': 1024, 'query_string': 2048,
+                'user_agent': 512, 'referer': 512, 'referer_host': 128}
 EVENT_TYPES = {
     'http_request', 'page_view', 'login_success', 'login_failed',
     'privilege_change', 'data_export', 'db_login_failed', 'db_grant',
@@ -48,7 +51,62 @@ TECHNIQUE_TACTIC = {
     'T1110': 'Credential Access', 'T1078': 'Initial Access',
     'T1068': 'Privilege Escalation', 'T1048': 'Exfiltration',
     'T1485': 'Impact', 'T1565': 'Impact', 'T1190': 'Initial Access',
+    'T1595': 'Reconnaissance', 'T1498': 'Impact',
+    'T1059': 'Execution', 'T1059.007': 'Execution',
+    'T1204': 'Execution',
 }
+
+# Internal category codes stay in the DB/API/filters for compatibility;
+# everything a person sees uses the famous vulnerability name first, with
+# a simple explanation of what happened underneath it.
+CATEGORY_LABELS = {
+    'A01': ('Broken Access Control',
+            'someone reached data or pages that are not theirs'),
+    'A02': ('Cryptographic Failures',
+            'secrets or data not protected properly (not visible in logs)'),
+    'A03': ('Injection',
+            'attacker input was treated as a command or query '
+            '(SQLi, XSS, command injection)'),
+    'A04': ('Insecure Design',
+            'the feature itself was designed without safety checks '
+            '(only probing visible)'),
+    'A05': ('Security Misconfiguration',
+            'settings left open or default '
+            '(scanner probing sensitive paths)'),
+    'A06': ('Vulnerable and Outdated Components',
+            'old libraries with known flaws (not visible in logs)'),
+    'A07': ('Identification and Authentication Failures',
+            'weak login checks (brute force, stuffing, spraying)'),
+    'A08': ('Software and Data Integrity Failures',
+            'updates or data changed without verification '
+            '(not visible in logs)'),
+    'A09': ('Security Logging and Monitoring Failures',
+            'attacks happen with nobody watching (this SIEM covers it)'),
+    'A10': ('Server-Side Request Forgery (SSRF)',
+            'server was tricked into calling internal addresses'),
+    'DDoS': ('Denial of Service (DDoS)',
+             'flooding the site so real users cannot reach it'),
+}
+CATEGORY_FILTER_CODES = ('A01', 'A03', 'A04', 'A05', 'A07', 'A10', 'DDoS')
+WEB_CATEGORY_LABELS = {
+    'sqli': 'SQL injection',
+    'xss': 'Cross-site scripting (XSS)',
+    'cmdi': 'Command injection',
+    'xxe': 'XML external entity (XXE)',
+    'traversal': 'Path traversal',
+    'ssrf': 'Server-Side Request Forgery (SSRF)',
+    'open_redirect': 'Open redirect',
+    'scanner': 'Scanner probing',
+}
+
+
+def category_label(code):
+    return CATEGORY_LABELS.get(code or '', (code or '', ''))[0]
+
+
+def web_category_label(code):
+    return WEB_CATEGORY_LABELS.get(code or '', (code or '').replace('_', ' '))
+
 WINDOWS = {'15m': 900, '1h': 3600, '24h': 86400, 'all': None}
 SEVERITIES = ('critical', 'high', 'medium', 'low')
 SEV_COLORS = {'critical': '#fb7185', 'high': '#fbbf24',
@@ -202,10 +260,18 @@ def create_app(config=None):
         resp.headers.setdefault('X-Frame-Options', 'DENY')
         return resp
 
+    app.template_filter('category_label')(category_label)
+    app.template_filter('web_category_label')(web_category_label)
+    app.template_filter('pattern_label')(
+        lambda value: (value or '').replace('_', ' '))
+
     @app.context_processor
     def _ctx():
         return {'user': g.user, 'lab_mode': app.config['LAB_MODE'],
-                'csrf_token': session.get('csrf', '')}
+                'csrf_token': session.get('csrf', ''),
+                'category_options': [(code, category_label(code))
+                                     for code in CATEGORY_FILTER_CODES],
+                'web_category_options': list(WEB_CATEGORY_LABELS.items())}
 
     def login_required(view):
         @wraps(view)
@@ -368,6 +434,11 @@ def create_app(config=None):
             dbmod.bump(c, 'parse_errors')
             c.commit()
             return {'error': 'invalid JSON'}, 400
+        # Contract v2.1 web fields: classify transiently on decoded
+        # path/parameter values BEFORE redaction; only category,
+        # pattern name, path template, parameter NAMES and hashes are
+        # stored — raw query values/payloads never reach the DB.
+        web = webdetect.normalize_http(payload)
         payload = redact_mapping(payload)
         # payload target_id / source_ip are NEVER trusted
         event_id = str(payload.get('event_id', ''))
@@ -379,6 +450,12 @@ def create_app(config=None):
         for field, limit in FIELD_LIMITS.items():
             if len(str(payload.get(field, ''))) > limit:
                 return {'error': f'field {field} too long'}, 400
+        if isinstance(payload.get('query_params'), dict) and (
+                len(payload['query_params']) > webdetect.MAX_PARAMS
+                or any(len(str(k)) > webdetect.MAX_PARAM_NAME
+                       or len(str(v)) > webdetect.MAX_VALUE_SCAN
+                       for k, v in payload['query_params'].items())):
+            return {'error': 'query_params too large'}, 400
         ts_iso = str(payload.get('timestamp') or dbmod.now_iso())[:40]
         try:
             datetime.fromisoformat(ts_iso.replace('Z', '+00:00'))
@@ -391,8 +468,11 @@ def create_app(config=None):
             """INSERT OR IGNORE INTO events(event_id,target_id,ts,received_at,
                username,source_ip,event_type,outcome,http_status,db_user,
                table_name,rows_returned,query_fingerprint,duration_ms,
-               synthetic,evidence)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               synthetic,evidence,http_method,path,path_template,
+               param_names,ua_family,referer_host,bytes_out,
+               request_fingerprint,web_category,web_pattern,
+               web_confidence,object_ref_hash)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (event_id, target['id'], ts_iso, dbmod.now_iso(),
              str(payload.get('username', '')), client_ip(), event_type,
              str(payload.get('outcome', '')),
@@ -404,7 +484,12 @@ def create_app(config=None):
              payload.get('duration_ms') if isinstance(
                  payload.get('duration_ms'), int) else None,
              1 if payload.get('synthetic') else 0,
-             redact_text(str(payload.get('evidence', '')))[:2000]))
+             redact_text(str(payload.get('evidence', '')))[:2000],
+             web['http_method'], web['path'], web['path_template'],
+             web['param_names'], web['ua_family'], web['referer_host'],
+             web['bytes_out'], web['request_fingerprint'],
+             web['web_category'], web['web_pattern'],
+             web['web_confidence'], web['object_ref_hash']))
         if cur.rowcount == 0:  # duplicate event_id: idempotent
             c.commit()
             return {'status': 'duplicate', 'event_id': event_id}, 200
@@ -464,7 +549,8 @@ def create_app(config=None):
 
         events = [dict(r) for r in c.execute(
             'SELECT id,target_id,ts,received_at,username,source_ip,'
-            'event_type,http_status,synthetic FROM events '
+            'event_type,http_status,synthetic,web_category,path_template '
+            'FROM events '
             'ORDER BY received_at, id')]
         incidents = [dict(r) for r in c.execute(
             'SELECT * FROM incidents ORDER BY first_seen, id')]
@@ -813,6 +899,71 @@ def create_app(config=None):
                                    key=lambda kv: -kv[1])[:8]]
         recent = list(reversed(ev[-12:]))
 
+        # ---- OWASP coverage + flood status -------------------------------
+        owasp_states = (
+            ('A01', 'detected'), ('A02', 'not from logs'),
+            ('A03', 'detected'), ('A04', 'partial'), ('A05', 'partial'),
+            ('A06', 'not from logs'), ('A07', 'detected'),
+            ('A08', 'not from logs'), ('A09', 'this SIEM'),
+            ('A10', 'detected'), ('DDoS', 'detected'),
+        )
+        owasp_rows = []
+        for code, state in owasp_states:
+            label, description = CATEGORY_LABELS[code]
+            n = sum(1 for i in inc if (i.get('category') or '') == code)
+            owasp_rows.append({
+                'code': code, 'label': label, 'description': description,
+                'state': state, 'n': n, 'pct': _pct(n, total_inc),
+                'width': min(100, n * 20) if n else 0})
+        web_events = [e for e in ev if e.get('web_category')]
+        web_counts = {}
+        for e in web_events:
+            web_counts[e['web_category']] = \
+                web_counts.get(e['web_category'], 0) + 1
+        owasp = {'rows': owasp_rows,
+                 'web_events': len(web_events),
+                 'web_by_category': sorted(web_counts.items(),
+                                           key=lambda kv: -kv[1])}
+        last_min_http = [e for e in events if e['_at']
+                         and e['_at'] >= now - timedelta(minutes=1)
+                         and e['event_type'] in ('http_request',
+                                                 'page_view')]
+        per_target_rate = {}
+        per_ip_rate = {}
+        for e in last_min_http:
+            per_target_rate[e['target_id']] = \
+                per_target_rate.get(e['target_id'], 0) + 1
+            if e['source_ip']:
+                per_ip_rate[e['source_ip']] = \
+                    per_ip_rate.get(e['source_ip'], 0) + 1
+        peak_target_rate = max(per_target_rate.values(), default=0)
+        peak_ip_rate = max(per_ip_rate.values(), default=0)
+        flood_state = ('flood' if peak_target_rate
+                       >= detection.FLOOD_TARGET_PER_MIN
+                       or peak_ip_rate >= detection.FLOOD_IP_PER_MIN
+                       else 'elevated' if peak_target_rate
+                       >= detection.FLOOD_TARGET_PER_MIN // 2
+                       else 'normal')
+        flood = {
+            'state': flood_state,
+            'rate_per_min': len(last_min_http),
+            'peak_target_rate': peak_target_rate,
+            'peak_ip_rate': peak_ip_rate,
+            'target_threshold': detection.FLOOD_TARGET_PER_MIN,
+            'ip_threshold': detection.FLOOD_IP_PER_MIN,
+            'distinct_ips': len(per_ip_rate),
+            'top_talkers': [{'name': k, 'n': v,
+                             'pct': _pct(v, len(last_min_http)),
+                             'width': round(100 * v / peak_ip_rate)
+                             if peak_ip_rate else 0}
+                            for k, v in sorted(
+                                per_ip_rate.items(),
+                                key=lambda kv: -kv[1])[:5]],
+            'incidents_window': sum(
+                1 for i in inc
+                if (i.get('category') or '') == 'DDoS'),
+        }
+
         return {'window': window, 'window_label': window_label,
                 'generated_at': now.isoformat(timespec='seconds'),
                 'kpis': kpis, 'stats': stats, 'chart': chart,
@@ -824,7 +975,8 @@ def create_app(config=None):
                 'entity_risk': entity_risk, 'auth': auth, 'ops': ops,
                 'detectors': detectors, 'db_panel': db_panel,
                 'heatmap': heatmap, 'distinct_days': distinct_days,
-                'ingest': ingest, 'ticker': ticker}
+                'ingest': ingest, 'ticker': ticker, 'owasp': owasp,
+                'flood': flood}
 
     @app.route('/')
     @login_required
@@ -861,7 +1013,8 @@ def create_app(config=None):
                 'detectors': soc['detectors'],
                 'ingest': {k: v for k, v in soc['ingest'].items()
                            if k != 'targets'},
-                'synthetic_share_pct': soc['stats']['synthetic_share_pct']}
+                'synthetic_share_pct': soc['stats']['synthetic_share_pct'],
+                'owasp': soc['owasp'], 'flood': soc['flood']}
 
     @app.route('/incidents')
     @login_required
@@ -869,7 +1022,7 @@ def create_app(config=None):
         c = conn()
         filters = {k: request.args.get(k, '').strip()
                    for k in ('username', 'source_ip', 'severity',
-                             'target_id', 'q')}
+                             'target_id', 'q', 'category')}
         page = max(1, request.args.get('page', 1, type=int))
         per_page = 20
         clauses, params = [], []
@@ -889,6 +1042,11 @@ def create_app(config=None):
         if filters['target_id'].isdigit():
             clauses.append('i.target_id=?')
             params.append(int(filters['target_id']))
+        if filters['category'] in ('A01', 'A02', 'A03', 'A04', 'A05',
+                                    'A06', 'A07', 'A08', 'A09', 'A10',
+                                    'DDoS'):
+            clauses.append('i.category=?')
+            params.append(filters['category'])
         where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
         total = c.execute(f'SELECT COUNT(*) n FROM incidents i {where}',
                           params).fetchone()['n']
@@ -909,7 +1067,8 @@ def create_app(config=None):
         c = conn()
         filters = {k: request.args.get(k, '').strip()[:128]
                    for k in ('username', 'source_ip', 'event_type',
-                             'target_id', 'since', 'until')}
+                             'target_id', 'since', 'until',
+                             'web_category')}
         page = max(1, request.args.get('page', 1, type=int))
         per_page = 25
         clauses, params = [], []
@@ -925,6 +1084,11 @@ def create_app(config=None):
         if filters['target_id'].isdigit():
             clauses.append('e.target_id=?')
             params.append(int(filters['target_id']))
+        if filters['web_category'] in ('sqli', 'xss', 'cmdi', 'xxe',
+                                        'traversal', 'ssrf',
+                                        'open_redirect', 'scanner'):
+            clauses.append('e.web_category=?')
+            params.append(filters['web_category'])
         if filters['since']:
             clauses.append('e.received_at>=?')
             params.append(filters['since'])

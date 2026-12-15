@@ -22,7 +22,13 @@ CREATE TABLE IF NOT EXISTS events(
   db_user TEXT DEFAULT '', table_name TEXT DEFAULT '',
   rows_returned INTEGER, query_fingerprint TEXT DEFAULT '',
   duration_ms INTEGER, synthetic INTEGER NOT NULL DEFAULT 0,
-  evidence TEXT DEFAULT '');
+  evidence TEXT DEFAULT '',
+  http_method TEXT DEFAULT '', path TEXT DEFAULT '',
+  path_template TEXT DEFAULT '', param_names TEXT DEFAULT '',
+  ua_family TEXT DEFAULT '', referer_host TEXT DEFAULT '',
+  bytes_out INTEGER, request_fingerprint TEXT DEFAULT '',
+  web_category TEXT DEFAULT '', web_pattern TEXT DEFAULT '',
+  web_confidence TEXT DEFAULT '', object_ref_hash TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS incidents(
   id INTEGER PRIMARY KEY, dedup_key TEXT UNIQUE NOT NULL,
   target_id INTEGER REFERENCES targets(id), title TEXT NOT NULL,
@@ -32,7 +38,7 @@ CREATE TABLE IF NOT EXISTS incidents(
   first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
   disposition TEXT NOT NULL DEFAULT 'OPEN'
     CHECK(disposition IN ('OPEN','INVESTIGATING','CONTAINED','FALSE_POSITIVE')),
-  synthetic INTEGER NOT NULL DEFAULT 0);
+  synthetic INTEGER NOT NULL DEFAULT 0, category TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS incident_events(
   incident_id INTEGER NOT NULL REFERENCES incidents(id),
   event_id INTEGER NOT NULL REFERENCES events(id),
@@ -73,10 +79,35 @@ def connect(path):
     return conn
 
 
+# Columns added after the first release; applied to existing databases
+# in place (backward compatible, no data loss, safe to re-run).
+_MIGRATIONS = {
+    'events': {
+        'http_method': "TEXT DEFAULT ''", 'path': "TEXT DEFAULT ''",
+        'path_template': "TEXT DEFAULT ''",
+        'param_names': "TEXT DEFAULT ''", 'ua_family': "TEXT DEFAULT ''",
+        'referer_host': "TEXT DEFAULT ''", 'bytes_out': 'INTEGER',
+        'request_fingerprint': "TEXT DEFAULT ''",
+        'web_category': "TEXT DEFAULT ''",
+        'web_pattern': "TEXT DEFAULT ''",
+        'web_confidence': "TEXT DEFAULT ''",
+        'object_ref_hash': "TEXT DEFAULT ''",
+    },
+    'incidents': {'category': "TEXT DEFAULT ''"},
+}
+
+
 def init_db(path):
     conn = connect(path)
     try:
         conn.executescript(SCHEMA)
+        for table, columns in _MIGRATIONS.items():
+            existing = {r['name'] for r in
+                        conn.execute(f'PRAGMA table_info({table})')}
+            for name, decl in columns.items():
+                if name not in existing:
+                    conn.execute(
+                        f'ALTER TABLE {table} ADD COLUMN {name} {decl}')
         conn.commit()
     finally:
         conn.close()
