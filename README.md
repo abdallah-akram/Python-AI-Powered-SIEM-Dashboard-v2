@@ -21,12 +21,17 @@ reviewed on its own. Keep this repository **private**.
 - **Targets** — Admin-only creation, per-target API key shown once and stored
   as a salted hash, rotate/revoke, last-used time, per-key rate limit.
   There is deliberately **no log-path field and no trust flags**.
-- **Ingest contract v2** — `POST /api/v2/ingest` with `X-API-Key`,
+- **Ingest contract v2 / v2.1** — `POST /api/v2/ingest` with `X-API-Key`,
   `X-Timestamp`, and `X-Signature` = HMAC-SHA256(api_key, timestamp + "." + body).
   Anti-replay window (5 min), `event_id` idempotency, 64 KB body cap (413),
   field-length limits (400), payload `target_id`/`source_ip` never trusted,
   `X-Forwarded-For` honoured only from `SIEM_TRUSTED_PROXIES`,
-  `dropped_events` / `parse_errors` counters.
+  `dropped_events` / `parse_errors` counters. **v2.1 web fields**
+  (optional, backward compatible): `http_method`, `path`/`url`,
+  `query_params`/`query_string`, `user_agent`, `referer`, `bytes_out`.
+  Parameter values are classified transiently for web-attack patterns
+  and then dropped — only parameter names, path template, hashes and
+  the matched category/pattern are stored, never raw values.
 - **Redactor** — JSON secrets, JWTs, Bearer/Basic, URL credentials, cookies
   and session IDs are redacted before storage. Raw SQL is never stored;
   database events carry fingerprint/table/rows/duration only.
@@ -38,7 +43,14 @@ reviewed on its own. Keep this repository **private**.
   Arabic/English deterministic explanation with severity-floor guardrail
   (`llm_guardrails.py`: untrusted-telemetry delimiting, sanitisation,
   output validation; no external LLM is called). Lab mode adds a stdlib
-  statistical baseline detector (`anomaly.py`): retrain with an explicit
+  **OWASP + flood pack** (`webdetect.py`, `docs/OWASP_COVERAGE.md`):
+  server-side SQLi/XSS/command-injection/XXE/traversal/SSRF pattern
+  classification, IDOR + admin-probing + scanner bursts, credential
+  stuffing / password spraying, and volumetric/error flood detection
+  with documented env-overridable thresholds. Cryptographic Failures, Vulnerable and Outdated Components,
+  and Software and Data Integrity Failures are explicitly not detectable from
+  logs and are not claimed. Lab mode
+  adds a stdlib statistical baseline detector (`anomaly.py`): retrain with an explicit
   baseline-poisoning confirmation, SHA-256-verified model artifact
   (tamper = refused), evaluate flags rare events as method
   `statistical`. **No automatic blocking — the analyst decides.**
@@ -107,6 +119,7 @@ the dashboard as Admin):
 
 ```bash
 SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_sender.py
+SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_owasp_sender.py --flood 320
 ```
 
 ## Roles
@@ -124,7 +137,8 @@ SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_sender.py
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-See `docs/PART1_COMPLIANCE.md` for the phase-by-phase Part 1 audit
+See `docs/OWASP_COVERAGE.md` for the OWASP Top 10 mapping and exact
+thresholds, `docs/PART1_COMPLIANCE.md` for the phase-by-phase Part 1 audit
 (Done/Partial/Missing with evidence) and `docs/IMPLEMENTATION_REPORT.md`
 for the original build report. Note: the Arabic project guide is not in
 this repo, so it is not updated here.
