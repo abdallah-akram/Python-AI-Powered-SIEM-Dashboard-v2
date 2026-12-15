@@ -1,9 +1,9 @@
 ---
 version: alpha
-name: Frosted SOC Glass
-description: Premium glassmorphism for a live SOC dashboard — frosted panels floating over a deep-navy aurora field.
-# Source: the user's old-dashboard reference screenshot (2026-12-15 guide,
-# image 2). All color/size values below are APPROXIMATE, read from that image
+name: Aurora Glass Shell
+description: One big frosted-glass app shell floating over dark-navy aurora blobs; left glass sidebar, icon KPI cards with honest percentages, glowing multi-line charts, donut and bar statistics — all from real DB data.
+# Source v3: user reference image 2026-12-16 (glass shell, sidebar, KPI
+# icon tiles, multi-line chart, donut, bars) + old-dashboard screenshot. All color/size values below are APPROXIMATE, read from that image
 # at the user's explicit request for this look; they are not measured from
 # the old code (unavailable) and may be corrected by the user.
 colors:
@@ -11,9 +11,10 @@ colors:
   bg-navy: "#0a1020"
   glow-teal: "#0f766e"
   glow-violet: "#4c1d95"
-  glass-fill: "rgba(148, 184, 255, 0.06)"
-  glass-fill-strong: "rgba(148, 184, 255, 0.10)"
-  glass-border: "rgba(186, 220, 255, 0.16)"
+  glass-fill: "rgba(150, 190, 255, 0.045)"
+  glass-fill-strong: "rgba(150, 190, 255, 0.085)"
+  glass-shell: "rgba(120, 165, 255, 0.055)"
+  glass-border: "rgba(190, 225, 255, 0.22)"
   glass-highlight: "rgba(255, 255, 255, 0.10)"
   text: "#f2f6ff"
   text-muted: "#a7b6cf"
@@ -198,3 +199,31 @@ chart panel (inline SVG from real event buckets).
 - Don't use purple-on-white or any light theme; this system is dark glass.
 - Don't invent status values (no fake "UNDER ATTACK" without real incidents).
 - Don't hard-code colors/radii/spacing outside these tokens.
+
+
+## Aurora Glass Shell (v3, 2026-12-16)
+
+Philosophy: the whole product is one transparent glass instrument floating
+over a dark aurora field. Panels are barely lighter than the background;
+depth comes from blur (22px, saturate 160%), thin bright borders, inset
+top highlights and colored glow, never from opaque fills. Color is signal
+only: teal = live/events, blue = incidents, violet = AI/targets/failed
+logins, coral/red = errors/critical, amber = caution/LAB, green = confirmed.
+
+Layout grammar (from the user's reference): left glass sidebar (logo orb,
+icon+label nav with gradient active pill, user at bottom), top bar with
+search pill + status pills + avatar orb, 4 KPI glass cards (colored icon
+tile, huge number, honest labelled percentage, progress bar, sparkline),
+glowing smooth multi-line chart (2fr) beside a severity donut with %
+legend (1fr), events table (2fr) beside bars + failed-login wave (1fr).
+
+Statistics rule: every percentage/statistic is computed server-side from
+the real database and labelled with its exact definition (e.g. "% of open
+incidents critical/high", "parse-error rate"). No invented deltas, no
+fake series; empty states stay honest. Charts are inline SVG, smooth
+Catmull-Rom paths, shared axis, adaptive window always labelled.
+
+Do: keep glass translucent enough that aurora blobs show through; keep
+text near-white; respect prefers-reduced-motion; collapse sidebar to a
+top bar on mobile. Don't: opaque panels, external fonts/CDN, emoji icons
+(inline SVG only), decorative numbers without a definition.
