@@ -88,8 +88,10 @@ with an honest limit · **Missing** = not present.
   over fetched rows. Fine at lab/demo scale, needs SQL aggregation,
   indexes and a queue before production volume.
 - Statistical detector is a rarity baseline, not Isolation Forest/ML;
-  Sigma engine, DDoS detection and GeoIP from the original project are
-  not ported and not claimed.
+  Sigma engine and GeoIP from the original project are not ported and
+  not claimed. (Update: an OWASP + flood detection pack was added
+  after Part 1 — see `docs/OWASP_COVERAGE.md`; it detects attacks
+  from logs, it is not vulnerability scanning.)
 - No external LLM call by design in Part 1; guardrails are ready for one.
 - No user-management UI (CLI/env only), no MTTR (no closed-at timestamp),
   auto-refresh updates headline numbers; charts refresh on reload.
