@@ -30,19 +30,28 @@ reviewed on its own. Keep this repository **private**.
 - **Redactor** — JSON secrets, JWTs, Bearer/Basic, URL credentials, cookies
   and session IDs are redacted before storage. Raw SQL is never stored;
   database events carry fingerprint/table/rows/duration only.
-- **Detection (deterministic, rule-based)** — failed-login burst, and
+- **Detection (deterministic, rule-based + statistical)** — failed-login burst, and
   login-story correlation (failed burst → success → privilege change / data
   export) into one incident; database fixture rules (failed DB login,
   GRANT/REVOKE, DROP/ALTER, bulk export, injection pattern, honeytoken
   access). Explained risk score, MITRE labels, detection-method label,
-  Arabic/English deterministic explanation with severity-floor guardrail.
-  **No automatic blocking — the analyst decides.**
+  Arabic/English deterministic explanation with severity-floor guardrail
+  (`llm_guardrails.py`: untrusted-telemetry delimiting, sanitisation,
+  output validation; no external LLM is called). Lab mode adds a stdlib
+  statistical baseline detector (`anomaly.py`): retrain with an explicit
+  baseline-poisoning confirmation, SHA-256-verified model artifact
+  (tamper = refused), evaluate flags rare events as method
+  `statistical`. **No automatic blocking — the analyst decides.**
 - **Dashboard** — dark SOC identity, Live view with KPIs and per-target
   connection health (Connected / LOST / NO_LOG_SOURCE, last event,
   dropped/parse counters), Unified Live Incidents with server-side
   search/filter + pagination, incident timeline + redacted evidence +
   triage with history, Admin target management, analyst audit log,
-  formula-injection-safe CSV export, honest empty states, mobile-usable.
+  formula-injection-safe CSV export and stdlib PDF export, events
+  search/filter page, authenticated SSE live stream with visible
+  disconnect state, per-target ingest lag + clock-skew warning,
+  append-only audit log (DB triggers), honest empty states,
+  mobile-usable.
 
 ## Part B — deferred (not in this repo)
 
@@ -78,7 +87,20 @@ users exist yet).
 
 Useful env vars: `SIEM_DB_PATH`, `SIEM_HOST` (default `127.0.0.1`; anything
 else logs a loud warning), `SIEM_PORT`, `SIEM_COOKIE_SECURE=1` behind HTTPS,
-`SIEM_TRUSTED_PROXIES` (comma-separated), `SIEM_INGEST_RATE_PER_MIN`.
+`SIEM_TRUSTED_PROXIES` (comma-separated), `SIEM_INGEST_RATE_PER_MIN`,
+`SIEM_MODEL_PATH`, `SIEM_RETENTION_DAYS` (0 = keep everything).
+
+Operations (SIEM side only):
+
+```bash
+.venv/bin/python -m siem_dashboard.cli purge --retention-days 90
+.venv/bin/python -m siem_dashboard.cli backup --to backups/siem.db
+.venv/bin/python -m siem_dashboard.cli restore --from backups/siem.db --overwrite
+```
+
+Retention deletes old events/incidents, never audit-log rows. Restore
+verifies integrity and refuses to overwrite unless `--overwrite` is given
+(stop the app first).
 
 Try the ingest contract with synthetic fixtures (after creating a target in
 the dashboard as Admin):
@@ -102,5 +124,7 @@ SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_sender.py
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-See `docs/IMPLEMENTATION_REPORT.md` for what was built, exact test results,
-and what was not done.
+See `docs/PART1_COMPLIANCE.md` for the phase-by-phase Part 1 audit
+(Done/Partial/Missing with evidence) and `docs/IMPLEMENTATION_REPORT.md`
+for the original build report. Note: the Arabic project guide is not in
+this repo, so it is not updated here.
