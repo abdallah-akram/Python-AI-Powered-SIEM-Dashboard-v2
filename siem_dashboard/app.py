@@ -41,6 +41,62 @@ def _env_bool(name, default=False):
     return os.environ.get(name, str(default)).lower() in ('1', 'true', 'yes')
 
 
+def _pct(part, whole):
+    """Honest percentage with a zero-division guard (0 when no base)."""
+    return round(100.0 * part / whole, 1) if whole else 0.0
+
+
+def _smooth_path(values, width=720, height=210, pad_top=18, pad_bottom=14):
+    """Catmull-Rom -> cubic Bezier smooth SVG path for a bucket series.
+
+    Returns (path_d, area_d, last_x, last_y, peak). All values are real
+    bucket counts; scaling is shared via the caller-supplied peak in
+    _series_paths when several series must share one axis.
+    """
+    peak = max(values) if values else 0
+    return _series_paths([values], width, height, pad_top, pad_bottom)[0] \
+        + (peak,)
+
+
+def _series_paths(series_list, width=720, height=210, pad_top=18,
+                  pad_bottom=14):
+    """Smooth paths for several series on one shared axis."""
+    peak = max([max(s) if s else 0 for s in series_list] + [0])
+    usable = height - pad_top - pad_bottom
+    out = []
+    for values in series_list:
+        n = len(values)
+        pts = []
+        for i, v in enumerate(values):
+            x = round(i * width / max(n - 1, 1), 1)
+            y = round(height - pad_bottom
+                      - (v / peak * usable if peak else 0), 1)
+            pts.append((x, y))
+        if not pts:
+            out.append(('', '', 0, height - pad_bottom))
+            continue
+        d = f'M {pts[0][0]},{pts[0][1]}'
+        for i in range(len(pts) - 1):
+            p0 = pts[max(i - 1, 0)]
+            p1, p2 = pts[i], pts[i + 1]
+            p3 = pts[min(i + 2, len(pts) - 1)]
+            c1 = (round(p1[0] + (p2[0] - p0[0]) / 6, 1),
+                  round(p1[1] + (p2[1] - p0[1]) / 6, 1))
+            c2 = (round(p2[0] - (p3[0] - p1[0]) / 6, 1),
+                  round(p2[1] - (p3[1] - p1[1]) / 6, 1))
+            d += f' C {c1[0]},{c1[1]} {c2[0]},{c2[1]} {p2[0]},{p2[1]}'
+        area = (d + f' L {pts[-1][0]},{height - pad_bottom} '
+                f'L {pts[0][0]},{height - pad_bottom} Z')
+        out.append((d, area, pts[-1][0], pts[-1][1]))
+    return out
+
+
+def _spark(values, width=96, height=30):
+    """Tiny sparkline path from real bucket counts (flat when empty)."""
+    path, _area, _x, _y, _peak = _smooth_path(values, width, height, 3, 3)
+    return path
+
+
 def create_app(config=None):
     app = Flask(__name__)
     app.config.update(
@@ -343,52 +399,172 @@ def create_app(config=None):
     @login_required
     def index():
         c = conn()
-        kpis = {
-            'events': c.execute('SELECT COUNT(*) n FROM events').fetchone()['n'],
-            'open_incidents': c.execute(
-                "SELECT COUNT(*) n FROM incidents WHERE disposition='OPEN'"
-            ).fetchone()['n'],
-            'targets': c.execute(
-                'SELECT COUNT(*) n FROM targets WHERE revoked=0').fetchone()['n'],
-            'counters': dbmod.counters(c),
-        }
-        recent = c.execute(
-            'SELECT * FROM events ORDER BY id DESC LIMIT 25').fetchall()
-        # Honest chart: events per 10s bucket over the last 5 minutes,
-        # computed from real received_at timestamps (30 buckets).
+        counters = dbmod.counters(c)
+        total_events = c.execute(
+            'SELECT COUNT(*) n FROM events').fetchone()['n']
+        open_incidents = c.execute(
+            "SELECT COUNT(*) n FROM incidents WHERE disposition='OPEN'"
+        ).fetchone()['n']
+        total_incidents = c.execute(
+            'SELECT COUNT(*) n FROM incidents').fetchone()['n']
+        crit_high_open = c.execute(
+            "SELECT COUNT(*) n FROM incidents WHERE disposition='OPEN' "
+            "AND severity IN ('critical','high')").fetchone()['n']
+        targets_n = c.execute(
+            'SELECT COUNT(*) n FROM targets WHERE revoked=0').fetchone()['n']
+        health = _target_health(c)
+        connected = sum(1 for h in health
+                        if not h['revoked'] and h['state'] == 'Connected')
+        failed_total = c.execute(
+            "SELECT COUNT(*) n FROM events WHERE event_type='login_failed'"
+        ).fetchone()['n']
+        synthetic_n = c.execute(
+            'SELECT COUNT(*) n FROM events WHERE synthetic=1'
+        ).fetchone()['n']
+
+        # Adaptive honest window: sparse/new data reads best over 60s,
+        # a busy hour over 60m. The label always states the real window.
         now = datetime.now(timezone.utc)
-        buckets = [0] * 30
-        for row in c.execute(
-                "SELECT received_at FROM events WHERE received_at >= "
-                "datetime('now','-5 minutes')"):
+        rows_60m = c.execute(
+            "SELECT received_at,event_type FROM events "
+            "WHERE received_at >= datetime('now','-60 minutes')").fetchall()
+        inc_60m = c.execute(
+            "SELECT first_seen FROM incidents "
+            "WHERE first_seen >= datetime('now','-60 minutes')").fetchall()
+
+        def _parse(v):
             try:
-                ts = datetime.fromisoformat(row['received_at'])
+                return datetime.fromisoformat(v)
             except (TypeError, ValueError):
-                continue
+                return None
+
+        stamps = [t for t in (_parse(r['received_at']) for r in rows_60m)
+                  if t]
+        span = (max(stamps) - min(stamps)).total_seconds() if stamps else 0
+        if stamps and span <= 90:
+            window_s, bucket_s, label = 60, 2, 'last 60 seconds · 2s buckets'
+        elif stamps and span <= 600:
+            window_s, bucket_s, label = 300, 10, 'last 5 minutes · 10s buckets'
+        else:
+            window_s, bucket_s, label = 3600, 120, \
+                'last 60 minutes · 2m buckets'
+        n_buckets = window_s // bucket_s
+        total_b = [0] * n_buckets
+        failed_b = [0] * n_buckets
+        inc_b = [0] * n_buckets
+
+        def _bucket(ts):
             age = (now - ts).total_seconds()
-            idx = 29 - int(age // 10)
-            if 0 <= idx < 30:
-                buckets[idx] += 1
-        peak = max(buckets) if buckets else 0
-        pts = []
-        for i, v in enumerate(buckets):
-            x = round(i * 720 / 29, 1)
-            y = round(168 - (v / peak * 148 if peak else 0), 1)
-            pts.append(f'{x},{y}')
-        chart = {'points': ' '.join(pts), 'peak': peak,
-                 'total_5m': sum(buckets)}
+            idx = n_buckets - 1 - int(age // bucket_s)
+            return idx if 0 <= idx < n_buckets else None
+
+        for r in rows_60m:
+            ts = _parse(r['received_at'])
+            if ts is None:
+                continue
+            idx = _bucket(ts)
+            if idx is None:
+                continue
+            total_b[idx] += 1
+            if r['event_type'] == 'login_failed':
+                failed_b[idx] += 1
+        for r in inc_60m:
+            ts = _parse(r['first_seen'])
+            if ts is None:
+                continue
+            idx = _bucket(ts)
+            if idx is not None:
+                inc_b[idx] += 1
+        paths = _series_paths([total_b, failed_b, inc_b])
+        chart = {
+            'label': label, 'total_window': sum(total_b),
+            'failed_window': sum(failed_b), 'inc_window': sum(inc_b),
+            'peak': max(total_b) if total_b else 0,
+            'series': [
+                {'name': 'All events', 'color': '#2dd4bf',
+                 'path': paths[0][0], 'area': paths[0][1],
+                 'x': paths[0][2], 'y': paths[0][3]},
+                {'name': 'Failed logins', 'color': '#a78bfa',
+                 'path': paths[1][0], 'area': '',
+                 'x': paths[1][2], 'y': paths[1][3]},
+                {'name': 'Incidents created', 'color': '#60a5fa',
+                 'path': paths[2][0], 'area': '',
+                 'x': paths[2][2], 'y': paths[2][3]},
+            ],
+        }
+
+        # Donut: incidents by severity, with real percentages.
+        sev_colors = {'critical': '#fb7185', 'high': '#fbbf24',
+                      'medium': '#60a5fa', 'low': '#2dd4bf'}
+        sev_rows = {r['severity']: r['n'] for r in c.execute(
+            'SELECT severity, COUNT(*) n FROM incidents GROUP BY severity')}
+        donut, offset = [], 0.0
+        circumference = 439.8  # 2*pi*70
+        for sev in ('critical', 'high', 'medium', 'low'):
+            n = sev_rows.get(sev, 0)
+            share = _pct(n, total_incidents)
+            dash = round(share / 100 * circumference, 1)
+            donut.append({'severity': sev, 'n': n, 'pct': share,
+                          'color': sev_colors[sev], 'dash': dash,
+                          'gap': round(circumference - dash, 1),
+                          'offset': round(-offset, 1)})
+            offset += dash
+
+        # Bars: events by type (top 8), share of all events.
+        type_rows = c.execute(
+            'SELECT event_type, COUNT(*) n FROM events '
+            'GROUP BY event_type ORDER BY n DESC LIMIT 8').fetchall()
+        type_peak = max([r['n'] for r in type_rows] + [0])
+        bars = [{'type': r['event_type'], 'n': r['n'],
+                 'pct': _pct(r['n'], total_events),
+                 'height': max(6, round(108 * r['n'] / type_peak)) if type_peak
+                 else 0,
+                 'label': r['event_type'].replace('_', ' ')} for r in type_rows]
+
+        parse_errors = counters.get('parse_errors', 0)
+        stats = {
+            'events_last5_pct': _pct(sum(total_b[-30:]) if bucket_s == 10
+                                     else c.execute(
+                                         "SELECT COUNT(*) n FROM events "
+                                         "WHERE received_at >= "
+                                         "datetime('now','-5 minutes')"
+                                     ).fetchone()['n'], total_events),
+            'crit_high_pct': _pct(crit_high_open, open_incidents),
+            'connected_pct': _pct(connected, targets_n),
+            'parse_rate_pct': _pct(parse_errors,
+                                   total_events + parse_errors),
+            'failed_share_pct': _pct(failed_total, total_events),
+            'synthetic_share_pct': _pct(synthetic_n, total_events),
+            'failed_total': failed_total,
+            'spark_events': _spark(total_b),
+            'spark_incidents': _spark(inc_b),
+            'spark_failed': _spark(failed_b),
+            'wave_failed': _spark(failed_b, width=320, height=84),
+            'spark_flat': _spark([0] * n_buckets),
+        }
+        kpis = {'events': total_events, 'open_incidents': open_incidents,
+                'targets': targets_n, 'counters': counters}
+        recent = c.execute(
+            'SELECT * FROM events ORDER BY id DESC LIMIT 12').fetchall()
         return render_template('index.html', kpis=kpis, recent=recent,
-                               health=_target_health(c), chart=chart)
+                               health=health, chart=chart, stats=stats,
+                               donut=donut, donut_total=total_incidents,
+                               bars=bars)
 
     @app.route('/incidents')
     @login_required
     def incidents():
         c = conn()
         filters = {k: request.args.get(k, '').strip()
-                   for k in ('username', 'source_ip', 'severity', 'target_id')}
+                   for k in ('username', 'source_ip', 'severity',
+                             'target_id', 'q')}
         page = max(1, request.args.get('page', 1, type=int))
         per_page = 20
         clauses, params = [], []
+        if filters['q']:
+            clauses.append('(i.title LIKE ? OR i.username LIKE ? '
+                           'OR i.source_ip LIKE ? OR i.severity LIKE ?)')
+            params += [f"%{filters['q']}%"] * 4
         if filters['username']:
             clauses.append('i.username LIKE ?')
             params.append(f"%{filters['username']}%")
