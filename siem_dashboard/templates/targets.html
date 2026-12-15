@@ -1,14 +1,14 @@
 {% extends 'base.html' %}{% block content %}
 <section class="card reveal reveal-4">
-<h1>Register Owned Website for Live Monitoring</h1>
-<p class="muted">A URL alone cannot see attacks. Registration creates a per-target API key for the ingest contract; the website connector itself is Part B (deferred). Only register sites you own or have written authorization to monitor. There is deliberately no log-path field and no trust flags.</p>
+<h1>Targets</h1>
+<p class="muted">Registering a site creates its API key. That alone does not monitor anything: the site still needs its connector, which comes later. Only add sites you own or have written permission to monitor. There is no log-path field here, on purpose.</p>
 {% if new_key %}<div class="flash">API key for {{ new_key_for }} (shown once, store it as a secret): <code>{{ new_key }}</code></div>{% endif %}
 <form method="post" action="{{ url_for('create_target') }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-<label>Website Name <input name="name" required></label>
-<label>Website URL <input name="url" placeholder="https://example.com"></label>
-<button type="submit">Register Target &amp; Generate API Key</button></form>
-<h2>Targets</h2>
+<label>Site name <input name="name" required></label>
+<label>Site URL <input name="url" placeholder="https://example.com"></label>
+<button type="submit">Register and create API key</button></form>
+<h2>Registered targets</h2>
 {% if rows %}<div class="tablewrap"><table>
 <thead><tr><th>Name</th><th>URL</th><th>Key ID</th><th>Revoked</th><th>Last used</th><th>Actions</th></tr></thead>
 <tbody>

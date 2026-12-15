@@ -1,121 +1,290 @@
-{% extends 'base.html' %}{% block content %}
+{% extends 'base.html' %}
+{% macro toplist(title, rows, note) %}
+<section class="card">
+<div class="panelhead"><h2>{{ title }}</h2><span class="panelnote">{{ note }}</span></div>
+{% if rows %}<ul class="toplist">
+{% for r in rows %}<li><span class="topname" title="{{ r.name }}">{{ r.name }}</span>
+<svg class="topbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="8" rx="4"/><rect class="fill" width="{{ r.width }}" height="8" rx="4"/></svg>
+<b>{{ r.n }}</b><small>{{ r.pct }}%</small></li>{% endfor %}
+</ul>{% else %}<p class="empty">No data in this window yet.</p>{% endif %}
+</section>
+{% endmacro %}
+{% block content %}
+
+<section class="card controlbar reveal reveal-3" aria-label="Dashboard controls">
+  <div class="controlgroup" role="group" aria-label="Time window">
+    <span class="controllabel">Window</span>
+    {% for w in windows %}<a class="chip {{ 'active' if w == window else '' }}" href="{{ url_for('index', window=w) }}">{{ w }}</a>{% endfor %}
+  </div>
+  <div class="controlgroup">
+    <span class="pill paused" id="live-indicator"><span class="dot"></span><span id="live-text">Paused</span></span>
+    <button type="button" class="ghost small" id="autorefresh-toggle" aria-pressed="false">Auto-refresh: off</button>
+    <a class="button ghost small" href="{{ url_for('index', window=window) }}">Refresh now</a>
+    <span class="panelnote">Updated <span class="mono" id="stats-updated">{{ soc.generated_at }}</span> · {{ soc.window_label }}</span>
+  </div>
+  <div class="controlgroup" aria-label="Quick filters">
+    <span class="controllabel">Quick filters</span>
+    <a class="chip" href="{{ url_for('incidents', severity='critical') }}">Critical</a>
+    <a class="chip" href="{{ url_for('incidents', severity='high') }}">High</a>
+    <a class="chip" href="{{ url_for('incidents', q='honeytoken') }}">Honeytoken</a>
+    <a class="chip" href="{{ url_for('incidents', q='database') }}">Database</a>
+    <a class="chip" href="{{ url_for('incidents', q='login') }}">Login story</a>
+  </div>
+</section>
+
+{% if soc.ticker %}
+<section class="ticker reveal reveal-3" aria-label="Recent critical incidents">
+  <span class="tickerlabel">Critical, still open:</span>
+  {% for i in soc.ticker %}<a href="{{ url_for('incident_detail', incident_id=i.id) }}">INC-{{ i.id }} · {{ i.title }} · risk {{ i.risk_score }} · {{ i.username or '—' }} · {{ i.source_ip or '—' }}{% if i.synthetic %} · synthetic{% endif %}</a>{% endfor %}
+</section>
+{% endif %}
+
 <section class="kpis reveal reveal-3">
 <div class="kpi teal">
-  <div class="kpihead"><span class="icontile teal"><svg viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8M15 7h6v6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Live events</span></div>
-  <b>{{ kpis.events }}</b>
-  <div class="kpisub"><span class="pct teal">{{ stats.events_last5_pct }}%</span><small>of all events arrived in the last 5 minutes</small></div>
-  <svg class="progress" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill" width="{{ stats.events_last5_pct }}" height="6" rx="3"/></svg>
-  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_events }}" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linecap="round"/></svg>
+  <div class="kpihead"><span class="icontile teal"><svg viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8M15 7h6v6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Events · {{ window }}</span></div>
+  <b data-live="events">{{ kpis.events }}</b>
+  <div class="kpisub"><span class="pct teal">{{ stats.synthetic_share_pct }}%</span><small>synthetic · {{ kpis.events_all }} events all time</small></div>
+  <svg class="progress" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill" width="{{ stats.synthetic_share_pct }}" height="6" rx="3"/></svg>
+  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_events }}" fill="none" stroke-width="1.4" stroke-linecap="round"/></svg>
 </div>
 <div class="kpi blue">
   <div class="kpihead"><span class="icontile blue"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 7.7-8 9-4.6-1.3-8-4.5-8-9V6z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/><path d="M12 8v5M12 16.5v.1" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><span>Open incidents</span></div>
-  <b>{{ kpis.open_incidents }}</b>
-  <div class="kpisub"><span class="pct blue">{{ stats.crit_high_pct }}%</span><small>of open incidents are critical / high</small></div>
+  <b data-live="open_incidents">{{ kpis.open_incidents }}</b>
+  <div class="kpisub"><span class="pct blue">{{ stats.crit_high_pct }}%</span><small>of open incidents are critical / high · {{ donut_total }} in window</small></div>
   <svg class="progress blue" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill" width="{{ stats.crit_high_pct }}" height="6" rx="3"/></svg>
-  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_incidents }}" fill="none" stroke="#60a5fa" stroke-width="2" stroke-linecap="round"/></svg>
+  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_incidents }}" fill="none" stroke-width="1.4" stroke-linecap="round"/></svg>
 </div>
 <div class="kpi violet">
   <div class="kpihead"><span class="icontile violet"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="12" cy="12" r="3.2" fill="currentColor"/></svg></span><span>Monitored targets</span></div>
   <b>{{ kpis.targets }}</b>
   <div class="kpisub"><span class="pct violet">{{ stats.connected_pct }}%</span><small>of targets connected (event in last 2 min)</small></div>
   <svg class="progress violet" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill" width="{{ stats.connected_pct }}" height="6" rx="3"/></svg>
-  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_flat }}" fill="none" stroke="#a78bfa" stroke-width="2" stroke-linecap="round"/></svg>
+  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_flat }}" fill="none" stroke-width="1.4" stroke-linecap="round"/></svg>
 </div>
 <div class="kpi coral">
   <div class="kpihead"><span class="icontile coral"><svg viewBox="0 0 24 24"><path d="M12 21s-7-4.6-9.3-9A5.4 5.4 0 0 1 12 6.4 5.4 5.4 0 0 1 21.3 12C19 16.4 12 21 12 21z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></svg></span><span>Dropped / parse errors</span></div>
   <b>{{ kpis.counters.dropped_events }} / {{ kpis.counters.parse_errors }}</b>
   <div class="kpisub"><span class="pct coral">{{ stats.parse_rate_pct }}%</span><small>parse-error rate of received events</small></div>
   <svg class="progress coral" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill" width="{{ stats.parse_rate_pct }}" height="6" rx="3"/></svg>
-  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_flat }}" fill="none" stroke="#fb7185" stroke-width="2" stroke-linecap="round"/></svg>
+  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_failed }}" fill="none" stroke-width="1.4" stroke-linecap="round"/></svg>
 </div>
 </section>
 
-<div class="grid-main reveal reveal-4">
-<section class="card chartcard">
-<div class="panelhead"><h2>Live Event Velocity</h2>
-<span class="tag">{{ chart.label }}</span></div>
-{% if chart.total_window %}
-<div class="chartwrap">
-<svg viewBox="0 0 720 210" preserveAspectRatio="none" role="img" aria-label="Event velocity, {{ chart.label }}, peak {{ chart.peak }} per bucket">
-<defs>
-<linearGradient id="chartfill" x1="0" y1="0" x2="0" y2="1">
-<stop offset="0" stop-color="#2dd4bf" stop-opacity="0.42"/>
-<stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/></linearGradient>
-<filter id="glow" x="-20%" y="-40%" width="140%" height="180%">
-<feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-</defs>
-{% for gy in [30, 80, 130, 180] %}<line x1="0" y1="{{ gy }}" x2="720" y2="{{ gy }}" stroke="rgba(186,220,255,.12)" stroke-width="1" stroke-dasharray="4 7"/>{% endfor %}
-<path d="{{ chart.series[0].area }}" fill="url(#chartfill)"/>
-{% for s in chart.series %}
-<path d="{{ s.path }}" fill="none" stroke="{{ s.color }}" stroke-width="2.6" stroke-linecap="round" filter="url(#glow)"/>
-<circle cx="{{ s.x }}" cy="{{ s.y }}" r="4" fill="{{ s.color }}"/>
-{% endfor %}
+<h2 class="sectionhead reveal reveal-4">Security posture</h2>
+<div class="grid-3 reveal reveal-4">
+<section class="card gaugecard">
+<div class="panelhead"><h2>Overall risk</h2><span class="tag sev-{{ soc.risk.level if soc.risk.level != 'none' else 'low' }}">{{ soc.risk.level }}</span></div>
+<svg viewBox="0 0 200 118" class="gauge" role="img" aria-label="Overall risk {{ soc.risk.score }} of 100">
+<path class="gauge-track" d="M 20 105 A 80 80 0 0 1 180 105" fill="none" stroke-width="13" stroke-linecap="butt"/>
+<path class="gauge-fill lvl-{{ soc.risk.level }}" d="M 20 105 A 80 80 0 0 1 180 105" fill="none" stroke-width="13" stroke-linecap="butt" stroke-dasharray="{{ soc.risk.dash }} {{ soc.risk.gap }}"/>
+<text x="100" y="88" text-anchor="middle" class="donutnum" data-live="risk">{{ soc.risk.score }}</text>
+<text x="100" y="108" text-anchor="middle" class="donutlab">of 100</text>
 </svg>
-<div class="chart-legend">
-{% for s in chart.series %}<span><svg class="sw" viewBox="0 0 11 11" aria-hidden="true"><rect width="11" height="11" rx="3" fill="{{ s.color }}"/></svg>{{ s.name }}</span>{% endfor %}
-<span>Peak: {{ chart.peak }} / bucket</span><span>In window: {{ chart.total_window }} events · {{ chart.failed_window }} failed logins · {{ chart.inc_window }} incidents</span>
-</div>
-</div>
-{% else %}<p class="empty">No events in this window yet. The chart is honestly empty, not “normal traffic”.</p>{% endif %}
+<p class="panelnote">Worked out from the {{ soc.risk.open_n }} open incident(s): 0.6 × the highest risk ({{ soc.risk.max_risk }}) + 0.4 × the average risk ({{ soc.risk.mean_risk }}). With nothing open, this is 0.</p>
 </section>
 
 <section class="card donutcard">
-<div class="panelhead"><h2>Incidents by severity</h2><span class="panelnote">{{ donut_total }} total</span></div>
+<div class="panelhead"><h2>Incidents by severity</h2><span class="panelnote">{{ donut_total }} in {{ soc.window_label }}</span></div>
 {% if donut_total %}
 <div class="donutwrap">
 <svg viewBox="0 0 180 180" class="donut" role="img" aria-label="Incidents by severity donut chart">
-<circle cx="90" cy="90" r="70" fill="none" stroke="rgba(148,184,255,.10)" stroke-width="24"/>
-{% for d in donut %}{% if d.n %}<circle cx="90" cy="90" r="70" fill="none" stroke="{{ d.color }}" stroke-width="24"
- stroke-dasharray="{{ d.dash }} {{ d.gap }}" stroke-dashoffset="{{ d.offset }}" transform="rotate(-90 90 90)"/>{% endif %}{% endfor %}
+<circle cx="90" cy="90" r="70" fill="none" stroke="#242c38" stroke-width="20"/>
+{% for d in donut %}{% if d.n %}<circle class="sev-{{ d.severity }}-s" cx="90" cy="90" r="70" fill="none" stroke-width="20" stroke-dasharray="{{ d.dash }} {{ d.gap }}" stroke-dashoffset="{{ d.offset }}" transform="rotate(-90 90 90)"/>{% endif %}{% endfor %}
 <text x="90" y="88" text-anchor="middle" class="donutnum">{{ donut_total }}</text>
 <text x="90" y="108" text-anchor="middle" class="donutlab">incidents</text>
 </svg>
 <ul class="legend">
-{% for d in donut %}<li><svg class="sw round" viewBox="0 0 11 11" aria-hidden="true"><circle cx="5.5" cy="5.5" r="5.5" fill="{{ d.color }}"/></svg>{{ d.severity }}<b>{{ d.pct }}%</b><small>{{ d.n }}</small></li>{% endfor %}
+{% for d in donut %}<li><svg class="sw round" viewBox="0 0 11 11" aria-hidden="true"><circle class="sev-{{ d.severity }}-f" cx="5.5" cy="5.5" r="5.5"/></svg>{{ d.severity }}<b>{{ d.pct }}%</b><small>{{ d.n }}</small></li>{% endfor %}
 </ul>
 </div>
-{% else %}<p class="empty">No incidents yet — the donut is honestly empty.</p>{% endif %}
+{% else %}<p class="empty">No incidents in this window.</p>{% endif %}
+</section>
+
+<section class="card">
+<div class="panelhead"><h2>Incident operations</h2><span class="panelnote">{{ soc.ops.active_n }} active · mean risk {{ soc.ops.mean_risk_window }}</span></div>
+<ul class="toplist funnel">
+{% for f in soc.ops.funnel %}<li><span class="topname">{{ f.disposition }}</span>
+<svg class="topbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="8" rx="4"/><rect class="fill" width="{{ f.pct }}" height="8" rx="4"/></svg>
+<b>{{ f.n }}</b><small>{{ f.pct }}%</small></li>{% endfor %}
+</ul>
+<p class="panelnote">Where incidents in this window stand · {{ soc.ops.synthetic_inc_pct }}% are synthetic fixtures</p>
+<div class="minigrid">
+{% for a in soc.ops.aging %}<div class="ministat"><b>{{ a.n }}</b><small>active aged {{ a.label }} ({{ a.pct }}%)</small></div>{% endfor %}
+</div>
+<p class="panelnote">Oldest open incident has been waiting <b>{{ soc.ops.oldest_open_age }}</b>. There is no MTTR here because incidents do not store a closed-at time yet.</p>
 </section>
 </div>
 
-<div class="grid-main reveal reveal-5">
-<section class="card">
-<div class="panelhead"><h2>Live Events Stream</h2>
-<span class="panelnote">Newest first · credentials redacted · {{ stats.synthetic_share_pct }}% synthetic</span></div>
-{% if recent %}<div class="tablewrap"><table>
-<thead><tr><th>Time</th><th>Source IP</th><th>Event</th><th>Status</th><th>User</th><th>Synthetic</th></tr></thead>
-<tbody>
-{% for e in recent %}<tr><td>{{ e.ts }}</td><td>{{ e.source_ip }}</td><td>{{ e.event_type }}</td>
-<td>{% if e.http_status %}<span class="tag">{{ e.http_status }}</span>{% endif %}</td><td>{{ e.username }}</td>
-<td>{% if e.synthetic %}<span class="tag warn">synthetic</span>{% else %}no{% endif %}</td></tr>{% endfor %}
-</tbody></table></div>
-{% else %}<p class="empty">No events received yet. This is an honest empty state, not “normal traffic”.</p>{% endif %}
+<div class="grid-main reveal reveal-4">
+<section class="card chartcard">
+<div class="panelhead"><h2>Event rate</h2><span class="tag">{{ chart.label }}</span></div>
+{% if chart.total_window %}
+<div class="chartwrap">
+<svg viewBox="0 0 720 210" preserveAspectRatio="none" role="img" aria-label="Event velocity, {{ chart.label }}, peak {{ chart.peak }} per bucket">
+{% for gy in [30, 80, 130, 180] %}<line class="gridline" x1="34" y1="{{ gy }}" x2="720" y2="{{ gy }}"/>{% endfor %}
+<text class="axislab" x="0" y="34">{{ chart.peak }}</text><text class="axislab" x="0" y="184">0</text><text class="axislab" x="596" y="206">events / bucket</text>
+<path class="chart-area" d="{{ chart.series[0].area }}"/>
+{% for s in chart.series %}
+<path class="chart-line s{{ loop.index }}" d="{{ s.path }}"/>
+<circle class="chart-dot s{{ loop.index }}" cx="{{ s.x }}" cy="{{ s.y }}" r="3"/>
+{% endfor %}
+</svg>
+<div class="chart-legend">
+{% for s in chart.series %}<span><svg class="sw" viewBox="0 0 11 11" aria-hidden="true"><rect class="chart-dot s{{ loop.index }}" width="11" height="11" rx="2"/></svg>{{ s.name }}</span>{% endfor %}
+<span>Peak: {{ chart.peak }} / bucket</span><span>In window: {{ chart.total_window }} events · {{ chart.failed_window }} failed logins · {{ chart.inc_window }} incidents</span>
+</div>
+</div>
+{% else %}<p class="empty">No events in this window yet, so there is nothing to plot.</p>{% endif %}
 </section>
 
-<div class="rightcol">
+<section class="card chartcard">
+<div class="panelhead"><h2>Severity trend</h2><span class="panelnote">incidents per bucket, stacked</span></div>
+{% if donut_total %}
+<div class="chartwrap">
+<svg viewBox="0 0 720 190" preserveAspectRatio="none" role="img" aria-label="Stacked severity trend">
+{% for gy in [30, 80, 130, 170] %}<line class="gridline" x1="0" y1="{{ gy }}" x2="720" y2="{{ gy }}"/>{% endfor %}
+{% for s in soc.sev_trend %}<path class="sev-area sev-{{ s.severity }}-f" d="{{ s.area }}"/><path class="sev-line sev-{{ s.severity }}-s" d="{{ s.path }}"/>{% endfor %}
+</svg>
+<div class="chart-legend">
+{% for s in soc.sev_trend %}<span><svg class="sw" viewBox="0 0 11 11" aria-hidden="true"><rect class="sev-{{ s.severity }}-f" width="11" height="11" rx="2"/></svg>{{ s.severity }} · {{ s.n }}</span>{% endfor %}
+</div>
+</div>
+{% else %}<p class="empty">No incidents in this window, so there is no severity trend to draw.</p>{% endif %}
+</section>
+</div>
+
+<h2 class="sectionhead reveal reveal-5">Threat picture</h2>
+<section class="card reveal reveal-5">
+<div class="panelhead"><h2>MITRE ATT&amp;CK tactics observed</h2>
+<span class="panelnote">techniques seen on incidents in this window, not a coverage claim</span></div>
+<div class="mitre">
+{% for m in soc.mitre %}<div class="mitrecell lvl{{ m.level }}" title="{{ m.tactic }}: {{ m.n }} incident(s), {{ m.pct }}% of incidents in window">
+<b>{{ m.n }}</b><span>{{ m.tactic }}</span><small>{{ m.pct }}%</small></div>{% endfor %}
+</div>
+{% if soc.top_techniques %}<p class="panelnote">Top techniques:
+{% for tech, n in soc.top_techniques %}<span class="tag">{{ tech }} · {{ n }}</span> {% endfor %}</p>
+{% else %}<p class="empty">No MITRE-tagged incidents in this window.</p>{% endif %}
+</section>
+
+<div class="grid-3 reveal reveal-5">
+{{ toplist('Top source IPs', soc.top_ips, 'events in window · no GeoIP, IPs only') }}
+{{ toplist('Top users', soc.top_users, 'events in window') }}
+{{ toplist('Top targets', soc.top_targets, 'events in window') }}
+</div>
+
+<div class="grid-3 reveal reveal-5">
 <section class="card">
-<div class="panelhead"><h2>Events by type</h2><span class="panelnote">share of all events</span></div>
+<div class="panelhead"><h2>Entity risk</h2><span class="panelnote">users / IPs by summed incident risk</span></div>
+{% if soc.entity_risk %}<ul class="toplist entitylist">
+{% for r in soc.entity_risk %}<li><span class="topname" title="{{ r.name }}"><span class="tag">{{ r.kind }}</span> {{ r.name }}</span>
+<span class="entitymeta">{{ r.n }} inc · max {{ r.max_risk }} · mean {{ r.mean_risk }}</span>
+<b>{{ r.risk_sum }}</b></li>{% endfor %}
+</ul>{% else %}<p class="empty">No incidents in this window, so no entity carries risk.</p>{% endif %}
+</section>
+
+<section class="card">
+<div class="panelhead"><h2>Authentication</h2><span class="panelnote">{{ soc.auth.total }} login events in window</span></div>
+<div class="minigrid two">
+<div class="ministat"><b class="ok">{{ soc.auth.success }}</b><small>login success · {{ soc.auth.success_pct }}%</small></div>
+<div class="ministat"><b class="bad">{{ soc.auth.failed }}</b><small>login failed · {{ soc.auth.failed_pct }}%</small></div>
+<div class="ministat"><b>{{ soc.auth.success_after_failures }}</b><small>successes after ≥3 failures (same user+target, in window)</small></div>
+<div class="ministat"><b>{{ soc.auth.distinct_failed_users }} / {{ soc.auth.distinct_failed_ips }}</b><small>distinct users / IPs with failures</small></div>
+</div>
+<svg class="progress" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill" width="{{ soc.auth.success_pct }}" height="6" rx="3"/></svg>
+<p class="panelnote">The bar is the share of logins that succeeded. The line below counts failed logins per bucket.</p>
+<svg viewBox="0 0 320 84" preserveAspectRatio="none" class="wave" aria-hidden="true">
+<path class="wave-area" d="{{ stats.wave_failed }} L 320,81 L 0,81 Z"/>
+<path class="wave-line" d="{{ stats.wave_failed }}"/>
+</svg>
+</section>
+
+<section class="card">
+<div class="panelhead"><h2>Detector hits</h2><span class="panelnote">incidents by rule in window</span></div>
+{% if soc.detectors %}<ul class="toplist">
+{% for d in soc.detectors %}<li><span class="topname wide" title="{{ d.title }}">{{ d.title }} <span class="tag">{{ d.method }}</span></span>
+<svg class="topbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="8" rx="4"/><rect class="fill" width="{{ d.width }}" height="8" rx="4"/></svg>
+<b>{{ d.n }}</b><small>{{ d.pct }}%</small></li>{% endfor %}
+</ul>{% else %}<p class="empty">No detector fired in this window.</p>{% endif %}
+</section>
+</div>
+
+<h2 class="sectionhead reveal reveal-6">Data &amp; pipeline</h2>
+<div class="grid-3 reveal reveal-6">
+<section class="card">
+<div class="panelhead"><h2>Database activity</h2><span class="panelnote">{{ soc.db_panel.total }} db events · {{ soc.db_panel.share_pct }}% of window</span></div>
+{% if soc.db_panel.rows %}<ul class="toplist">
+{% for r in soc.db_panel.rows %}<li><span class="topname">{{ r.label }}{% if r.hot %} <span class="tag warn">watch</span>{% endif %}</span>
+<svg class="topbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="8" rx="4"/><rect class="fill" width="{{ r.width }}" height="8" rx="4"/></svg>
+<b>{{ r.n }}</b><small>{{ r.pct }}%</small></li>{% endfor %}
+</ul>{% else %}<p class="empty">No database events in this window. Until a real audit source is connected, database rules only run on synthetic fixtures.</p>{% endif %}
+{% if soc.db_panel.hot_incidents %}<p class="panelnote">Highlighted:
+{% for i in soc.db_panel.hot_incidents %}<a href="{{ url_for('incident_detail', incident_id=i.id) }}">INC-{{ i.id }} {{ i.title }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+</section>
+
+<section class="card">
+<div class="panelhead"><h2>Events by type</h2><span class="panelnote">share of events in window</span></div>
 {% if bars %}<div class="bars">
 {% for b in bars %}<div class="barcol" title="{{ b.type }}: {{ b.n }} ({{ b.pct }}%)">
 <span class="barpct">{{ b.pct }}%</span>
-<svg class="barsvg" viewBox="0 0 44 118" aria-hidden="true"><defs><linearGradient id="bargrad-{{ loop.index }}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7dd3fc"/><stop offset=".55" stop-color="#3b82f6"/><stop offset="1" stop-color="#4f46e5"/></linearGradient></defs><rect x="2" y="{{ 118 - b.height }}" width="40" height="{{ b.height }}" rx="7" fill="url(#bargrad-{{ loop.index }})"/></svg>
+<svg class="barsvg" viewBox="0 0 44 118" aria-hidden="true"><rect class="bar-rect" x="4" y="{{ 118 - b.height }}" width="36" height="{{ b.height }}" rx="2"/></svg>
 <span class="barlab">{{ b.label }}</span></div>{% endfor %}
-</div>{% else %}<p class="empty">No events yet.</p>{% endif %}
+</div>{% else %}<p class="empty">No events in this window.</p>{% endif %}
 </section>
 
-<section class="card wavecard">
-<div class="panelhead"><h2>Failed-login share</h2><span class="tag warn">{{ stats.failed_share_pct }}%</span></div>
-<p class="statline"><b>{{ stats.failed_share_pct }}%</b> of all events are failed logins
-({{ stats.failed_total }} of {{ kpis.events }}). Wave = failed logins per bucket, {{ chart.label }}.</p>
-<svg viewBox="0 0 320 84" preserveAspectRatio="none" class="wave" aria-hidden="true">
-<defs><linearGradient id="wavefill" x1="0" y1="0" x2="0" y2="1">
-<stop offset="0" stop-color="#a78bfa" stop-opacity="0.45"/>
-<stop offset="1" stop-color="#a78bfa" stop-opacity="0"/></linearGradient></defs>
-<path d="{{ stats.wave_failed }} L 320,81 L 0,81 Z" fill="url(#wavefill)"/>
-<path d="{{ stats.wave_failed }}" fill="none" stroke="#c4b5fd" stroke-width="2.4" stroke-linecap="round"/>
-</svg>
+<section class="card">
+<div class="panelhead"><h2>Ingest health</h2><span class="panelnote">all time, unless labelled</span></div>
+<div class="minigrid two">
+<div class="ministat"><b data-live="events_per_min">{{ soc.ingest.events_per_min }}</b><small>events / min (last minute)</small></div>
+<div class="ministat"><b>{{ soc.ingest.last_event_age }}</b><small>last event received</small></div>
+<div class="ministat"><b>{{ soc.ingest.ingested_total }}</b><small>ingested total (counter)</small></div>
+<div class="ministat"><b>{{ soc.ingest.dropped }} / {{ soc.ingest.parse_errors }}</b><small>dropped / parse errors</small></div>
+</div>
+{% if soc.ingest.targets %}<ul class="toplist compact">
+{% for h in soc.ingest.targets %}<li><span class="topname">{{ h.name }}</span>
+<span class="tag {% if h.state == 'Connected' %}state-connected{% elif h.state == 'LOST' %}state-lost{% else %}state-nolog{% endif %}">{{ h.state }}</span>
+<small>{{ h.events_last_min }}/min</small></li>{% endfor %}
+</ul>{% else %}<p class="empty">No targets registered yet.</p>{% endif %}
 </section>
 </div>
+
+<section class="card reveal reveal-6">
+<div class="panelhead"><h2>Activity heatmap</h2>
+<span class="panelnote">events by weekday × hour (UTC), window data spanning {{ soc.distinct_days }} distinct day(s){% if soc.distinct_days <= 1 %}; it fills in as more days accumulate{% endif %}</span></div>
+<div class="heatmap" role="img" aria-label="Weekday by hour activity heatmap">
+<div class="heatrow heathead"><span class="heatday"></span>{% for h in range(24) %}<span class="heatcell head">{% if h % 3 == 0 %}{{ h }}{% endif %}</span>{% endfor %}</div>
+{% for row in soc.heatmap %}<div class="heatrow"><span class="heatday">{{ row.day }}</span>
+{% for cell in row.cells %}<span class="heatcell lvl{{ cell.level }}" title="{{ row.day }} {{ cell.hour }}:00 UTC — {{ cell.n }} event(s)"></span>{% endfor %}</div>{% endfor %}
+</div>
+</section>
+
+<div class="grid-main reveal reveal-6">
+<section class="card">
+<div class="panelhead"><h2>Recent events</h2>
+<span class="panelnote">newest first · credentials removed · {{ stats.synthetic_share_pct }}% synthetic</span></div>
+{% if recent %}<div class="tablewrap"><table>
+<thead><tr><th>Time</th><th>Source IP</th><th>Event</th><th>Status</th><th>User</th><th>Synthetic</th></tr></thead>
+<tbody>
+{% for e in recent %}<tr><td class="mono-cell">{{ e.ts }}</td><td class="mono-cell">{{ e.source_ip }}</td><td class="mono-cell">{{ e.event_type }}</td>
+<td>{% if e.http_status %}<span class="tag">{{ e.http_status }}</span>{% endif %}</td><td>{{ e.username }}</td>
+<td>{% if e.synthetic %}<span class="tag warn">synthetic</span>{% else %}no{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No events in this window.</p>{% endif %}
+</section>
+
+<section class="card">
+<div class="panelhead"><h2>Failed-login share</h2><span class="tag warn">{{ stats.failed_share_pct }}%</span></div>
+<p class="statline"><b>{{ stats.failed_share_pct }}%</b> of events in window are failed logins
+({{ stats.failed_total }} of {{ kpis.events }}).</p>
+<div class="minigrid two">
+<div class="ministat"><b>{{ soc.auth.distinct_failed_ips }}</b><small>source IPs with failures</small></div>
+<div class="ministat"><b>{{ soc.auth.success_after_failures }}</b><small>success after ≥3 failures</small></div>
+<div class="ministat"><b>{{ donut_total }}</b><small>incidents in window</small></div>
+<div class="ministat"><b>{{ soc.ops.mean_risk_window }}</b><small>mean incident risk</small></div>
+</div>
+<p class="panelnote">Go to: <a href="{{ url_for('incidents', q='login') }}">login incidents</a> ·
+<a href="{{ url_for('incidents', severity='critical') }}">critical queue</a> ·
+<a href="{{ url_for('incidents') }}">all incidents</a></p>
+</section>
 </div>
 
 <section class="card reveal reveal-6">
@@ -126,8 +295,9 @@
 <tbody>
 {% for h in health %}<tr><td>{{ h.name }}</td>
 <td><span class="tag {% if h.state == 'Connected' %}state-connected{% elif h.state == 'LOST' %}state-lost{% else %}state-nolog{% endif %}">{{ h.state }}</span></td>
-<td>{{ h.last_event or 'never — no log source yet' }}</td><td>{{ h.events_last_min }}</td>
+<td>{{ h.last_event or 'never (no log source yet)' }}</td><td>{{ h.events_last_min }}</td>
 <td>{{ h.last_used_at or 'never' }}</td></tr>{% endfor %}</tbody></table></div>
-{% else %}<p class="empty">No targets registered yet. An Admin can add one under Targets. Registering a target alone sends no telemetry.</p>{% endif %}
+{% else %}<p class="empty">No targets yet. An Admin can add one under Targets. Registering a target on its own sends no data; the site still needs its connector.</p>{% endif %}
 </section>
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>{% endblock %}

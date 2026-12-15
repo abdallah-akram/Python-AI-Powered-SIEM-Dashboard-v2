@@ -1,8 +1,8 @@
 {% extends 'base.html' %}{% block content %}
 <section class="card reveal reveal-4">
-<div class="panelhead"><h1>Historical Academic Lab</h1>
-<span class="tag warn">LAB_MODE only</span></div>
-<p class="warn">LAB_MODE only. Historical metrics (e.g. Recall 72.90%, ROC-AUC 0.9331 from the original project) are synthetic-sample results, never live performance.</p>
-<p class="muted">Batch / rules / retrain / evaluate / test actions are lab stubs in Dashboard v2; retraining during an attack would poison the baseline. Live data and historical lab data are kept separate.</p>
+<div class="panelhead"><h1>Lab</h1>
+<span class="tag warn">lab mode only</span></div>
+<p class="warn">These are old lab numbers (recall 72.90%, ROC-AUC 0.9331) from synthetic samples. They say nothing about live performance.</p>
+<p class="muted">Batch, retrain and evaluate actions are stubs in this dashboard. Retraining during an attack would poison the baseline, so it stays off. Lab data and live data are kept separate.</p>
 </section>
 {% endblock %}

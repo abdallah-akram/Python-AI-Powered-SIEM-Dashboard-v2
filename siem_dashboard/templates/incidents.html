@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% block content %}
 <section class="card reveal reveal-4">
-<div class="panelhead"><h1>Unified Live Incidents</h1>
-<span class="panelnote">{{ total }} incident(s) · rule-based detection · analyst decides</span></div>
+<div class="panelhead"><h1>Incidents</h1>
+<span class="panelnote">{{ total }} incident(s), found by rules. An analyst decides what happens next.</span></div>
 <form method="get" class="filters">
 <label>User <input name="username" value="{{ filters.username }}"></label>
 <label>Source IP <input name="source_ip" value="{{ filters.source_ip }}"></label>
@@ -21,11 +21,11 @@
 <td class="risk">{{ r.risk_score }}</td>
 <td>{{ r.username }}<span class="sub">{{ r.source_ip }}</span></td><td>{{ r.target_name or '' }}</td>
 <td><span class="disp">{{ r.disposition }}</span></td>
-<td><a class="button ghost" href="{{ url_for('incident_detail', incident_id=r.id) }}">AI Story &amp; Triage</a></td></tr>{% endfor %}
+<td><a class="button ghost" href="{{ url_for('incident_detail', incident_id=r.id) }}">Open</a></td></tr>{% endfor %}
 </tbody></table></div>
 <p class="pager">Page {{ page }} — {{ total }} incident(s) total.
 {% if page > 1 %}<a href="?page={{ page-1 }}">prev</a>{% endif %}
 {% if page * per_page < total %}<a href="?page={{ page+1 }}">next</a>{% endif %}</p>
-{% else %}<p class="empty">No incidents match. Nothing is being hidden; the list is genuinely empty for this filter.</p>{% endif %}
+{% else %}<p class="empty">No incidents match this filter.</p>{% endif %}
 </section>
 {% endblock %}

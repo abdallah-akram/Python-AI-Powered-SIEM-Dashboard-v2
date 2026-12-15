@@ -8,17 +8,17 @@
 <div class="appshell">
 {% if user %}
 <aside class="sidebar reveal reveal-1">
-  <a class="brand" href="{{ url_for('index') }}" aria-label="SIEM home"><span class="orb"></span><span class="brandtext">SIEM<em>SOC&nbsp;v2</em></span></a>
+  <a class="brand" href="{{ url_for('index') }}" aria-label="SIEM home"><span class="brandmark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 7.7-8 9-4.6-1.3-8-4.5-8-9V6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg></span><span class="brandtext">SIEM<em>dashboard v2</em></span></a>
   <nav class="sidenav">
     <a href="{{ url_for('index') }}" class="{{ 'active' if request.path == '/' else '' }}">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg><span>Live</span></a>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg><span>Overview</span></a>
     <a href="{{ url_for('incidents') }}" class="{{ 'active' if request.path.startswith('/incidents') else '' }}">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg><span>Incidents</span></a>
     {% if user.role == 'Admin' %}
     <a href="{{ url_for('targets') }}" class="{{ 'active' if request.path.startswith('/targets') else '' }}">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.2"/></svg><span>Targets</span></a>
     <a href="{{ url_for('audit_log') }}" class="{{ 'active' if request.path.startswith('/audit-log') else '' }}">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6zM9 9h7M9 13h7M9 17h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>Audit Log</span></a>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6zM9 9h7M9 13h7M9 17h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>Audit log</span></a>
     {% if lab_mode %}<a href="{{ url_for('lab') }}" class="{{ 'active' if request.path.startswith('/lab') else '' }}">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3h4M11 3v6L5.5 19a2 2 0 0 0 1.8 3h9.4a2 2 0 0 0 1.8-3L13 9V3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Lab</span></a>{% endif %}
     {% endif %}
@@ -37,38 +37,39 @@
 <header class="topbar reveal reveal-1">
   <form method="get" action="{{ url_for('incidents') }}" class="searchbox" role="search">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="m20 20-3.8-3.8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
-    <input name="q" placeholder="Search incidents, user, IP, severity…" aria-label="Search incidents">
+    <input name="q" placeholder="Search incidents by user, IP or severity" aria-label="Search incidents">
   </form>
   <div class="pillrow">
     <span class="pill ai"><span class="dot"></span>Dashboard v2</span>
-    {% if lab_mode %}<span class="pill lab"><span class="dot"></span>LAB_MODE</span>{% endif %}
-    <span class="pill live"><span class="dot"></span>Session authenticated</span>
+    {% if lab_mode %}<span class="pill lab"><span class="dot"></span>Lab mode</span>{% endif %}
+    <span class="pill live"><span class="dot"></span>Signed in</span>
     <span class="avatar" title="{{ user.username }} · {{ user.role }}">{{ user.username[:1]|upper }}</span>
   </div>
 </header>
 <section class="hero reveal reveal-2">
-  <h1>Python AI-Powered SIEM — Live Real-Time SOC</h1>
-  <p class="subtitle">Real-time website monitoring: rule-based detection and login-story correlation, database-activity fixtures, explained risk, and analyst triage. The system never blocks anything itself — the analyst decides.</p>
+  <h1>Overview</h1>
+  <p class="subtitle">Login and database activity from the sites you monitor. Alerts wait for an analyst to decide; nothing is blocked automatically.</p>
 </section>
 {% else %}
 <section class="hero hero-login reveal reveal-1">
   <span class="orb big"></span>
-  <h1>Python AI-Powered SIEM — Live Real-Time SOC</h1>
-  <p class="subtitle">Rule-based detection, login-story correlation, explained risk, analyst triage. The system never blocks anything itself — the analyst decides.</p>
+  <h1>Python AI-Powered SIEM</h1>
+  <p class="subtitle">Sign in to see incidents, targets and the audit log.</p>
   <div class="pillrow">
     <span class="pill ai"><span class="dot"></span>Dashboard v2</span>
-    {% if lab_mode %}<span class="pill lab"><span class="dot"></span>LAB_MODE</span>{% endif %}
+    {% if lab_mode %}<span class="pill lab"><span class="dot"></span>Lab mode</span>{% endif %}
   </div>
 </section>
 {% endif %}
-<div class="banner reveal reveal-2"><b>Authorized Monitoring Only:</b> monitor websites you own or have written permission to monitor. Live data and historical lab data are kept separate; historical metrics are synthetic-sample results, never live performance.</div>
+<div class="banner reveal reveal-2"><b>Only monitor sites you own</b> or have written permission to monitor. Lab numbers are from synthetic samples and are kept separate from live data.</div>
 {% with messages = get_flashed_messages() %}{% for m in messages %}
 <div class="flash reveal">{{ m }}</div>{% endfor %}{% endwith %}
 <main>{% block content %}{% endblock %}</main>
 <footer class="glassfoot reveal reveal-6">
-  <div class="mono">Python AI-Powered SIEM · Dashboard v2 · Aurora Glass Shell</div>
-  Live data and historical lab data are kept separate. Historical metrics are synthetic-sample results, never live performance. All alerts carry explicit method labels (rule-based / synthetic fixture).
+  <div>Python AI-Powered SIEM, dashboard v2.</div>
+  Live data and lab data are kept separate. Lab metrics come from synthetic samples, so treat them as practice numbers, not live performance. Every alert says how it was produced: rule-based or synthetic fixture.
 </footer>
 </div>
 </div>
+{% block scripts %}{% endblock %}
 </body></html>
