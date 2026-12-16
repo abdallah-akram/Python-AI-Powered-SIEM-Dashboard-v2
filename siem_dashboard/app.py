@@ -1,8 +1,9 @@
 """Python AI-Powered SIEM — Dashboard v2 (fresh implementation).
 
-Part A only: dashboard + SIEM-side ingest contract. No real-website
-connector, no real database audit connection, no deployment, no automatic
-blocking (Part B is deferred until the website owner confirms the site type).
+Part A dashboard + Part B SIEM-side service adapters for the confirmed
+stack (Next.js, Hasura/PostgreSQL, S3, Paymob, ElevenLabs, RunPod).
+Adapters run on synthetic fixtures only; nothing connects to production
+until the owner enables each source. No automatic blocking, ever.
 """
 import csv
 import hashlib
@@ -20,7 +21,8 @@ from flask import (Flask, Response, abort, flash, g, redirect,
                    render_template, request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import anomaly, db as dbmod, detection, llm_guardrails, webdetect
+from . import (anomaly, db as dbmod, detection, llm_guardrails, services,
+               webdetect)
 from .detection import evaluate_event
 from .redactor import redact_mapping, redact_text
 from .report import incidents_pdf
@@ -32,13 +34,16 @@ FIELD_LIMITS = {'event_id': 128, 'event_type': 64, 'username': 128,
                 'query_fingerprint': 128, 'evidence': 2000,
                 'http_method': 10, 'method': 10, 'path': 1024,
                 'url': 1024, 'request_uri': 1024, 'query_string': 2048,
-                'user_agent': 512, 'referer': 512, 'referer_host': 128}
+                'user_agent': 512, 'referer': 512, 'referer_host': 128,
+                'service': 32, 'operation_name': 128, 'operation': 128,
+                'action': 128, 'operation_type': 16, 'bucket': 128,
+                'resource_name': 128, 'metric_name': 64}
 EVENT_TYPES = {
     'http_request', 'page_view', 'login_success', 'login_failed',
     'privilege_change', 'data_export', 'db_login_failed', 'db_grant',
     'db_revoke', 'db_drop', 'db_alter', 'db_bulk_export', 'db_query',
     'db_injection_pattern', 'honeytoken_access',
-}
+} | services.ALL_SERVICE_EVENT_TYPES
 # MITRE ATT&CK tactics in kill-chain order; technique -> primary tactic for
 # the techniques our rules actually emit. The heatmap shows techniques
 # OBSERVED in incidents, never claimed detection coverage.
@@ -87,7 +92,8 @@ CATEGORY_LABELS = {
     'DDoS': ('Denial of Service (DDoS)',
              'flooding the site so real users cannot reach it'),
 }
-CATEGORY_FILTER_CODES = ('A01', 'A03', 'A04', 'A05', 'A07', 'A10', 'DDoS')
+CATEGORY_FILTER_CODES = ('A01', 'A03', 'A04', 'A05', 'A07', 'A08',
+                         'A09', 'A10', 'DDoS')
 WEB_CATEGORY_LABELS = {
     'sqli': 'SQL injection',
     'xss': 'Cross-site scripting (XSS)',
@@ -271,7 +277,9 @@ def create_app(config=None):
                 'csrf_token': session.get('csrf', ''),
                 'category_options': [(code, category_label(code))
                                      for code in CATEGORY_FILTER_CODES],
-                'web_category_options': list(WEB_CATEGORY_LABELS.items())}
+                'web_category_options': list(WEB_CATEGORY_LABELS.items()),
+                'service_options': [(k, v[0]) for k, v in
+                                    services.SERVICES.items()]}
 
     def login_required(view):
         @wraps(view)
@@ -439,6 +447,7 @@ def create_app(config=None):
         # pattern name, path template, parameter NAMES and hashes are
         # stored — raw query values/payloads never reach the DB.
         web = webdetect.normalize_http(payload)
+        svc = services.normalize_service(payload)
         payload = redact_mapping(payload)
         # payload target_id / source_ip are NEVER trusted
         event_id = str(payload.get('event_id', ''))
@@ -471,8 +480,10 @@ def create_app(config=None):
                synthetic,evidence,http_method,path,path_template,
                param_names,ua_family,referer_host,bytes_out,
                request_fingerprint,web_category,web_pattern,
-               web_confidence,object_ref_hash)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               web_confidence,object_ref_hash,service,service_operation,
+               operation_type,resource_name,resource_hash,metric_name,
+               metric_value,amount_bucket,operation_fingerprint)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (event_id, target['id'], ts_iso, dbmod.now_iso(),
              str(payload.get('username', '')), client_ip(), event_type,
              str(payload.get('outcome', '')),
@@ -480,7 +491,7 @@ def create_app(config=None):
                  payload.get('http_status'), int) else None,
              str(payload.get('db_user', '')),
              str(payload.get('table_name', '')), rows_returned,
-             str(payload.get('query_fingerprint', '')),
+             svc['operation_fingerprint'],
              payload.get('duration_ms') if isinstance(
                  payload.get('duration_ms'), int) else None,
              1 if payload.get('synthetic') else 0,
@@ -489,7 +500,12 @@ def create_app(config=None):
              web['param_names'], web['ua_family'], web['referer_host'],
              web['bytes_out'], web['request_fingerprint'],
              web['web_category'], web['web_pattern'],
-             web['web_confidence'], web['object_ref_hash']))
+             web['web_confidence'], web['object_ref_hash'],
+             svc['service'], svc['service_operation'],
+             svc['operation_type'], svc['resource_name'],
+             svc['resource_hash'], svc['metric_name'],
+             svc['metric_value'], svc['amount_bucket'],
+             svc['operation_fingerprint']))
         if cur.rowcount == 0:  # duplicate event_id: idempotent
             c.commit()
             return {'status': 'duplicate', 'event_id': event_id}, 200
@@ -549,7 +565,7 @@ def create_app(config=None):
 
         events = [dict(r) for r in c.execute(
             'SELECT id,target_id,ts,received_at,username,source_ip,'
-            'event_type,http_status,synthetic,web_category,path_template '
+            'event_type,http_status,synthetic,web_category,path_template,service '
             'FROM events '
             'ORDER BY received_at, id')]
         incidents = [dict(r) for r in c.execute(
@@ -964,6 +980,42 @@ def create_app(config=None):
                 if (i.get('category') or '') == 'DDoS'),
         }
 
+        # ---- Part B services panel -------------------------------------
+        # Health is honest: NO_LOG_SOURCE until a connector actually
+        # sends events for that service; Connected/LOST by last event.
+        service_rows = []
+        for key, (label, description) in services.SERVICES.items():
+            svc_ev = [e for e in ev if (e.get('service') or '') == key]
+            svc_inc = [i for i in inc if (i.get('service') or '') == key]
+            all_svc = [e for e in events
+                       if (e.get('service') or '') == key]
+            last = max([e['_at'] for e in all_svc if e['_at']],
+                       default=None)
+            if last is None:
+                state = 'NO_LOG_SOURCE'
+            elif (now - last).total_seconds() <= 120:
+                state = 'Connected'
+            else:
+                state = 'LOST'
+            service_rows.append({
+                'key': key, 'label': label,
+                'description': description, 'state': state,
+                'events': len(svc_ev),
+                'events_pct': _pct(len(svc_ev), total_ev),
+                'incidents': len(svc_inc),
+                'incidents_pct': _pct(len(svc_inc), total_inc),
+                'open_incidents': sum(
+                    1 for i in svc_inc
+                    if i['disposition'] in ('OPEN', 'INVESTIGATING')),
+                'last_event_age': _age_label(
+                    (now - last).total_seconds()) if last else 'never',
+                'width': min(100, len(svc_ev)) if svc_ev else 0})
+        services_panel = {'rows': service_rows,
+                          'connected': sum(
+                              1 for r in service_rows
+                              if r['state'] == 'Connected'),
+                          'total': len(service_rows)}
+
         return {'window': window, 'window_label': window_label,
                 'generated_at': now.isoformat(timespec='seconds'),
                 'kpis': kpis, 'stats': stats, 'chart': chart,
@@ -976,7 +1028,7 @@ def create_app(config=None):
                 'detectors': detectors, 'db_panel': db_panel,
                 'heatmap': heatmap, 'distinct_days': distinct_days,
                 'ingest': ingest, 'ticker': ticker, 'owasp': owasp,
-                'flood': flood}
+                'flood': flood, 'services': services_panel}
 
     @app.route('/')
     @login_required
@@ -1014,7 +1066,8 @@ def create_app(config=None):
                 'ingest': {k: v for k, v in soc['ingest'].items()
                            if k != 'targets'},
                 'synthetic_share_pct': soc['stats']['synthetic_share_pct'],
-                'owasp': soc['owasp'], 'flood': soc['flood']}
+                'owasp': soc['owasp'], 'flood': soc['flood'],
+                'services': soc['services']}
 
     @app.route('/incidents')
     @login_required
@@ -1022,7 +1075,7 @@ def create_app(config=None):
         c = conn()
         filters = {k: request.args.get(k, '').strip()
                    for k in ('username', 'source_ip', 'severity',
-                             'target_id', 'q', 'category')}
+                             'target_id', 'q', 'category', 'service')}
         page = max(1, request.args.get('page', 1, type=int))
         per_page = 20
         clauses, params = [], []
@@ -1047,6 +1100,9 @@ def create_app(config=None):
                                     'DDoS'):
             clauses.append('i.category=?')
             params.append(filters['category'])
+        if filters['service'] in services.SERVICES:
+            clauses.append('i.service=?')
+            params.append(filters['service'])
         where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
         total = c.execute(f'SELECT COUNT(*) n FROM incidents i {where}',
                           params).fetchone()['n']
@@ -1068,7 +1124,7 @@ def create_app(config=None):
         filters = {k: request.args.get(k, '').strip()[:128]
                    for k in ('username', 'source_ip', 'event_type',
                              'target_id', 'since', 'until',
-                             'web_category')}
+                             'web_category', 'service')}
         page = max(1, request.args.get('page', 1, type=int))
         per_page = 25
         clauses, params = [], []
@@ -1089,6 +1145,9 @@ def create_app(config=None):
                                         'open_redirect', 'scanner'):
             clauses.append('e.web_category=?')
             params.append(filters['web_category'])
+        if filters['service'] in services.SERVICES:
+            clauses.append('e.service=?')
+            params.append(filters['service'])
         if filters['since']:
             clauses.append('e.received_at>=?')
             params.append(filters['since'])

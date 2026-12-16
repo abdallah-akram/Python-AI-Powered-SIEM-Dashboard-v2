@@ -1,7 +1,9 @@
 """Deterministic SIEM-side detection over ingested events.
 
-Rules only — no automatic blocking, ever. Database rules run on synthetic
-fixtures in this phase; connecting a real DB audit log is Part B (deferred).
+Rules only — no automatic blocking, ever. Part B service adapters
+(Hasura, PostgreSQL, Paymob, S3, ElevenLabs, RunPod) run on synthetic
+fixtures until the owner enables each production source; nothing here
+connects to production. See docs/PARTB_INTEGRATION.md.
 """
 import hashlib
 import json
@@ -57,6 +59,36 @@ ERROR_FLOOD_MIN_PER_MIN = _env_int('SIEM_ERROR_FLOOD_MIN', 50)
 ERROR_FLOOD_5XX_MIN = _env_int('SIEM_ERROR_FLOOD_5XX_MIN', 30)
 ERROR_FLOOD_RATIO = 0.5
 
+# --- Part B service thresholds (docs/PARTB_INTEGRATION.md) --------------
+HASURA_AUTH_BURST = _env_int('SIEM_HASURA_AUTH_BURST', 10)      # /10 min
+HASURA_DENIED_BURST = _env_int('SIEM_HASURA_DENIED_BURST', 10)  # /10 min
+HASURA_ERROR_BURST = _env_int('SIEM_HASURA_ERROR_BURST', 20)    # /10 min
+HASURA_SLOW_BURST = _env_int('SIEM_HASURA_SLOW_BURST', 5)       # /10 min
+HASURA_SLOW_MS = _env_int('SIEM_HASURA_SLOW_MS', 2000)
+HASURA_MAX_DEPTH = _env_int('SIEM_HASURA_MAX_DEPTH', 10)
+HASURA_MAX_COMPLEXITY = _env_int('SIEM_HASURA_MAX_COMPLEXITY', 1000)
+PG_CONN_FAIL_BURST = _env_int('SIEM_PG_CONN_FAIL_BURST', 10)    # /10 min
+PG_LONG_QUERY_MS = _env_int('SIEM_PG_LONG_QUERY_MS', 30000)
+PG_LOCK_WAIT_MS = _env_int('SIEM_PG_LOCK_WAIT_MS', 10000)
+PG_REPLICATION_LAG_S = _env_int('SIEM_PG_REPLICATION_LAG_S', 60)
+PAYMOB_FAILURE_BURST = _env_int('SIEM_PAYMOB_FAILURE_BURST', 10)  # /10m
+PAYMOB_DUPLICATE_WEBHOOKS = _env_int('SIEM_PAYMOB_DUP_WEBHOOKS', 3)
+S3_DELETE_BURST = _env_int('SIEM_S3_DELETE_BURST', 20)          # /10 min
+S3_PUT_BURST = _env_int('SIEM_S3_PUT_BURST', 100)               # /10 min
+S3_DENIED_BURST = _env_int('SIEM_S3_DENIED_BURST', 20)          # /10 min
+S3_EGRESS_BYTES_10M = _env_int('SIEM_S3_EGRESS_BYTES', 1_000_000_000)
+ELEVENLABS_AUTH_BURST = _env_int('SIEM_EL_AUTH_BURST', 5)       # /10 min
+ELEVENLABS_ERROR_BURST = _env_int('SIEM_EL_ERROR_BURST', 10)    # /10 min
+ELEVENLABS_COST_USD = _env_int('SIEM_EL_COST_USD', 50)
+ELEVENLABS_CHARACTERS = _env_int('SIEM_EL_CHARACTERS', 500000)
+RUNPOD_AUTH_BURST = _env_int('SIEM_RUNPOD_AUTH_BURST', 5)       # /10 min
+RUNPOD_JOB_FAIL_BURST = _env_int('SIEM_RUNPOD_JOB_FAIL_BURST', 5)
+RUNPOD_GPU_TEMP_C = _env_int('SIEM_RUNPOD_GPU_TEMP_C', 85)
+RUNPOD_GPU_UTIL_PCT = _env_int('SIEM_RUNPOD_GPU_UTIL_PCT', 95)
+RUNPOD_GPU_MEM_PCT = _env_int('SIEM_RUNPOD_GPU_MEM_PCT', 95)
+RUNPOD_QUEUE_DEPTH = _env_int('SIEM_RUNPOD_QUEUE_DEPTH', 50)
+RUNPOD_COST_PER_HOUR = _env_int('SIEM_RUNPOD_COST_PER_HOUR', 20)
+
 # web_category -> (title, severity, risk, owasp, mitre)
 WEB_RULES = {
     'sqli': ('Web injection pattern (SQLi)', 'high', 88, 'A03', 'T1190'),
@@ -81,19 +113,21 @@ DB_CATEGORY = {
 
 def _upsert_incident(conn, dedup_key, target_id, title, severity, risk,
                      reasons, mitre, username, source_ip, event_pk, synthetic,
-                     category=''):
+                     category='', service=''):
     ts = now_iso()
     conn.execute(
         """INSERT INTO incidents(dedup_key,target_id,title,severity,risk_score,
            reasons,mitre,method,username,source_ip,first_seen,last_seen,
-           synthetic,category)
-           VALUES(?,?,?,?,?,?,?,'rule-based',?,?,?,?,?,?)
+           synthetic,category,service)
+           VALUES(?,?,?,?,?,?,?,'rule-based',?,?,?,?,?,?,?)
            ON CONFLICT(dedup_key) DO UPDATE SET last_seen=excluded.last_seen,
              risk_score=MAX(risk_score,excluded.risk_score),
              severity=excluded.severity, reasons=excluded.reasons,
-             category=excluded.category""",
+             category=excluded.category,
+             service=excluded.service""",
         (dedup_key, target_id, title, severity, risk, json.dumps(reasons),
-         mitre, username, source_ip, ts, ts, synthetic, category))
+         mitre, username, source_ip, ts, ts, synthetic, category,
+         service))
     row = conn.execute('SELECT id FROM incidents WHERE dedup_key=?',
                        (dedup_key,)).fetchone()
     conn.execute('INSERT OR IGNORE INTO incident_events VALUES(?,?)',
@@ -130,7 +164,8 @@ def evaluate_event(conn, event):
         touched.append(_upsert_incident(
             conn, key, target_id, title, severity, risk, reasons, mitre,
             user, ip, event['id'], synthetic,
-            category=DB_CATEGORY.get(etype, 'A01')))
+            category=DB_CATEGORY.get(etype, 'A01'),
+            service='postgresql'))
 
     # --- login story correlation ------------------------------------------
     if etype in ('login_failed', 'login_success', 'privilege_change',
@@ -152,7 +187,7 @@ def evaluate_event(conn, event):
                 'Brute-force login burst', 'high', 70,
                 [f'{len(failed)} failed logins for {user}'],
                 'T1110', user, ip, event['id'], synthetic,
-                category='A07'))
+                category='A07', service='nextjs'))
         if len(failed) >= 3 and success and escalated:
             key = hashlib.sha256(
                 f"story|{target_id}|{user}|{day}".encode()).hexdigest()
@@ -162,7 +197,7 @@ def evaluate_event(conn, event):
                 conn, key, target_id,
                 'Login-to-data attack story', 'critical', 92, reasons,
                 'T1110, T1078, T1068, T1048', user, ip, event['id'],
-                synthetic, category='A07')
+                synthetic, category='A07', service='nextjs')
             for r in rows:  # link the whole story, not just the last event
                 conn.execute('INSERT OR IGNORE INTO incident_events VALUES(?,?)',
                              (incident_id, r['id']))
@@ -224,7 +259,7 @@ def evaluate_event(conn, event):
             incident_id = _upsert_incident(
                 conn, _key('web', target_id, web_category, ip, day),
                 target_id, title, severity, risk, evidence, mitre,
-                user, ip, event['id'], synthetic, category=owasp)
+                user, ip, event['id'], synthetic, category=owasp, service='nextjs')
             touched.append(incident_id)
         else:
             rows = [r for r in _recent(10, ('http_request', 'page_view'))
@@ -242,7 +277,7 @@ def evaluate_event(conn, event):
                                 f'{ip} in 10 minutes '
                                 f'(threshold {threshold})'],
                     mitre, user, ip, event['id'], synthetic,
-                    category=owasp)
+                    category=owasp, service='nextjs')
                 _link(incident_id, rows)
                 touched.append(incident_id)
 
@@ -261,7 +296,7 @@ def evaluate_event(conn, event):
                  'Directory brute force or vulnerability scanning '
                  'behaviour; no scan was run by this SIEM'],
                 'T1595', user, ip, event['id'], synthetic,
-                category='A05')
+                category='A05', service='nextjs')
             _link(incident_id, not_found)
             touched.append(incident_id)
 
@@ -278,7 +313,7 @@ def evaluate_event(conn, event):
                  f'for {user or ip} in 10 minutes '
                  f'(threshold {ADMIN_PROBE_403})'],
                 'T1078', user, ip, event['id'], synthetic,
-                category='A01')
+                category='A01', service='nextjs')
             _link(incident_id, admin_denied)
             touched.append(incident_id)
 
@@ -312,7 +347,7 @@ def evaluate_event(conn, event):
                      f'(minimum {IDOR_DENIED_MIN})',
                      'Object identifiers are stored only as hashes'],
                     'T1078', user, ip, event['id'], synthetic,
-                    category='A01')
+                    category='A01', service='nextjs')
                 _link(incident_id, actor_rows)
                 touched.append(incident_id)
 
@@ -357,7 +392,7 @@ def evaluate_event(conn, event):
                      'Detection only; nothing was blocked or '
                      'rate-limited by the SIEM'],
                     'T1498', user, ip, event['id'], synthetic,
-                    category='DDoS')
+                    category='DDoS', service='nextjs')
                 _link(incident_id, last_min)
                 touched.append(incident_id)
             errors_5xx = status_mix.get('5xx', 0)
@@ -377,7 +412,7 @@ def evaluate_event(conn, event):
                      f'Top talkers: {top_text}',
                      f'Status mix: {mix_text}'],
                     'T1498', user, ip, event['id'], synthetic,
-                    category='DDoS')
+                    category='DDoS', service='nextjs')
                 _link(incident_id, last_min)
                 touched.append(incident_id)
 
@@ -399,7 +434,7 @@ def evaluate_event(conn, event):
                  f'{STUFFING_DISTINCT_USERS} users)',
                  'No passwords are received or stored by the SIEM'],
                 'T1110', user, ip, event['id'], synthetic,
-                category='A07')
+                category='A07', service='nextjs')
             _link(incident_id, rows10)
             touched.append(incident_id)
         else:
@@ -422,9 +457,297 @@ def evaluate_event(conn, event):
                      f'max {SPRAY_MAX_PER_USER} each)',
                      'No passwords are received or stored by the SIEM'],
                     'T1110', user, ip, event['id'], synthetic,
-                    category='A07')
+                    category='A07', service='nextjs')
                 _link(incident_id, rows30)
                 touched.append(incident_id)
+    # --- Part B services: Hasura / PostgreSQL / Paymob / S3 / -----------
+    # --- ElevenLabs / RunPod (synthetic fixtures until owner enables) ---
+    service = _col(event, 'service') or ''
+    outcome = (event['outcome'] or '').lower()
+    operation = _col(event, 'service_operation') or ''
+    metric_name = _col(event, 'metric_name') or ''
+    metric_value = _col(event, 'metric_value')
+    resource = _col(event, 'resource_name') or ''
+    resource_hash = _col(event, 'resource_hash') or ''
+
+    def _svc_rows(minutes, types):
+        return [r for r in _recent(minutes, types)
+                if (_col(r, 'service') or '') == service]
+
+    def _burst(title, severity, risk, mitre, category, rows,
+               threshold, minutes, detail):
+        if len(rows) < threshold:
+            return
+        incident_id = _upsert_incident(
+            conn, _key('svc', service, title, user or ip, day),
+            target_id, title, severity, risk,
+            [f'{len(rows)} matching events in {minutes} minutes '
+             f'(threshold {threshold})', detail,
+             'Detection only; nothing was blocked automatically'],
+            mitre, user, ip, event['id'], synthetic,
+            category=category, service=service)
+        _link(incident_id, rows)
+        touched.append(incident_id)
+
+    def _single(title, severity, risk, mitre, category, reasons,
+                dedup_extra=''):
+        incident_id = _upsert_incident(
+            conn, _key('svc1', service, title, user or ip,
+                       dedup_extra or resource_hash, day),
+            target_id, title, severity, risk, reasons, mitre,
+            user, ip, event['id'], synthetic, category=category,
+            service=service)
+        touched.append(incident_id)
+
+    if service == 'hasura':
+        if etype == 'hasura_introspection':
+            _single('Hasura GraphQL introspection attempt', 'high', 78,
+                    'T1595', 'A05',
+                    ['Schema introspection was attempted; it should be '
+                     'disabled in production',
+                     f'Operation: {operation or "introspection"}',
+                     'Variables and raw query are never stored'])
+        if etype == 'hasura_admin_event':
+            _single('Hasura admin or role escalation event', 'critical',
+                    90, 'T1068', 'A01',
+                    [f'Admin/role event: {operation or outcome or "admin"}',
+                     'Check who used the admin secret or changed a role; '
+                     'the secret itself is never stored'])
+        if etype == 'hasura_auth_failed':
+            rows = [r for r in _svc_rows(10, ('hasura_auth_failed',))
+                    if r['source_ip'] == ip or (user and
+                                                r['username'] == user)]
+            _burst('Hasura authentication failure burst', 'high', 72,
+                   'T1110', 'A07', rows, HASURA_AUTH_BURST, 10,
+                   f'Actor: {user or ip}')
+        if etype == 'hasura_permission_denied':
+            rows = [r for r in _svc_rows(10, ('hasura_permission_denied',))
+                    if r['source_ip'] == ip or (user and
+                                                r['username'] == user)]
+            _burst('Hasura permission denied burst', 'high', 75,
+                   'T1078', 'A01', rows, HASURA_DENIED_BURST, 10,
+                   'Repeated row/column permission denials can mean '
+                   'probing for data the role should not reach')
+        if etype in ('hasura_operation', 'hasura_error'):
+            if outcome in ('error', 'failed', 'failure'):
+                rows = [r for r in _svc_rows(
+                    10, ('hasura_operation', 'hasura_error'))
+                    if (r['outcome'] or '').lower()
+                    in ('error', 'failed', 'failure')]
+                _burst('Hasura GraphQL error burst', 'medium', 60,
+                       'T1498', 'A09', rows, HASURA_ERROR_BURST, 10,
+                       'Error-rate burst from GraphQL operations')
+            duration = event['duration_ms']
+            if duration is not None and duration >= HASURA_SLOW_MS:
+                rows = [r for r in _svc_rows(10, ('hasura_operation',))
+                        if (r['duration_ms'] or 0) >= HASURA_SLOW_MS]
+                _burst('Hasura slow operation burst', 'medium', 55,
+                       'T1498', 'DDoS', rows, HASURA_SLOW_BURST, 10,
+                       f'Operations at or over {HASURA_SLOW_MS} ms')
+            if metric_name == 'query_depth' and metric_value is not None \
+                    and metric_value >= HASURA_MAX_DEPTH:
+                _single('Hasura query depth anomaly', 'high', 70,
+                        'T1498', 'DDoS',
+                        [f'Query depth {metric_value:g} '
+                         f'(threshold {HASURA_MAX_DEPTH})',
+                         f'Operation: {operation} '
+                         f'({ _col(event, "operation_type") or "unknown"})',
+                         'Only operation name/type and fingerprint are '
+                         'stored; variables are dropped'])
+            if metric_name in ('query_complexity', 'query_cost') \
+                    and metric_value is not None \
+                    and metric_value >= HASURA_MAX_COMPLEXITY:
+                _single('Hasura query complexity anomaly', 'high', 70,
+                        'T1498', 'DDoS',
+                        [f'{metric_name} {metric_value:g} '
+                         f'(threshold {HASURA_MAX_COMPLEXITY})',
+                         f'Operation: {operation}'])
+
+    elif service == 'postgresql':
+        if etype == 'db_connection_failed':
+            rows = [r for r in _svc_rows(10, ('db_connection_failed',))
+                    if r['source_ip'] == ip or
+                    (event['db_user'] and r['db_user'] == event['db_user'])]
+            _burst('PostgreSQL connection failure burst', 'high', 72,
+                   'T1110', 'A07', rows, PG_CONN_FAIL_BURST, 10,
+                   f"DB user: {event['db_user'] or 'unknown'}")
+        if etype == 'db_long_query' or (
+                etype == 'db_query'
+                and (event['duration_ms'] or 0) >= PG_LONG_QUERY_MS):
+            _single('PostgreSQL long-running query', 'medium', 55,
+                    'T1498', 'DDoS',
+                    [f"Duration {event['duration_ms']} ms "
+                     f'(threshold {PG_LONG_QUERY_MS} ms)',
+                     f"Table: {event['table_name'] or 'unknown'}; "
+                     'raw SQL is never stored'])
+        if etype == 'db_lock_wait' and metric_value is not None \
+                and metric_value >= PG_LOCK_WAIT_MS:
+            _single('PostgreSQL lock wait', 'medium', 55, 'T1498',
+                    'DDoS',
+                    [f'Lock wait {metric_value:g} ms '
+                     f'(threshold {PG_LOCK_WAIT_MS} ms)'])
+        if etype == 'db_replication_lag' and metric_value is not None \
+                and metric_value >= PG_REPLICATION_LAG_S:
+            _single('PostgreSQL replication lag', 'medium', 60,
+                    'T1498', 'A09',
+                    [f'Replication lag {metric_value:g}s '
+                     f'(threshold {PG_REPLICATION_LAG_S}s)'])
+
+    elif service == 'paymob':
+        if outcome in ('signature_failed', 'invalid_signature',
+                       'hmac_failed'):
+            _single('Paymob webhook signature verification failed',
+                    'high', 85, 'T1190', 'A08',
+                    ['Their backend reported an HMAC verdict of '
+                     'invalid; the secret never reaches the SIEM',
+                     f'Transaction hash: {resource_hash or "none"}',
+                     f"Amount bucket: "
+                     f"{_col(event, 'amount_bucket') or 'unknown'}; "
+                     'no card data is stored'])
+        if etype in ('paymob_payment', 'paymob_webhook') and outcome in (
+                'failed', 'failure', 'declined', 'error'):
+            rows = [r for r in _svc_rows(
+                10, ('paymob_payment', 'paymob_webhook'))
+                if (r['outcome'] or '').lower()
+                in ('failed', 'failure', 'declined', 'error')
+                and (r['source_ip'] == ip or
+                     (user and r['username'] == user))]
+            _burst('Paymob payment failure burst', 'high', 75,
+                   'T1110', 'A07', rows, PAYMOB_FAILURE_BURST, 10,
+                   f'Actor: {user or ip}; possible card testing — '
+                   'no card data is stored')
+        if outcome == 'duplicate' and resource_hash:
+            rows = [r for r in _svc_rows(
+                60, ('paymob_webhook', 'paymob_payment',
+                     'paymob_refund', 'paymob_void'))
+                if (_col(r, 'resource_hash') or '') == resource_hash
+                and (r['outcome'] or '').lower() == 'duplicate']
+            _burst('Paymob duplicate webhook burst', 'medium', 60,
+                   'T1190', 'A08', rows, PAYMOB_DUPLICATE_WEBHOOKS, 60,
+                   'Same transaction hash delivered repeatedly; '
+                   'idempotency should absorb single duplicates')
+        if (_col(event, 'amount_bucket') or '') == 'over_10k' and \
+                etype in ('paymob_payment', 'paymob_refund'):
+            _single('Paymob large amount for review', 'medium', 65,
+                    'T1048', 'A04',
+                    ['Amount bucket over_10k (exact amount and card '
+                     'data are never stored)',
+                     f'Event: {etype}, outcome: {outcome or "unknown"}',
+                     f'Transaction hash: {resource_hash or "none"}'])
+
+    elif service == 's3':
+        op = operation.lower()
+        if etype == 's3_policy_change':
+            public = outcome in ('public', 'public_acl', 'policy_public')
+            _single('S3 bucket made public' if public else
+                    'S3 bucket policy change',
+                    'critical' if public else 'high',
+                    92 if public else 80, 'T1565', 'A05',
+                    [f'Bucket: {resource or "unknown"}',
+                     f'Change: {operation or outcome or "policy"}',
+                     'CloudTrail-shaped fixture; verify Block Public '
+                     'Access and bucket policy in AWS'])
+        if etype == 's3_access_denied':
+            rows = [r for r in _svc_rows(10, ('s3_access_denied',))
+                    if r['source_ip'] == ip or
+                    (user and r['username'] == user)]
+            _burst('S3 access denied burst', 'high', 72, 'T1078',
+                   'A01', rows, S3_DENIED_BURST, 10,
+                   f'Bucket: {resource or "unknown"}')
+        if etype == 's3_object_access':
+            rows10 = _svc_rows(10, ('s3_object_access',))
+            if 'delete' in op:
+                rows = [r for r in rows10
+                        if 'delete' in
+                        (_col(r, 'service_operation') or '').lower()]
+                _burst('S3 delete burst', 'high', 82, 'T1485', 'A01',
+                       rows, S3_DELETE_BURST, 10,
+                       f'Bucket: {resource or "unknown"}')
+            if 'put' in op:
+                rows = [r for r in rows10
+                        if 'put' in
+                        (_col(r, 'service_operation') or '').lower()]
+                _burst('S3 upload burst', 'medium', 60, 'T1565',
+                       'A05', rows, S3_PUT_BURST, 10,
+                       f'Bucket: {resource or "unknown"}')
+            egress = sum(r['bytes_out'] or 0 for r in rows10
+                         if 'get' in
+                         (_col(r, 'service_operation') or '').lower())
+            if egress >= S3_EGRESS_BYTES_10M:
+                _single('S3 large download egress', 'high', 85,
+                        'T1048', 'A01',
+                        [f'{egress} bytes downloaded in 10 minutes '
+                         f'(threshold {S3_EGRESS_BYTES_10M})',
+                         f'Bucket: {resource or "unknown"}; object '
+                         'keys are stored only as hashes'],
+                        dedup_extra='egress')
+
+    elif service == 'elevenlabs':
+        if outcome in ('auth_failed', 'unauthorized', 'invalid_key'):
+            rows = [r for r in _svc_rows(
+                10, ('elevenlabs_api', 'elevenlabs_usage'))
+                if (r['outcome'] or '').lower()
+                in ('auth_failed', 'unauthorized', 'invalid_key')]
+            _burst('ElevenLabs API auth failure burst', 'high', 75,
+                   'T1110', 'A07', rows, ELEVENLABS_AUTH_BURST, 10,
+                   'Possible API key misuse; keys are never stored')
+        if outcome in ('error', 'quota_exceeded', 'rate_limited'):
+            rows = [r for r in _svc_rows(
+                10, ('elevenlabs_api', 'elevenlabs_usage'))
+                if (r['outcome'] or '').lower()
+                in ('error', 'quota_exceeded', 'rate_limited')]
+            _burst('ElevenLabs API error or quota burst', 'medium', 60,
+                   'T1498', 'A09', rows, ELEVENLABS_ERROR_BURST, 10,
+                   f'Latest outcome: {outcome}')
+        if metric_name == 'cost_usd' and metric_value is not None \
+                and metric_value >= ELEVENLABS_COST_USD:
+            _single('ElevenLabs usage cost spike', 'medium', 65,
+                    'T1498', 'A04',
+                    [f'Usage cost {metric_value:g} USD in the reported '
+                     f'window (threshold {ELEVENLABS_COST_USD})'])
+        if metric_name == 'characters' and metric_value is not None \
+                and metric_value >= ELEVENLABS_CHARACTERS:
+            _single('ElevenLabs character usage spike', 'medium', 65,
+                    'T1498', 'A04',
+                    [f'{metric_value:g} characters in the reported '
+                     f'window (threshold {ELEVENLABS_CHARACTERS})'])
+
+    elif service == 'runpod':
+        if etype == 'runpod_auth_failed':
+            rows = [r for r in _svc_rows(10, ('runpod_auth_failed',))
+                    if r['source_ip'] == ip]
+            _burst('RunPod endpoint auth failure burst', 'high', 75,
+                   'T1110', 'A07', rows, RUNPOD_AUTH_BURST, 10,
+                   f'Source: {ip}')
+        if etype == 'runpod_job' and outcome in ('failed', 'error'):
+            rows = [r for r in _svc_rows(10, ('runpod_job',))
+                    if (r['outcome'] or '').lower()
+                    in ('failed', 'error')]
+            _burst('RunPod STT job failure burst', 'medium', 60,
+                   'T1498', 'A09', rows, RUNPOD_JOB_FAIL_BURST, 10,
+                   'Speech-to-text jobs failing repeatedly')
+        health_rules = (
+            ('gpu_temp_c', RUNPOD_GPU_TEMP_C,
+             'RunPod GPU temperature high', 'high', 75),
+            ('gpu_util_pct', RUNPOD_GPU_UTIL_PCT,
+             'RunPod GPU utilization saturated', 'medium', 55),
+            ('gpu_memory_pct', RUNPOD_GPU_MEM_PCT,
+             'RunPod GPU memory saturated', 'medium', 60),
+            ('queue_depth', RUNPOD_QUEUE_DEPTH,
+             'RunPod STT queue depth high', 'medium', 60),
+            ('cost_per_hour_usd', RUNPOD_COST_PER_HOUR,
+             'RunPod cost burn rate high', 'medium', 65),
+        )
+        for name, threshold, title, severity, risk in health_rules:
+            if metric_name == name and metric_value is not None \
+                    and metric_value >= threshold:
+                _single(title, severity, risk, 'T1498', 'A09',
+                        [f'{name} {metric_value:g} '
+                         f'(threshold {threshold})',
+                         'Health fixture from the GPU STT server; '
+                         'no audio content is stored'],
+                        dedup_extra=name)
+
     return touched
 
 
