@@ -321,7 +321,12 @@ td:first-child{white-space:nowrap}
 .heatcell.lvl4{background:rgba(244,63,94,.75);box-shadow:0 0 10px rgba(244,63,94,.5)}
 @media (max-width:1180px){.grid-3{grid-template-columns:1fr}.mitre{grid-template-columns:repeat(4,1fr)}}
 @media (max-width:640px){.mitre{grid-template-columns:repeat(2,1fr)}.minigrid{grid-template-columns:repeat(2,1fr)}}
-.toplist li .topname.wide{flex-basis:54%}
+.toplist li .topname.wide{flex-basis:58%}
+.toplist .topname .sub{display:block;color:var(--faint);font-family:var(--font-body);font-size:.72rem;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis}
+.attacklist li{align-items:flex-start}
+.attacklist .attackname{white-space:normal;overflow:visible;text-overflow:clip;font-family:var(--font-body);font-size:.86rem;line-height:1.3}
+.attacklist .attackname strong{display:block;font-weight:800;color:var(--text)}
+.attacklist .attackname .sub{white-space:normal;overflow:visible;text-overflow:clip;line-height:1.35;margin-top:2px}
 .entitylist li{flex-wrap:wrap}
 .entitylist .topname{flex:1 1 55%}
 .entitylist .entitymeta{flex:0 0 auto}
