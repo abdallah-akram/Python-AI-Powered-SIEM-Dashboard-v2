@@ -200,6 +200,24 @@
 </section>
 </div>
 
+<section class="card reveal reveal-5">
+<div class="panelhead"><h2>Studio services</h2>
+<span class="panelnote">{{ soc.services.connected }} of {{ soc.services.total }} connected · synthetic fixtures until each production source is enabled · NO_LOG_SOURCE means nothing has arrived yet, not that all is well</span></div>
+<div class="tablewrap"><table>
+<thead><tr><th>Service</th><th>State</th><th>Events in window</th><th>Incidents in window</th><th>Open</th><th>Last event</th></tr></thead>
+<tbody>
+{% for r in soc.services.rows %}<tr>
+<td><strong>{{ r.label }}</strong><span class="sub">{{ r.description }}</span></td>
+<td><span class="tag {% if r.state == 'Connected' %}state-connected{% elif r.state == 'LOST' %}state-lost{% else %}state-nolog{% endif %}">{{ r.state }}</span></td>
+<td>{{ r.events }} <small>{{ r.events_pct }}%</small></td>
+<td>{{ r.incidents }} <small>{{ r.incidents_pct }}%</small></td>
+<td>{{ r.open_incidents }}</td>
+<td>{{ r.last_event_age }}</td></tr>{% endfor %}
+</tbody></table></div>
+<p class="panelnote">Filter incidents by service:
+{% for key, label in service_options %}<a class="tag" href="{{ url_for('incidents', service=key) }}">{{ label }}</a> {% endfor %}</p>
+</section>
+
 <div class="grid-3 reveal reveal-5">
 {{ toplist('Top source IPs', soc.top_ips, 'events in window · no GeoIP, IPs only') }}
 {{ toplist('Top users', soc.top_users, 'events in window') }}

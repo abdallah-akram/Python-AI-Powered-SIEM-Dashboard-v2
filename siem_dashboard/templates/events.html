@@ -9,6 +9,8 @@
 {% for t in event_types %}<option {% if filters.event_type==t %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
 <label>Web attack pattern <select name="web_category"><option value="">any</option>
 {% for code, label in web_category_options %}<option value="{{ code }}" {% if filters.web_category==code %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+<label>Service <select name="service"><option value="">any</option>
+{% for code, label in service_options %}<option value="{{ code }}" {% if filters.service==code %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
 <label>Target <select name="target_id"><option value="">any</option>
 {% for t in targets %}<option value="{{ t.id }}" {% if filters.target_id==t.id|string %}selected{% endif %}>{{ t.name }}</option>{% endfor %}</select></label>
 <label>Since <input name="since" value="{{ filters.since }}" placeholder="2026-12-16T00:00:00"></label>
@@ -16,10 +18,11 @@
 <button type="submit">Filter</button>
 </form>
 {% if rows %}<div class="tablewrap"><table>
-<thead><tr><th>Received</th><th>Event time</th><th>Type</th><th>Path / pattern</th><th>User</th><th>Source IP</th><th>Target</th><th>Synthetic</th></tr></thead>
+<thead><tr><th>Received</th><th>Event time</th><th>Type</th><th>Service</th><th>Path / pattern</th><th>User</th><th>Source IP</th><th>Target</th><th>Synthetic</th></tr></thead>
 <tbody>
 {% for e in rows %}<tr><td class="mono-cell">{{ e.received_at }}</td><td class="mono-cell">{{ e.ts }}</td>
 <td class="mono-cell">{{ e.event_type }}</td>
+<td>{% if e.service %}<span class="tag">{{ dict(service_options).get(e.service, e.service) }}</span>{% endif %}</td>
 <td class="mono-cell">{{ e.http_method }} {{ e.path_template }}{% if e.web_category %} <span class="tag warn">{{ e.web_category|web_category_label }} · {{ e.web_pattern|pattern_label }}</span>{% endif %}</td>
 <td>{{ e.username }}</td><td class="mono-cell">{{ e.source_ip }}</td>
 <td>{{ e.target_name or '' }}</td>
