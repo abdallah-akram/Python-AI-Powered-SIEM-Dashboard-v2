@@ -65,16 +65,20 @@ reviewed on its own. Keep this repository **private**.
   append-only audit log (DB triggers), honest empty states,
   mobile-usable.
 
-## Part B — deferred (not in this repo)
+## Part B — service adapters built, production not connected
 
-Waiting on the real website's owner to confirm site type and access:
-
-- Real-website connector / log shipper / plugin (VPS vs WordPress/shared
-  hosting vs custom code is still unknown — do not guess).
-- Real database audit-log connection (pgaudit / MySQL / MongoDB). Database
-  incidents here run on **synthetic fixtures only**, labelled as such.
-- Hosting, domain, DNS, HTTPS termination, deployment.
-- Ground-truth verification against the real site's own logs.
+Owner confirmed the stack 2026-12-16: Next.js frontend, Hasura
+GraphQL + PostgreSQL, Studio product, AWS S3, Paymob, ElevenLabs TTS,
+RunPod GPU STT — all production, monitoring + security wanted on all.
+SIEM-side adapters now exist (`siem_dashboard/services.py`,
+`docs/PARTB_INTEGRATION.md`): normalize -> detect for Hasura,
+PostgreSQL, Paymob, S3, ElevenLabs and RunPod, with a Services panel
+that honestly shows `NO_LOG_SOURCE` until a connector sends data.
+GraphQL variables, API keys, card data and webhook secrets are never
+stored; Paymob HMAC verification stays in their backend and the SIEM
+receives only the verdict. **Nothing is connected to production yet**:
+enabling each source, least-privilege read-only access, hosting/domain
+and ground-truth verification wait for the owner, staging first.
 
 ## Run it
 
@@ -120,6 +124,7 @@ the dashboard as Admin):
 ```bash
 SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_sender.py
 SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_owasp_sender.py --flood 320
+SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_services_sender.py
 ```
 
 ## Roles
@@ -137,7 +142,9 @@ SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_owasp_sender.py --floo
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-See `docs/OWASP_COVERAGE.md` for the OWASP Top 10 mapping and exact
+See `docs/PARTB_INTEGRATION.md` for the Part B service adapters,
+per-service owner enablement and hardening checklists,
+`docs/OWASP_COVERAGE.md` for the OWASP Top 10 mapping and exact
 thresholds, `docs/PART1_COMPLIANCE.md` for the phase-by-phase Part 1 audit
 (Done/Partial/Missing with evidence) and `docs/IMPLEMENTATION_REPORT.md`
 for the original build report. Note: the Arabic project guide is not in
