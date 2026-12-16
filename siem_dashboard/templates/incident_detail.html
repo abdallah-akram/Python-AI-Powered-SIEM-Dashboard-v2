@@ -4,6 +4,7 @@
 <div class="meta">
 <span class="tag sev-{{ incident.severity }}">{{ incident.severity }}</span>
 <span class="tag">{{ incident.method }}</span>
+{% if incident.category %}<span class="tag">{{ incident.category|category_label }}</span>{% endif %}
 {% if incident.synthetic %}<span class="tag warn">synthetic fixture</span>{% endif %}
 <span>Risk <span class="risk">{{ incident.risk_score }}/100</span></span>
 <span>MITRE {{ incident.mitre }}</span>
@@ -19,9 +20,11 @@
 </div>
 <h2>Timeline</h2>
 {% if timeline %}<div class="tablewrap"><table>
-<thead><tr><th>Time</th><th>Event</th><th>User</th><th>Source IP</th><th>Evidence (secrets removed; treat as untrusted)</th></tr></thead>
+<thead><tr><th>Time</th><th>Event</th><th>Path / pattern</th><th>User</th><th>Source IP</th><th>Evidence (secrets removed; treat as untrusted)</th></tr></thead>
 <tbody>
-{% for e in timeline %}<tr><td>{{ e.ts }}</td><td>{{ e.event_type }}</td><td>{{ e.username }}</td>
+{% for e in timeline %}<tr><td>{{ e.ts }}</td><td>{{ e.event_type }}</td>
+<td><code>{{ e.http_method }} {{ e.path_template }}{% if e.web_category %} · {{ e.web_category|web_category_label }} · {{ e.web_pattern|pattern_label }} ({{ e.web_confidence }}){% endif %}</code></td>
+<td>{{ e.username }}</td>
 <td>{{ e.source_ip }}</td><td><code>{{ e.evidence }}</code></td></tr>{% endfor %}</tbody></table></div>
 {% else %}<p class="empty">No linked events.</p>{% endif %}
 <h2>Triage</h2>

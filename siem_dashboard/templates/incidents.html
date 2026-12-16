@@ -7,16 +7,19 @@
 <label>Source IP <input name="source_ip" value="{{ filters.source_ip }}"></label>
 <label>Severity <select name="severity"><option value="">any</option>
 {% for s in ['critical','high','medium','low'] %}<option {% if filters.severity==s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></label>
+<label>Attack type <select name="category"><option value="">any</option>
+{% for code, label in category_options %}<option value="{{ code }}" {% if filters.category==code %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
 <label>Target <select name="target_id"><option value="">any</option>
 {% for t in targets %}<option value="{{ t.id }}" {% if filters.target_id==t.id|string %}selected{% endif %}>{{ t.name }}</option>{% endfor %}</select></label>
 <button type="submit">Filter</button>
 {% if user.role in ('Admin','Analyst') %}<a class="button ghost" href="{{ url_for('export_csv') }}">Export CSV</a> <a class="button ghost" href="{{ url_for('export_pdf') }}">Export PDF</a>{% endif %}
 </form>
 {% if rows %}<div class="tablewrap"><table>
-<thead><tr><th>ID</th><th>Title</th><th>Method</th><th>Severity</th><th>Risk</th><th>User / IP</th><th>Target</th><th>Disposition</th><th></th></tr></thead>
+<thead><tr><th>ID</th><th>Title</th><th>Attack type</th><th>Method</th><th>Severity</th><th>Risk</th><th>User / IP</th><th>Target</th><th>Disposition</th><th></th></tr></thead>
 <tbody>
 {% for r in rows %}<tr><td><span class="tag {% if r.severity in ('critical','high') %}sev-{{ r.severity }}{% endif %}">INC-{{ r.id }}</span></td>
 <td>{{ r.title }}{% if r.synthetic %} <span class="tag warn">synthetic fixture</span>{% endif %}</td>
+<td>{% if r.category %}<span class="tag">{{ r.category|category_label }}</span>{% endif %}</td>
 <td>{{ r.method }}</td><td><span class="tag sev-{{ r.severity }}">{{ r.severity }}</span></td>
 <td class="risk">{{ r.risk_score }}</td>
 <td>{{ r.username }}<span class="sub">{{ r.source_ip }}</span></td><td>{{ r.target_name or '' }}</td>

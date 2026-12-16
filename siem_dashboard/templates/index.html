@@ -29,6 +29,8 @@
     <a class="chip" href="{{ url_for('incidents', q='honeytoken') }}">Honeytoken</a>
     <a class="chip" href="{{ url_for('incidents', q='database') }}">Database</a>
     <a class="chip" href="{{ url_for('incidents', q='login') }}">Login story</a>
+    <a class="chip" href="{{ url_for('incidents', category='A03') }}">Injection</a>
+    <a class="chip" href="{{ url_for('incidents', category='DDoS') }}">Denial of Service (DDoS)</a>
   </div>
 </section>
 
@@ -165,6 +167,38 @@
 {% for tech, n in soc.top_techniques %}<span class="tag">{{ tech }} · {{ n }}</span> {% endfor %}</p>
 {% else %}<p class="empty">No MITRE-tagged incidents in this window.</p>{% endif %}
 </section>
+
+
+<div class="grid-main reveal reveal-5">
+<section class="card">
+<div class="panelhead"><h2>Attack types we watch for</h2>
+<span class="panelnote">{{ soc.owasp.web_events }} web-pattern event(s) in window · detection from logs, not scanning</span></div>
+<ul class="toplist attacklist">
+{% for r in soc.owasp.rows %}<li><span class="topname wide attackname" title="{{ r.label }} — {{ r.description }}"><strong>{{ r.label }}</strong><small class="sub">{{ r.description }}</small></span>
+<span class="tag {% if r.state == 'detected' %}state-connected{% elif r.state == 'not from logs' %}state-lost{% else %}warn{% endif %}">{{ r.state }}</span>
+<b>{{ r.n }}</b><small>{{ r.pct }}%</small></li>{% endfor %}
+</ul>
+{% if soc.owasp.web_by_category %}<p class="panelnote">Web patterns seen:
+{% for cat, n in soc.owasp.web_by_category %}<a class="tag" href="{{ url_for('events', web_category=cat) }}">{{ cat|web_category_label }} · {{ n }}</a> {% endfor %}</p>
+{% else %}<p class="empty">No web-attack patterns in this window. Cryptographic Failures, Vulnerable and Outdated Components, and Software and Data Integrity Failures cannot be seen from logs alone; see the coverage notes in the repo.</p>{% endif %}
+</section>
+
+<section class="card">
+<div class="panelhead"><h2>Flood status</h2>
+<span class="tag {% if soc.flood.state == 'flood' %}sev-critical{% elif soc.flood.state == 'elevated' %}warn{% else %}state-connected{% endif %}">{{ soc.flood.state }}</span></div>
+<div class="minigrid two">
+<div class="ministat"><b>{{ soc.flood.rate_per_min }}</b><small>HTTP events in the last minute, all targets</small></div>
+<div class="ministat"><b>{{ soc.flood.peak_target_rate }} / {{ soc.flood.target_threshold }}</b><small>peak target rate vs flood threshold per min</small></div>
+<div class="ministat"><b>{{ soc.flood.peak_ip_rate }} / {{ soc.flood.ip_threshold }}</b><small>peak single-IP rate vs threshold per min</small></div>
+<div class="ministat"><b>{{ soc.flood.distinct_ips }}</b><small>distinct source IPs in the last minute · {{ soc.flood.incidents_window }} flood incident(s) in window</small></div>
+</div>
+{% if soc.flood.top_talkers %}<ul class="toplist compact">
+{% for t in soc.flood.top_talkers %}<li><span class="topname mono-cell">{{ t.name }}</span>
+<svg class="topbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="8" rx="4"/><rect class="fill" width="{{ t.width }}" height="8" rx="4"/></svg>
+<b>{{ t.n }}/min</b><small>{{ t.pct }}%</small></li>{% endfor %}
+</ul>{% else %}<p class="empty">No HTTP events in the last minute, so there is no rate to judge. Nothing is blocked automatically.</p>{% endif %}
+</section>
+</div>
 
 <div class="grid-3 reveal reveal-5">
 {{ toplist('Top source IPs', soc.top_ips, 'events in window · no GeoIP, IPs only') }}
