@@ -48,6 +48,9 @@ IDOR_DENIED_MIN = _env_int('SIEM_IDOR_DENIED_MIN', 5)          # 403/404
 ADMIN_PROBE_403 = _env_int('SIEM_ADMIN_PROBE_403', 5)          # /10 min
 SCANNER_SENSITIVE_HITS = _env_int('SIEM_SCANNER_SENSITIVE', 8)  # /10 min
 SCANNER_404_BURST = _env_int('SIEM_SCANNER_404', 20)           # /10 min
+BRUTE_FORCE_BURST = _env_int('SIEM_BRUTE_FORCE_BURST', 5)      # /10 min
+BRUTE_FORCE_WINDOW_MIN = _env_int('SIEM_BRUTE_FORCE_WINDOW_MIN', 10)
+LOGIN_STORY_WINDOW_MIN = _env_int('SIEM_LOGIN_STORY_WINDOW_MIN', 60)
 STUFFING_TOTAL = _env_int('SIEM_STUFFING_TOTAL', 20)           # /10 min
 STUFFING_DISTINCT_USERS = _env_int('SIEM_STUFFING_USERS', 10)
 SPRAY_DISTINCT_USERS = _env_int('SIEM_SPRAY_USERS', 10)        # /30 min
@@ -167,42 +170,7 @@ def evaluate_event(conn, event):
             category=DB_CATEGORY.get(etype, 'A01'),
             service='postgresql'))
 
-    # --- login story correlation ------------------------------------------
-    if etype in ('login_failed', 'login_success', 'privilege_change',
-                 'data_export') and user:
-        rows = conn.execute(
-            """SELECT * FROM events WHERE target_id=? AND username=?
-               AND event_type IN ('login_failed','login_success',
-                                  'privilege_change','data_export')
-               ORDER BY ts DESC LIMIT 50""", (target_id, user)).fetchall()
-        failed = [r for r in rows if r['event_type'] == 'login_failed']
-        success = [r for r in rows if r['event_type'] == 'login_success']
-        escalated = [r for r in rows if r['event_type'] in
-                     ('privilege_change', 'data_export')]
-        if len(failed) >= 5 and not success and not escalated:
-            key = hashlib.sha256(
-                f"brute|{target_id}|{user}|{day}".encode()).hexdigest()
-            touched.append(_upsert_incident(
-                conn, key, target_id,
-                'Brute-force login burst', 'high', 70,
-                [f'{len(failed)} failed logins for {user}'],
-                'T1110', user, ip, event['id'], synthetic,
-                category='A07', service='nextjs'))
-        if len(failed) >= 3 and success and escalated:
-            key = hashlib.sha256(
-                f"story|{target_id}|{user}|{day}".encode()).hexdigest()
-            reasons = [f'{len(failed)} failed logins, then a successful login',
-                       'Privilege change or data export after the login']
-            incident_id = _upsert_incident(
-                conn, key, target_id,
-                'Login-to-data attack story', 'critical', 92, reasons,
-                'T1110, T1078, T1068, T1048', user, ip, event['id'],
-                synthetic, category='A07', service='nextjs')
-            for r in rows:  # link the whole story, not just the last event
-                conn.execute('INSERT OR IGNORE INTO incident_events VALUES(?,?)',
-                             (incident_id, r['id']))
-            touched.append(incident_id)
-    # --- OWASP web-attack patterns (classified server-side) -------------
+    # --- helpers shared by login + web/service rules ---------------------
     def _col(row, name):
         try:
             return row[name]
@@ -228,8 +196,9 @@ def evaluate_event(conn, event):
             sql += (' AND event_type IN (%s)'
                     % ','.join('?' * len(types)))
             params += list(types)
-        return conn.execute(sql + ' ORDER BY received_at, id',
-                            params).fetchall()
+        return [r for r in conn.execute(
+            sql + ' ORDER BY received_at, id', params).fetchall()
+            if _received(r) <= _received(event)]
 
     def _link(incident_id, rows):
         for r in rows[-50:]:
@@ -241,6 +210,65 @@ def evaluate_event(conn, event):
         return hashlib.sha256(
             '|'.join(str(p) for p in parts).encode()).hexdigest()
 
+    # --- brute force: rolling window, prior success never suppresses ----
+    if etype == 'login_failed' and (user or ip):
+        rows = [r for r in _recent(BRUTE_FORCE_WINDOW_MIN,
+                                   ('login_failed',))
+                if (r['username'] == user if user
+                    else r['source_ip'] == ip)]
+        if len(rows) >= BRUTE_FORCE_BURST:
+            actor = user or ip
+            incident_id = _upsert_incident(
+                conn, _key('brute', target_id, actor, day), target_id,
+                'Brute-force login burst', 'high',
+                80 if len(rows) >= 10 else 70,
+                [f'{len(rows)} failed logins for {actor} in '
+                 f'{BRUTE_FORCE_WINDOW_MIN} minutes '
+                 f'(threshold {BRUTE_FORCE_BURST})',
+                 f'Source IP: {ip or "unknown"}',
+                 'An earlier successful login does not suppress '
+                 'this rule; no passwords are received or stored'],
+                'T1110', user, ip, event['id'], synthetic,
+                category='A07', service='nextjs')
+            _link(incident_id, rows)
+            touched.append(incident_id)
+
+    # --- login story: failed -> success -> escalation, time-ordered -----
+    if etype in ('login_failed', 'login_success', 'privilege_change',
+                 'data_export') and user:
+        rows = [r for r in _recent(
+            LOGIN_STORY_WINDOW_MIN,
+            ('login_failed', 'login_success', 'privilege_change',
+             'data_export')) if r['username'] == user]
+        story = None
+        for esc_idx, esc in enumerate(rows):
+            if esc['event_type'] not in ('privilege_change',
+                                         'data_export'):
+                continue
+            successes = [(i, r) for i, r in enumerate(rows[:esc_idx])
+                         if r['event_type'] == 'login_success']
+            if not successes:
+                continue
+            success_idx, success = successes[-1]
+            failed = [r for r in rows[:success_idx]
+                      if r['event_type'] == 'login_failed']
+            if len(failed) >= 3:
+                story = (failed, success, esc)
+        if story:
+            failed, success, esc = story
+            reasons = [
+                f'{len(failed)} failed logins, then a successful login',
+                'Privilege change or data export after the login',
+                f'Sequence within {LOGIN_STORY_WINDOW_MIN} minutes, '
+                'in time order']
+            incident_id = _upsert_incident(
+                conn, _key('story', target_id, user, day), target_id,
+                'Login-to-data attack story', 'critical', 92, reasons,
+                'T1110, T1078, T1068, T1048', user, ip, event['id'],
+                synthetic, category='A07', service='nextjs')
+            _link(incident_id, failed + [success, esc])
+            touched.append(incident_id)
+    # --- OWASP web-attack patterns (classified server-side) -------------
     web_category = _col(event, 'web_category') or ''
     web_confidence = _col(event, 'web_confidence') or ''
     web_pattern = _col(event, 'web_pattern') or ''
