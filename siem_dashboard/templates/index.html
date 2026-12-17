@@ -201,6 +201,23 @@
 </div>
 
 <section class="card reveal reveal-5">
+<div class="panelhead"><h2>AI anomaly detection</h2>
+<span class="tag {% if soc.ai.trained %}state-connected{% else %}warn{% endif %}">{% if soc.ai.trained %}Isolation Forest trained{% elif soc.ai.error %}model refused{% else %}AI model not trained{% endif %}</span></div>
+{% if soc.ai.error %}<p class="warn">AI model artifact refused: {{ soc.ai.error }}. Retrain it in Lab mode. The statistical detector still works.</p>
+{% elif soc.ai.trained %}
+<div class="minigrid">
+<div class="ministat"><b>{{ soc.ai.status.training_events }}</b><small>baseline events the AI learned from</small></div>
+<div class="ministat"><b>{{ soc.ai.status.trained_at }}</b><small>last trained (UTC) · {{ soc.ai.status.version }}</small></div>
+<div class="ministat"><b>{{ soc.ai.incidents_window }}</b><small>AI incidents in window · {{ soc.ai.incidents_pct }}% of incidents</small></div>
+<div class="ministat"><b>{{ soc.ai.open }}</b><small>AI incidents still open for an analyst</small></div>
+</div>
+<p class="panelnote">The AI flags activity that looks unusual versus the trained baseline. Unusual is not proof of attack, and nothing is blocked automatically.</p>
+{% else %}
+<p class="empty">The AI model (Isolation Forest) has not been trained yet, so no AI results are shown. Train it in Lab mode on a clean baseline window. Until then the statistical detector and the rules still work.</p>
+{% endif %}
+</section>
+
+<section class="card reveal reveal-5">
 <div class="panelhead"><h2>Studio services</h2>
 <span class="panelnote">{{ soc.services.connected }} of {{ soc.services.total }} connected · synthetic fixtures until each production source is enabled · NO_LOG_SOURCE means nothing has arrived yet, not that all is well</span></div>
 <div class="tablewrap"><table>

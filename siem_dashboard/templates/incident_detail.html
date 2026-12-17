@@ -18,6 +18,10 @@
 <ul>{% for reason in explanation.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>
 <p>{{ explanation.action }}</p><p class="muted">{{ explanation.guardrail }}</p>
 </div>
+{% if incident.method == 'ai_anomaly' %}
+<div class="story"><h2>AI anomaly</h2>
+<p>Flagged by the Isolation Forest AI model because this activity looks unusual versus the trained baseline. The score and reasons are listed under “What happened” above. Unusual is not proof of attack; an analyst decides, and nothing was blocked.</p></div>
+{% endif %}
 <h2>Timeline</h2>
 {% if timeline %}<div class="tablewrap"><table>
 <thead><tr><th>Time</th><th>Event</th><th>Path / pattern</th><th>User</th><th>Source IP</th><th>Evidence (secrets removed; treat as untrusted)</th></tr></thead>

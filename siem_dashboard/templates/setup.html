@@ -1,0 +1,13 @@
+{% extends 'base.html' %}{% block title %}Create first Admin{% endblock %}{% block content %}
+<div class="loginwrap"><section class="card logincard reveal reveal-3">
+<h1>Create your Admin account</h1>
+<p class="sub">This one-time setup creates the first dashboard account. There is no default username or password. Finish it now over HTTPS or an SSH tunnel; setup closes forever after this account exists.</p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Username <input name="username" required minlength="3" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]{2,63}" autocomplete="username"></label>
+<label>Password <input name="password" type="password" required minlength="12" autocomplete="new-password"></label>
+<label>Confirm password <input name="confirm" type="password" required minlength="12" autocomplete="new-password"></label>
+<p class="panelnote">Use at least 12 characters with three of: lowercase, uppercase, numbers, symbols.</p>
+<button type="submit">Create Admin account</button></form></section></div>
+{% endblock %}

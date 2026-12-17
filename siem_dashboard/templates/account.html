@@ -1,0 +1,27 @@
+{% extends 'base.html' %}{% block title %}Account settings{% endblock %}{% block content %}
+<section class="card reveal reveal-3">
+<div class="panelhead"><div><h1>Account settings</h1><p class="sub muted">Signed in as {{ user.username }} ({{ user.role }}). Changing your username or password signs out your other sessions.</p></div><span class="pill role"><span class="dot"></span>{{ user.role }}</span></div>
+<div class="grid-main">
+<section class="card">
+<h2>Change username</h2>
+<form method="post" class="stackform">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="action" value="change_username">
+<label>New username <input name="username" required minlength="3" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]{2,63}" autocomplete="username" value="{{ user.username }}"></label>
+<label>Current password <input name="current" type="password" required autocomplete="current-password"></label>
+<button type="submit">Change username</button></form>
+</section>
+<section class="card">
+<h2>Change password</h2>
+<form method="post" class="stackform">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="action" value="change_password">
+<label>Current password <input name="current" type="password" required autocomplete="current-password"></label>
+<label>New password <input name="new" type="password" required minlength="12" autocomplete="new-password"></label>
+<label>Confirm new password <input name="confirm" type="password" required minlength="12" autocomplete="new-password"></label>
+<p class="panelnote">At least 12 characters, using three of: lowercase, uppercase, numbers, symbols.</p>
+<button type="submit">Change password</button></form>
+</section>
+</div>
+</section>
+{% endblock %}
