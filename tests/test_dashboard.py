@@ -15,9 +15,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from siem_dashboard import create_app, create_user  # noqa: E402
 from siem_dashboard.redactor import redact_text  # noqa: E402
 
-ADMIN_PW = 'synthetic-admin-password'
-ANALYST_PW = 'synthetic-analyst-password'
-VIEWER_PW = 'synthetic-viewer-password'
+ADMIN_PW = 'Synthetic-Admin-123!'
+ANALYST_PW = 'Synthetic-Analyst-123!'
+VIEWER_PW = 'Synthetic-Viewer-123!'
 
 
 class DashboardTest(unittest.TestCase):

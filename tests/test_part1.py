@@ -169,7 +169,7 @@ class Part1AppTest(DashboardTest):
         self.assertIn(b'Honeytoken', resp.data)
         self.client.post('/logout',
                          data={'csrf_token': self.csrf(self.client)})
-        self.login('viewer', 'synthetic-viewer-password')
+        self.login('viewer', 'Synthetic-Viewer-123!')
         self.assertEqual(self.client.get('/export/incidents.pdf').status_code,
                          403)
 
