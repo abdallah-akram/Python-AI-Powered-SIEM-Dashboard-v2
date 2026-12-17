@@ -3,8 +3,8 @@
 Usage:
   SIEM_API_KEY=<from-secret-manager> python scripts/mock_services_sender.py [base]
 
-Sends labelled synthetic log-shaped events for Next.js, Hasura,
-PostgreSQL, AWS S3, Paymob, ElevenLabs and RunPod to OUR dashboard
+Sends labelled synthetic log-shaped events for Web frontend, GraphQL,
+Database, Object storage, Payment gateway, Text-to-speech and Speech-to-text to OUR dashboard
 ingest only. It does not connect to production, any cloud account, a
 payment gateway, or any external API. Secrets/card data below are
 obviously synthetic strings proving they are dropped before storage.
@@ -45,76 +45,76 @@ def fixtures(run):
         return payload
 
     items = [
-        # Next.js frontend (generic events, explicit service)
-        ev('next-ok', 'page_view', service='nextjs', path='/studio',
+        # Web frontend (generic events, explicit service)
+        ev('next-ok', 'page_view', service='frontend', path='/app',
            http_status=200, username='sara'),
-        ev('next-login', 'login_success', service='nextjs',
+        ev('next-login', 'login_success', service='frontend',
            username='sara'),
-        # Hasura GraphQL
-        ev('hasura-ok', 'hasura_operation', operation_name='GetProjects',
+        # GraphQL API
+        ev('graphql-ok', 'graphql_operation', operation_name='GetProjects',
            operation_type='query', outcome='success', duration_ms=120,
            query_depth=3, variables={'secret': 'synthetic-variable'}),
-        ev('hasura-intro', 'hasura_introspection',
+        ev('graphql-intro', 'graphql_introspection',
            operation_name='IntrospectionQuery', operation_type='query',
            outcome='denied'),
-        ev('hasura-depth', 'hasura_operation',
+        ev('graphql-depth', 'graphql_operation',
            operation_name='DeepProjects', operation_type='query',
            outcome='success', duration_ms=900, query_depth=14),
-        # PostgreSQL
+        # Database
         ev('pg-ok', 'db_query', db_user='svc_app', table_name='projects',
            rows_returned=25, duration_ms=40),
         ev('pg-grant', 'db_grant', db_user='svc_app',
            table_name='payments'),
         ev('pg-lag', 'db_replication_lag', metric_name='replication_lag_s',
            metric_value=180),
-        # AWS S3 (CloudTrail-shaped)
-        ev('s3-get', 's3_object_access', operation='GetObject',
-           bucket='studio-media', object_key='synthetic/object.mp4',
+        # Object storage (audit-log-shaped)
+        ev('storage-get', 'storage_object_access', operation='GetObject',
+           bucket='demo-media', object_key='synthetic/object.mp4',
            bytes_out=2_000_000, outcome='success'),
-        ev('s3-public', 's3_policy_change', operation='PutBucketPolicy',
-           bucket='studio-media', outcome='public'),
-        # Paymob (verdict only; no card data ever)
-        ev('pay-ok', 'paymob_payment', outcome='success',
+        ev('storage-public', 'storage_policy_change', operation='PutBucketPolicy',
+           bucket='demo-media', outcome='public'),
+        # Payment gateway (verdict only; no card data ever)
+        ev('pay-ok', 'payment_transaction', outcome='success',
            transaction_id='synthetic-txn-ok', amount_minor=49900),
-        ev('pay-sig', 'paymob_webhook', outcome='signature_failed',
+        ev('pay-sig', 'payment_webhook', outcome='signature_failed',
            transaction_id='synthetic-txn-bad', amount_minor=49900,
            card_number='0000-synthetic-not-a-card'),
-        # ElevenLabs TTS
-        ev('el-ok', 'elevenlabs_usage', outcome='success',
+        # Text-to-speech API
+        ev('el-ok', 'tts_usage', outcome='success',
            metric_name='characters', metric_value=12000),
-        ev('el-cost', 'elevenlabs_usage', outcome='success',
+        ev('el-cost', 'tts_usage', outcome='success',
            metric_name='cost_usd', metric_value=75),
-        # RunPod GPU STT
-        ev('rp-ok', 'runpod_health', metric_name='gpu_util_pct',
+        # Speech-to-text GPU
+        ev('rp-ok', 'stt_health', metric_name='gpu_util_pct',
            metric_value=55),
-        ev('rp-temp', 'runpod_health', metric_name='gpu_temp_c',
+        ev('rp-temp', 'stt_health', metric_name='gpu_temp_c',
            metric_value=91),
-        ev('rp-queue', 'runpod_health', metric_name='queue_depth',
+        ev('rp-queue', 'stt_health', metric_name='queue_depth',
            metric_value=80),
     ]
-    # Bursts: Hasura permission probing, Paymob failures, S3 deletes,
-    # ElevenLabs auth failures, RunPod job failures.
+    # Bursts: GraphQL permission probing, payment failures, storage deletes,
+    # Text-to-speech auth failures, Speech-to-text job failures.
     for i in range(10):
-        items.append(ev(f'hasura-denied{i}', 'hasura_permission_denied',
+        items.append(ev(f'graphql-denied{i}', 'graphql_permission_denied',
                         operation_name='GetPayments',
                         operation_type='query', outcome='denied',
                         username='mallory'))
     for i in range(10):
-        items.append(ev(f'pay-fail{i}', 'paymob_payment',
+        items.append(ev(f'pay-fail{i}', 'payment_transaction',
                         outcome='declined', username='mallory',
                         transaction_id=f'synthetic-txn-fail-{i}',
                         amount_minor=1000))
     for i in range(20):
-        items.append(ev(f's3-del{i}', 's3_object_access',
-                        operation='DeleteObject', bucket='studio-media',
+        items.append(ev(f'storage-del{i}', 'storage_object_access',
+                        operation='DeleteObject', bucket='demo-media',
                         object_key=f'synthetic/del-{i}', outcome='success',
                         username='mallory'))
     for i in range(5):
-        items.append(ev(f'el-auth{i}', 'elevenlabs_api',
+        items.append(ev(f'el-auth{i}', 'tts_api',
                         outcome='auth_failed', username='mallory',
                         api_key='synthetic-not-a-key'))
     for i in range(5):
-        items.append(ev(f'rp-job{i}', 'runpod_job', outcome='failed',
+        items.append(ev(f'rp-job{i}', 'stt_job', outcome='failed',
                         job_id=f'synthetic-job-{i}'))
     return items
 
