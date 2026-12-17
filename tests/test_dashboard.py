@@ -78,7 +78,12 @@ class DashboardTest(unittest.TestCase):
 
     def test_login_and_roles(self):
         self.assertEqual(self.login('viewer', VIEWER_PW).status_code, 302)
-        self.assertEqual(self.client.get('/targets').status_code, 403)
+        # Phase 2: non-Admins get a scoped targets page (assigned
+        # targets only, no keys) instead of 403; key management
+        # routes stay Admin-only (covered in tests/test_phase2.py).
+        resp = self.client.get('/targets')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b'No targets are assigned to you yet', resp.data)
         self.assertEqual(self.client.get('/export/incidents.csv').status_code, 403)
         resp = self.client.post('/incidents/1/triage', data={
             'disposition': 'OPEN', 'csrf_token': self.csrf(self.client)})
@@ -86,7 +91,12 @@ class DashboardTest(unittest.TestCase):
 
     def test_analyst_cannot_manage_targets(self):
         self.login('analyst', ANALYST_PW)
-        self.assertEqual(self.client.get('/targets').status_code, 403)
+        # Scoped read-only targets page is allowed (Phase 2); it
+        # shows no targets (none assigned) and no key material.
+        resp = self.client.get('/targets')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b'No targets are assigned to you yet', resp.data)
+        self.assertNotIn(b'Key ID', resp.data)
         self.assertEqual(self.client.get('/audit-log').status_code, 403)
         self.assertEqual(self.client.get('/incidents').status_code, 200)
 
@@ -138,9 +148,13 @@ class DashboardTest(unittest.TestCase):
         dup = self.ingest(api_key, payload)
         self.assertEqual(dup.status_code, 200)
         self.assertEqual(dup.get_json()['status'], 'duplicate')
-        # payload target_id/source_ip ignored: event stored under real target
+        # payload target_id ignored: event stored under the real
+        # target. payload source_ip from this HMAC-authenticated
+        # connector is the actor IP and is recorded/shown; the
+        # ingest connection address is kept separately in ingest_ip
+        # (covered in tests/test_source_ip.py).
         page = self.client.get('/')
-        self.assertNotIn(b'203.0.113.99', page.data)
+        self.assertIn(b'203.0.113.99', page.data)
 
     def test_spoofed_forwarded_for_ignored(self):
         api_key = self.make_target()

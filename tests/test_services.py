@@ -1,7 +1,6 @@
 """Part B service adapter tests. Synthetic fixtures only.
 
-Nothing here connects to production, AWS, Paymob, ElevenLabs, RunPod,
-Hasura or PostgreSQL. Events are log-shaped fixtures sent to our own
+Nothing here connects to production or any external service. Events are log-shaped fixtures sent to our own
 signed ingest, exactly like scripts/mock_services_sender.py.
 """
 import os
@@ -17,23 +16,23 @@ from tests.test_dashboard import DashboardTest  # noqa: E402
 
 
 class NormalizeTest(unittest.TestCase):
-    def test_hasura_variables_and_secrets_dropped(self):
+    def test_graphql_variables_and_secrets_dropped(self):
         svc = services.normalize_service({
-            'event_type': 'hasura_operation', 'operation_name': 'GetX',
+            'event_type': 'graphql_operation', 'operation_name': 'GetX',
             'operation_type': 'query', 'query_depth': 12,
             'variables': {'password': 'synthetic-variable-secret'},
             'admin_secret': 'synthetic-admin-secret',
             'query': 'query { users { password } }'})
-        self.assertEqual(svc['service'], 'hasura')
+        self.assertEqual(svc['service'], 'graphql')
         self.assertEqual(svc['metric_name'], 'query_depth')
         joined = ' '.join(str(v) for v in svc.values())
         self.assertNotIn('synthetic-variable-secret', joined)
         self.assertNotIn('synthetic-admin-secret', joined)
         self.assertNotIn('password', joined)
 
-    def test_paymob_amount_bucketed_and_id_hashed(self):
+    def test_payment_amount_bucketed_and_id_hashed(self):
         svc = services.normalize_service({
-            'event_type': 'paymob_payment', 'outcome': 'success',
+            'event_type': 'payment_transaction', 'outcome': 'success',
             'transaction_id': 'synthetic-txn-123', 'amount_minor': 49900,
             'card_number': '0000-synthetic'})
         self.assertEqual(svc['amount_bucket'], '100_to_1k')
@@ -43,9 +42,9 @@ class NormalizeTest(unittest.TestCase):
 
     def test_service_inference_and_migration(self):
         self.assertEqual(services.infer_service(
-            {'event_type': 'db_grant'}), 'postgresql')
+            {'event_type': 'db_grant'}), 'database')
         self.assertEqual(services.infer_service(
-            {'event_type': 'login_failed'}), 'nextjs')
+            {'event_type': 'login_failed'}), 'frontend')
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'old.db')
             conn = sqlite3.connect(path)
@@ -91,62 +90,62 @@ class ServiceAppTest(DashboardTest):
 
     def test_benign_service_events_no_incident_and_panel_states(self):
         api_key = self.make_target()
-        self.send(api_key, 'n1', 'page_view', service='nextjs',
-                  path='/studio', http_status=200, username='sara')
-        self.send(api_key, 'h1', 'hasura_operation',
+        self.send(api_key, 'n1', 'page_view', service='frontend',
+                  path='/app', http_status=200, username='sara')
+        self.send(api_key, 'h1', 'graphql_operation',
                   operation_name='GetProjects', operation_type='query',
                   outcome='success', duration_ms=100, query_depth=3)
-        self.send(api_key, 'p1', 'paymob_payment', outcome='success',
+        self.send(api_key, 'p1', 'payment_transaction', outcome='success',
                   transaction_id='synthetic-ok', amount_minor=1000)
-        self.send(api_key, 's1', 's3_object_access',
-                  operation='GetObject', bucket='studio-media',
+        self.send(api_key, 's1', 'storage_object_access',
+                  operation='GetObject', bucket='demo-media',
                   object_key='synthetic/a.mp4', bytes_out=1000,
                   outcome='success')
-        self.send(api_key, 'e1', 'elevenlabs_usage', outcome='success',
+        self.send(api_key, 'e1', 'tts_usage', outcome='success',
                   metric_name='characters', metric_value=100)
-        self.send(api_key, 'r1', 'runpod_health',
+        self.send(api_key, 'r1', 'stt_health',
                   metric_name='gpu_util_pct', metric_value=40)
         self.assertEqual(self.incidents(), [])
         page = self.client.get('/?window=all')
-        self.assertIn(b'Studio services', page.data)
-        self.assertIn(b'Hasura GraphQL', page.data)
-        self.assertIn(b'NO_LOG_SOURCE', page.data)  # PostgreSQL silent
+        self.assertIn(b'Monitored services', page.data)
+        self.assertIn(b'GraphQL API', page.data)
+        self.assertIn(b'NO_LOG_SOURCE', page.data)  # Database silent
         stats = self.client.get('/api/stats?window=all').get_json()
         states = {r['key']: r['state']
                   for r in stats['services']['rows']}
-        self.assertEqual(states['hasura'], 'Connected')
-        self.assertEqual(states['postgresql'], 'NO_LOG_SOURCE')
+        self.assertEqual(states['graphql'], 'Connected')
+        self.assertEqual(states['database'], 'NO_LOG_SOURCE')
 
-    def test_hasura_rules(self):
+    def test_graphql_rules(self):
         api_key = self.make_target()
-        self.send(api_key, 'intro', 'hasura_introspection',
+        self.send(api_key, 'intro', 'graphql_introspection',
                   operation_name='IntrospectionQuery',
                   operation_type='query', outcome='denied',
                   variables={'x': 'synthetic-variable-secret'})
-        self.send(api_key, 'admin', 'hasura_admin_event',
+        self.send(api_key, 'admin', 'graphql_admin_event',
                   operation='role_change', outcome='success')
-        self.send(api_key, 'depth', 'hasura_operation',
+        self.send(api_key, 'depth', 'graphql_operation',
                   operation_name='Deep', operation_type='query',
-                  outcome='success', query_depth=detection.HASURA_MAX_DEPTH)
-        for i in range(detection.HASURA_DENIED_BURST):
-            self.send(api_key, f'denied{i}', 'hasura_permission_denied',
+                  outcome='success', query_depth=detection.GRAPHQL_MAX_DEPTH)
+        for i in range(detection.GRAPHQL_DENIED_BURST):
+            self.send(api_key, f'denied{i}', 'graphql_permission_denied',
                       operation_name='GetPayments',
                       operation_type='query', outcome='denied',
                       username='mallory')
-        titles = self.titles('hasura')
-        self.assertIn('Hasura GraphQL introspection attempt', titles)
-        self.assertIn('Hasura admin or role escalation event', titles)
-        self.assertIn('Hasura query depth anomaly', titles)
-        self.assertIn('Hasura permission denied burst', titles)
+        titles = self.titles('graphql')
+        self.assertIn('GraphQL API introspection attempt', titles)
+        self.assertIn('GraphQL admin or role escalation event', titles)
+        self.assertIn('GraphQL query depth anomaly', titles)
+        self.assertIn('GraphQL permission denied burst', titles)
         conn = sqlite3.connect(self.db)
         joined = ' '.join(str(v) for row in
                           conn.execute('SELECT * FROM events')
                           for v in row)
         conn.close()
         self.assertNotIn('synthetic-variable-secret', joined)
-        page = self.client.get('/incidents?service=hasura')
-        self.assertIn(b'Hasura GraphQL introspection', page.data)
-        page = self.client.get('/incidents?service=paymob')
+        page = self.client.get('/incidents?service=graphql')
+        self.assertIn(b'GraphQL API introspection', page.data)
+        page = self.client.get('/incidents?service=payment')
         self.assertIn(b'No incidents match', page.data)
 
     def test_postgres_rules(self):
@@ -160,31 +159,31 @@ class ServiceAppTest(DashboardTest):
         self.send(api_key, 'lag', 'db_replication_lag',
                   metric_name='replication_lag_s',
                   metric_value=detection.PG_REPLICATION_LAG_S)
-        titles = self.titles('postgresql')
-        self.assertIn('PostgreSQL connection failure burst', titles)
-        self.assertIn('PostgreSQL long-running query', titles)
-        self.assertIn('PostgreSQL replication lag', titles)
+        titles = self.titles('database')
+        self.assertIn('Database connection failure burst', titles)
+        self.assertIn('Database long-running query', titles)
+        self.assertIn('Database replication lag', titles)
 
-    def test_paymob_rules_and_no_card_storage(self):
+    def test_payment_rules_and_no_card_storage(self):
         api_key = self.make_target()
-        self.send(api_key, 'sig', 'paymob_webhook',
+        self.send(api_key, 'sig', 'payment_webhook',
                   outcome='signature_failed',
                   transaction_id='synthetic-bad', amount_minor=1000,
                   card_number='0000-synthetic-not-a-card')
-        for i in range(detection.PAYMOB_FAILURE_BURST):
-            self.send(api_key, f'fail{i}', 'paymob_payment',
+        for i in range(detection.PAYMENT_FAILURE_BURST):
+            self.send(api_key, f'fail{i}', 'payment_transaction',
                       outcome='declined', username='mallory',
                       transaction_id=f'synthetic-fail-{i}',
                       amount_minor=1000)
-        for i in range(detection.PAYMOB_DUPLICATE_WEBHOOKS):
-            self.send(api_key, f'dup{i}', 'paymob_webhook',
+        for i in range(detection.PAYMENT_DUPLICATE_WEBHOOKS):
+            self.send(api_key, f'dup{i}', 'payment_webhook',
                       outcome='duplicate',
                       transaction_id='synthetic-dup', amount_minor=1000)
-        titles = self.titles('paymob')
-        self.assertIn('Paymob webhook signature verification failed',
+        titles = self.titles('payment')
+        self.assertIn('Payment gateway webhook signature verification failed',
                       titles)
-        self.assertIn('Paymob payment failure burst', titles)
-        self.assertIn('Paymob duplicate webhook burst', titles)
+        self.assertIn('Payment gateway payment failure burst', titles)
+        self.assertIn('Payment gateway duplicate webhook burst', titles)
         conn = sqlite3.connect(self.db)
         joined = ' '.join(str(v) for row in
                           conn.execute('SELECT * FROM events')
@@ -193,54 +192,54 @@ class ServiceAppTest(DashboardTest):
         self.assertNotIn('0000-synthetic-not-a-card', joined)
         self.assertNotIn('synthetic-bad', joined)
 
-    def test_s3_rules(self):
+    def test_storage_rules(self):
         api_key = self.make_target()
-        self.send(api_key, 'pub', 's3_policy_change',
-                  operation='PutBucketPolicy', bucket='studio-media',
+        self.send(api_key, 'pub', 'storage_policy_change',
+                  operation='PutBucketPolicy', bucket='demo-media',
                   outcome='public')
-        for i in range(detection.S3_DELETE_BURST):
-            self.send(api_key, f'del{i}', 's3_object_access',
-                      operation='DeleteObject', bucket='studio-media',
+        for i in range(detection.STORAGE_DELETE_BURST):
+            self.send(api_key, f'del{i}', 'storage_object_access',
+                      operation='DeleteObject', bucket='demo-media',
                       object_key=f'synthetic/del-{i}', outcome='success',
                       username='mallory')
-        self.send(api_key, 'egress', 's3_object_access',
-                  operation='GetObject', bucket='studio-media',
+        self.send(api_key, 'egress', 'storage_object_access',
+                  operation='GetObject', bucket='demo-media',
                   object_key='synthetic/big.mp4',
-                  bytes_out=detection.S3_EGRESS_BYTES_10M,
+                  bytes_out=detection.STORAGE_EGRESS_BYTES_10M,
                   outcome='success')
-        titles = self.titles('s3')
-        self.assertIn('S3 bucket made public', titles)
-        self.assertIn('S3 delete burst', titles)
-        self.assertIn('S3 large download egress', titles)
+        titles = self.titles('storage')
+        self.assertIn('Storage bucket made public', titles)
+        self.assertIn('Storage delete burst', titles)
+        self.assertIn('Storage large download egress', titles)
 
-    def test_elevenlabs_and_runpod_rules(self):
+    def test_tts_and_stt_rules(self):
         api_key = self.make_target()
-        for i in range(detection.ELEVENLABS_AUTH_BURST):
-            self.send(api_key, f'elauth{i}', 'elevenlabs_api',
+        for i in range(detection.TTS_AUTH_BURST):
+            self.send(api_key, f'elauth{i}', 'tts_api',
                       outcome='auth_failed', username='mallory',
                       api_key='synthetic-not-a-key')
-        self.send(api_key, 'elcost', 'elevenlabs_usage',
+        self.send(api_key, 'elcost', 'tts_usage',
                   outcome='success', metric_name='cost_usd',
-                  metric_value=detection.ELEVENLABS_COST_USD)
-        for i in range(detection.RUNPOD_JOB_FAIL_BURST):
-            self.send(api_key, f'rpjob{i}', 'runpod_job',
+                  metric_value=detection.TTS_COST_USD)
+        for i in range(detection.STT_JOB_FAIL_BURST):
+            self.send(api_key, f'rpjob{i}', 'stt_job',
                       outcome='failed', job_id=f'synthetic-job-{i}')
-        self.send(api_key, 'rptemp', 'runpod_health',
+        self.send(api_key, 'rptemp', 'stt_health',
                   metric_name='gpu_temp_c',
-                  metric_value=detection.RUNPOD_GPU_TEMP_C)
-        self.send(api_key, 'rpqueue', 'runpod_health',
+                  metric_value=detection.STT_GPU_TEMP_C)
+        self.send(api_key, 'rpqueue', 'stt_health',
                   metric_name='queue_depth',
-                  metric_value=detection.RUNPOD_QUEUE_DEPTH)
-        self.assertIn('ElevenLabs API auth failure burst',
-                      self.titles('elevenlabs'))
-        self.assertIn('ElevenLabs usage cost spike',
-                      self.titles('elevenlabs'))
-        self.assertIn('RunPod STT job failure burst',
-                      self.titles('runpod'))
-        self.assertIn('RunPod GPU temperature high',
-                      self.titles('runpod'))
-        self.assertIn('RunPod STT queue depth high',
-                      self.titles('runpod'))
+                  metric_value=detection.STT_QUEUE_DEPTH)
+        self.assertIn('Text-to-speech API auth failure burst',
+                      self.titles('tts'))
+        self.assertIn('Text-to-speech usage cost spike',
+                      self.titles('tts'))
+        self.assertIn('Speech-to-text job failure burst',
+                      self.titles('stt'))
+        self.assertIn('Speech-to-text GPU temperature high',
+                      self.titles('stt'))
+        self.assertIn('Speech-to-text queue depth high',
+                      self.titles('stt'))
         conn = sqlite3.connect(self.db)
         joined = ' '.join(str(v) for row in
                           conn.execute('SELECT * FROM events')
