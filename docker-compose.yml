@@ -12,6 +12,7 @@ services:
       LAB_MODE: "0"
       SIEM_DB_PATH: /data/siem_dashboard.db
       SIEM_MODEL_PATH: /data/models/stat_baseline.json
+      SIEM_AI_MODEL_PATH: /data/models/ai_isolation_forest.json
     ports:
       - "127.0.0.1:5000:5000"
     volumes:

@@ -12,3 +12,6 @@ exports
 models
 tests
 docs
+scripts/mock_*.py
+*.jsonl
+connector-spool/

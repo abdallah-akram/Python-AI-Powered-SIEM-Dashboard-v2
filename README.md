@@ -12,7 +12,9 @@ reviewed on its own. Keep this repository **private**.
   (only `POST /api/v2/ingest` with an API key and a minimal `/health` are
   public). Roles **Admin / Analyst / Viewer**, enforced server-side.
   Hashed passwords, secure session cookies, CSRF protection, login rate
-  limiting, password change, security headers, default bind `127.0.0.1`.
+  limiting, one-time first-Admin setup (no default account), account
+  settings (change own username/password, other sessions signed out),
+  Admin user management (create/disable/reset), security headers, default bind `127.0.0.1`.
   No default password anywhere.
 - **LAB_MODE** (env flag, default **OFF**) — Historical Academic Lab tab and
   batch/retrain/evaluate/test actions exist only in LAB_MODE and only for
@@ -35,7 +37,7 @@ reviewed on its own. Keep this repository **private**.
 - **Redactor** — JSON secrets, JWTs, Bearer/Basic, URL credentials, cookies
   and session IDs are redacted before storage. Raw SQL is never stored;
   database events carry fingerprint/table/rows/duration only.
-- **Detection (deterministic, rule-based + statistical)** — failed-login burst, and
+- **Detection (rules + statistical + AI anomaly)** — failed-login burst, and
   login-story correlation (failed burst → success → privilege change / data
   export) into one incident; database fixture rules (failed DB login,
   GRANT/REVOKE, DROP/ALTER, bulk export, injection pattern, honeytoken
@@ -53,7 +55,16 @@ reviewed on its own. Keep this repository **private**.
   adds a stdlib statistical baseline detector (`anomaly.py`): retrain with an explicit
   baseline-poisoning confirmation, SHA-256-verified model artifact
   (tamper = refused), evaluate flags rare events as method
-  `statistical`. **No automatic blocking — the analyst decides.**
+  `statistical`. **AI anomaly detection** (`ai_anomaly.py`,
+  `docs/AI_ANOMALY.md`): a real scikit-learn **Isolation Forest**
+  trained in Lab mode on a clean baseline (poisoning confirmation
+  required, no label column, label-leaking fields excluded),
+  SHA-256-verified artifact (tamper = refused), threshold at the
+  98th percentile of baseline scores, deduped `ai_anomaly` incidents
+  capped per run with plain Arabic/English reasons. If the model is
+  not trained the dashboard says so and the statistical detector
+  remains the fallback — AI results are never faked.
+  **No automatic blocking — the analyst decides.**
 - **Dashboard** — dark SOC identity, Live view with KPIs and per-target
   connection health (Connected / LOST / NO_LOG_SOURCE, last event,
   dropped/parse counters), Unified Live Incidents with server-side
@@ -86,15 +97,15 @@ and ground-truth verification wait for the owner, staging first.
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# create the first Admin (password from the environment, never in code)
-SIEM_NEW_USER_PASSWORD='choose-a-long-password' \
-  .venv/bin/python -m siem_dashboard.cli create-user --username admin --role Admin
-
-# production mode (LAB_MODE off), binds 127.0.0.1:5000
-SIEM_SECRET_KEY='a-long-random-secret' .venv/bin/python app.py
-
-# university demo mode
-LAB_MODE=1 SIEM_SECRET_KEY='a-long-random-secret' .venv/bin/python app.py
+# production: Docker/gunicorn (see docs/DEPLOYMENT_CHECKLIST_AR.md).
+# On first start with zero users the dashboard redirects to /setup so
+# you create the first Admin yourself; there is no default password.
+# CLI alternative (password from the environment, never in code):
+#   SIEM_NEW_USER_PASSWORD=<set-in-shell> \
+#     .venv/bin/python -m siem_dashboard.cli create-user \
+#       --username <name> --role Admin
+# Local always-on launcher (waitress, never the Flask dev server):
+SIEM_SECRET_KEY=<set-in-shell> .venv/bin/python scripts/run_dashboard.py
 ```
 
 Alternatively bootstrap the first Admin from `SIEM_ADMIN_USERNAME` /
@@ -104,7 +115,7 @@ users exist yet).
 Useful env vars: `SIEM_DB_PATH`, `SIEM_HOST` (default `127.0.0.1`; anything
 else logs a loud warning), `SIEM_PORT`, `SIEM_COOKIE_SECURE=1` behind HTTPS,
 `SIEM_TRUSTED_PROXIES` (comma-separated), `SIEM_INGEST_RATE_PER_MIN`,
-`SIEM_MODEL_PATH`, `SIEM_RETENTION_DAYS` (0 = keep everything).
+`SIEM_MODEL_PATH`, `SIEM_AI_MODEL_PATH`, `SIEM_RETENTION_DAYS` (0 = keep everything).
 
 Operations (SIEM side only):
 
@@ -122,9 +133,9 @@ Try the ingest contract with synthetic fixtures (after creating a target in
 the dashboard as Admin):
 
 ```bash
-SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_sender.py
-SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_owasp_sender.py --flood 320
-SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_services_sender.py
+SIEM_API_KEY=<from-secret-manager> .venv/bin/python scripts/mock_sender.py
+SIEM_API_KEY=<from-secret-manager> .venv/bin/python scripts/mock_owasp_sender.py --flood 320
+SIEM_API_KEY=<from-secret-manager> .venv/bin/python scripts/mock_services_sender.py
 ```
 
 ## Roles
@@ -147,8 +158,14 @@ Windows Scheduled Task, or systemd — gunicorn/waitress, never the Flask
 dev server, port 5000 never public), see `docs/ALWAYS_ON.md`.
 
 For API access from the monitored website/connector (target key,
-signed ingest, `scripts/api_client.py`), see `docs/API_ACCESS.md`.
-See `docs/PARTB_INTEGRATION.md` for the Part B service adapters,
+signed ingest, `scripts/api_client.py`, persistent-spool template
+`scripts/website_connector.py`), see `docs/API_ACCESS.md`. For the full
+server-to-real-website sequence in Arabic, see
+`docs/DEPLOYMENT_CHECKLIST_AR.md`. There is no Flask lab/demo site in
+this repo; `LAB_MODE` is a dashboard-only university mode, OFF by
+default, and `mock_*.py` synthetic senders are excluded from Docker.
+See `docs/AI_ANOMALY.md` for the Isolation Forest AI detector,
+`docs/PARTB_INTEGRATION.md` for the Part B service adapters,
 per-service owner enablement and hardening checklists,
 `docs/OWASP_COVERAGE.md` for the OWASP Top 10 mapping and exact
 thresholds, `docs/PART1_COMPLIANCE.md` for the phase-by-phase Part 1 audit

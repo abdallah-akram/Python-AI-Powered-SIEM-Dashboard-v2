@@ -6,6 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SIEM_PORT=5000 \
     SIEM_DB_PATH=/data/siem_dashboard.db \
     SIEM_MODEL_PATH=/data/models/stat_baseline.json \
+    SIEM_AI_MODEL_PATH=/data/models/ai_isolation_forest.json \
     LAB_MODE=0
 
 WORKDIR /app
