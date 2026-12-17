@@ -10,9 +10,10 @@ Group=siem
 WorkingDirectory=/opt/siem-dashboard
 EnvironmentFile=/opt/siem-dashboard/.env
 Environment=LAB_MODE=0
-Environment=SIEM_DB_PATH=/var/lib/siem-dashboard/siem_dashboard.db
-Environment=SIEM_MODEL_PATH=/var/lib/siem-dashboard/models/stat_baseline.json
-Environment=SIEM_AI_MODEL_PATH=/var/lib/siem-dashboard/models/ai_isolation_forest.json
+# Single persistent data directory (database, models, backups).
+Environment=SIEM_DATA_DIR=/var/lib/siem-dashboard
+# systemd creates /var/lib/siem-dashboard owned by User= if missing.
+StateDirectory=siem-dashboard
 ExecStart=/opt/siem-dashboard/.venv/bin/gunicorn --bind 127.0.0.1:5000 --workers 2 --threads 4 --timeout 60 siem_dashboard.wsgi:app
 Restart=always
 RestartSec=5
