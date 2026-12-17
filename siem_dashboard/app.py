@@ -11,6 +11,7 @@ import hmac
 import io
 import json
 import os
+import re
 import secrets
 import time
 from collections import defaultdict, deque
@@ -21,13 +22,36 @@ from flask import (Flask, Response, abort, flash, g, redirect,
                    render_template, request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import (anomaly, db as dbmod, detection, llm_guardrails, services,
+from . import (ai_anomaly, anomaly, db as dbmod, detection,
+               llm_guardrails, services,
                webdetect)
 from .detection import evaluate_event
 from .redactor import redact_mapping, redact_text
 from .report import incidents_pdf
 
 ROLES = ('Admin', 'Analyst', 'Viewer')
+USERNAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$')
+
+
+def validate_username(username):
+    username = (username or '').strip()
+    if not USERNAME_RE.fullmatch(username):
+        return None, ('Username must be 3-64 characters: letters, numbers, '
+                      'dot, underscore or hyphen, starting with a letter '
+                      'or number.')
+    return username, None
+
+
+def validate_password(password, username=''):
+    password = password or ''
+    classes = sum(bool(re.search(pat, password)) for pat in
+                  (r'[a-z]', r'[A-Z]', r'[0-9]', r'[^A-Za-z0-9]'))
+    if len(password) < 12 or classes < 3:
+        return ('Password must be at least 12 characters and use at least '
+                'three of: lowercase, uppercase, numbers, symbols.')
+    if username and password.lower() == username.lower():
+        return 'Password must not match the username.'
+    return None
 MAX_BODY = 64 * 1024
 FIELD_LIMITS = {'event_id': 128, 'event_type': 64, 'username': 128,
                 'db_user': 128, 'table_name': 128, 'outcome': 32,
@@ -40,7 +64,8 @@ FIELD_LIMITS = {'event_id': 128, 'event_type': 64, 'username': 128,
                 'resource_name': 128, 'metric_name': 64}
 EVENT_TYPES = {
     'http_request', 'page_view', 'login_success', 'login_failed',
-    'privilege_change', 'data_export', 'db_login_failed', 'db_grant',
+    'privilege_change', 'data_export', 'connector_heartbeat',
+    'db_login_failed', 'db_grant',
     'db_revoke', 'db_drop', 'db_alter', 'db_bulk_export', 'db_query',
     'db_injection_pattern', 'honeytoken_access',
 } | services.ALL_SERVICE_EVENT_TYPES
@@ -213,8 +238,11 @@ def create_app(config=None):
                          if p.strip()},
         INGEST_RATE_PER_MIN=int(os.environ.get('SIEM_INGEST_RATE_PER_MIN', '1000')),
         LOGIN_MAX_ATTEMPTS=int(os.environ.get('SIEM_LOGIN_MAX_ATTEMPTS', '5')),
+        SETUP_MAX_ATTEMPTS=int(os.environ.get('SIEM_SETUP_MAX_ATTEMPTS', '5')),
         MODEL_PATH=os.environ.get('SIEM_MODEL_PATH',
                                   'models/stat_baseline.json'),
+        AI_MODEL_PATH=os.environ.get(
+            'SIEM_AI_MODEL_PATH', 'models/ai_isolation_forest.json'),
         RETENTION_DAYS=int(os.environ.get('SIEM_RETENTION_DAYS', '0')),
         MAX_CONTENT_LENGTH=MAX_BODY,
         PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
@@ -231,6 +259,7 @@ def create_app(config=None):
     _bootstrap_admin(app)
 
     login_attempts = defaultdict(deque)   # (ip, username) -> timestamps
+    setup_attempts = defaultdict(deque)   # ip -> timestamps
     ingest_hits = defaultdict(deque)      # key_id -> timestamps
 
     # ------------------------------------------------------------- helpers
@@ -252,6 +281,11 @@ def create_app(config=None):
         if uid:
             g.user = conn().execute('SELECT * FROM users WHERE id=?',
                                     (uid,)).fetchone()
+            if g.user is not None and (
+                    g.user['disabled'] or
+                    session.get('session_version') != g.user['session_version']):
+                g.user = None
+                session.clear()
         if 'csrf' not in session:
             session['csrf'] = secrets.token_hex(16)
 
@@ -287,6 +321,8 @@ def create_app(config=None):
             if g.user is None:
                 if request.path.startswith('/api/'):
                     return {'error': 'authentication required'}, 401
+                if _user_count() == 0:
+                    return redirect(url_for('setup'))
                 return redirect(url_for('login', next=request.path))
             return view(*a, **kw)
         return wrapped
@@ -320,10 +356,83 @@ def create_app(config=None):
                 return forwarded.split(',')[0].strip()
         return remote
 
+    def _user_count(c=None):
+        c = c or conn()
+        return c.execute('SELECT COUNT(*) n FROM users').fetchone()['n']
+
+    def _start_session(user):
+        session.clear()
+        session['user_id'] = user['id']
+        session['session_version'] = user['session_version']
+        session['csrf'] = secrets.token_hex(16)
+        session.permanent = True
+
+    def _username_taken(c, username, exclude_id=None):
+        row = c.execute(
+            'SELECT id FROM users WHERE lower(username)=lower(?)',
+            (username,)).fetchone()
+        return row is not None and row['id'] != exclude_id
+
     # ------------------------------------------------------------- public
     @app.route('/health')
     def health():
         return {'status': 'ok'}
+
+
+    @app.route('/setup', methods=['GET', 'POST'])
+    def setup():
+        """One-time first-Admin creation. Disabled forever once any user
+        exists. Complete it immediately over HTTPS or an SSH tunnel;
+        there is deliberately no default account or password."""
+        if _user_count() > 0:
+            abort(404)
+        if request.method == 'GET':
+            return render_template('setup.html', error=None)
+        token = request.form.get('csrf_token', '')
+        if not hmac.compare_digest(token, session.get('csrf', '')):
+            abort(400, 'bad CSRF token')
+        key = client_ip()
+        now = time.time()
+        attempts = setup_attempts[key]
+        while attempts and attempts[0] < now - 900:
+            attempts.popleft()
+        if len(attempts) >= app.config['SETUP_MAX_ATTEMPTS']:
+            return render_template(
+                'setup.html',
+                error='Too many setup attempts; wait and retry.'), 429
+        username, error = validate_username(request.form.get('username', ''))
+        password = request.form.get('password', '')
+        confirm = request.form.get('confirm', '')
+        error = error or validate_password(password, username or '')
+        if not error and password != confirm:
+            error = 'Passwords do not match.'
+        if error:
+            attempts.append(now)
+            return render_template('setup.html', error=error), 400
+        c = conn()
+        try:
+            c.execute('BEGIN IMMEDIATE')
+            if _user_count(c) > 0:
+                c.rollback()
+                abort(404)
+            cur = c.execute(
+                'INSERT INTO users(username,password_hash,role,created_at) '
+                'VALUES(?,?,?,?)',
+                (username, generate_password_hash(password), 'Admin',
+                 dbmod.now_iso()))
+            user = c.execute('SELECT * FROM users WHERE id=?',
+                             (cur.lastrowid,)).fetchone()
+            dbmod.audit(c, username, 'first_admin_created',
+                        'one-time setup completed')
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        setup_attempts.pop(key, None)
+        _start_session(user)
+        flash('Admin account created. Create a target next, then connect '
+              'the website connector with its one-time API key.')
+        return redirect(url_for('index'))
 
     @app.route('/login', methods=['GET', 'POST'])
     def login():
@@ -341,14 +450,14 @@ def create_app(config=None):
             if len(attempts) >= app.config['LOGIN_MAX_ATTEMPTS']:
                 return render_template('login.html',
                                        error='Too many attempts; wait and retry.'), 429
-            user = conn().execute('SELECT * FROM users WHERE username=?',
-                                  (username,)).fetchone()
-            if user and check_password_hash(user['password_hash'], password):
+            user = conn().execute(
+                'SELECT * FROM users WHERE lower(username)=lower(?)',
+                (username,)).fetchone()
+            if user and not user['disabled'] and check_password_hash(
+                    user['password_hash'], password):
                 login_attempts.pop(key, None)
-                session.clear()
-                session['user_id'] = user['id']
-                session['csrf'] = secrets.token_hex(16)
-                session.permanent = True
+                _start_session(user)
+                username = user['username']
                 c = conn()
                 dbmod.audit(c, username, 'login')
                 c.commit()
@@ -357,6 +466,8 @@ def create_app(config=None):
             attempts.append(now)
             return render_template('login.html',
                                    error='Invalid username or password.'), 401
+        if _user_count() == 0:
+            return redirect(url_for('setup'))
         return render_template('login.html', error=None)
 
     @app.route('/logout', methods=['POST'])
@@ -369,28 +480,152 @@ def create_app(config=None):
         session.clear()
         return redirect(url_for('login'))
 
-    @app.route('/change-password', methods=['GET', 'POST'])
+    @app.route('/account', methods=['GET', 'POST'])
     @login_required
-    def change_password():
+    def account():
         if request.method == 'POST':
             token = request.form.get('csrf_token', '')
             if not hmac.compare_digest(token, session.get('csrf', '')):
                 abort(400, 'bad CSRF token')
+            action = request.form.get('action', '')
             current = request.form.get('current', '')
-            new = request.form.get('new', '')
             if not check_password_hash(g.user['password_hash'], current):
                 flash('Current password is wrong.')
-            elif len(new) < 10:
-                flash('New password must be at least 10 characters.')
-            else:
-                c = conn()
-                c.execute('UPDATE users SET password_hash=? WHERE id=?',
-                          (generate_password_hash(new), g.user['id']))
+                return redirect(url_for('account'))
+            c = conn()
+            if action == 'change_username':
+                username, error = validate_username(
+                    request.form.get('username', ''))
+                if not error and _username_taken(c, username, g.user['id']):
+                    error = 'That username is already taken.'
+                if error:
+                    flash(error)
+                    return redirect(url_for('account'))
+                old = g.user['username']
+                c.execute(
+                    'UPDATE users SET username=?, '
+                    'session_version=session_version+1 WHERE id=?',
+                    (username, g.user['id']))
+                dbmod.audit(c, old, 'username_change',
+                            f'{old} -> {username}')
+                c.commit()
+                user = c.execute('SELECT * FROM users WHERE id=?',
+                                 (g.user['id'],)).fetchone()
+                _start_session(user)
+                flash('Username changed. Other sessions were signed out.')
+            elif action == 'change_password':
+                new = request.form.get('new', '')
+                confirm = request.form.get('confirm', '')
+                error = validate_password(new, g.user['username'])
+                if not error and new != confirm:
+                    error = 'New passwords do not match.'
+                if not error and check_password_hash(
+                        g.user['password_hash'], new):
+                    error = 'New password must differ from the current one.'
+                if error:
+                    flash(error)
+                    return redirect(url_for('account'))
+                c.execute(
+                    'UPDATE users SET password_hash=?, '
+                    'session_version=session_version+1 WHERE id=?',
+                    (generate_password_hash(new), g.user['id']))
                 dbmod.audit(c, g.user['username'], 'password_change')
                 c.commit()
-                flash('Password changed.')
-                return redirect(url_for('index'))
-        return render_template('change_password.html')
+                user = c.execute('SELECT * FROM users WHERE id=?',
+                                 (g.user['id'],)).fetchone()
+                _start_session(user)
+                flash('Password changed. Other sessions were signed out.')
+            else:
+                abort(400, 'unknown account action')
+            return redirect(url_for('account'))
+        return render_template('account.html')
+
+    @app.route('/change-password')
+    @login_required
+    def change_password():
+        return redirect(url_for('account'))
+
+    @app.route('/users', methods=['GET', 'POST'])
+    @role_required('Admin')
+    def users():
+        c = conn()
+        if request.method == 'POST':
+            token = request.form.get('csrf_token', '')
+            if not hmac.compare_digest(token, session.get('csrf', '')):
+                abort(400, 'bad CSRF token')
+            action = request.form.get('action', '')
+            actor = g.user['username']
+            if action == 'create':
+                username, error = validate_username(
+                    request.form.get('username', ''))
+                password = request.form.get('password', '')
+                role = request.form.get('role', 'Viewer')
+                error = error or validate_password(password, username or '')
+                if role not in ROLES:
+                    error = 'Invalid role.'
+                if not error and _username_taken(c, username):
+                    error = 'That username is already taken.'
+                if error:
+                    flash(error)
+                    return redirect(url_for('users'))
+                c.execute(
+                    'INSERT INTO users(username,password_hash,role,created_at) '
+                    'VALUES(?,?,?,?)',
+                    (username, generate_password_hash(password), role,
+                     dbmod.now_iso()))
+                dbmod.audit(c, actor, 'user_created', f'{username} ({role})')
+                c.commit()
+                flash(f'User {username} created as {role}. Share the '
+                      'initial password securely and ask them to change it.')
+                return redirect(url_for('users'))
+            try:
+                user_id = int(request.form.get('user_id', ''))
+            except ValueError:
+                abort(400, 'bad user id')
+            target = c.execute('SELECT * FROM users WHERE id=?',
+                               (user_id,)).fetchone()
+            if target is None:
+                abort(404)
+            if action in ('disable', 'enable'):
+                if action == 'disable' and target['id'] == g.user['id']:
+                    flash('You cannot disable your own account.')
+                    return redirect(url_for('users'))
+                if action == 'disable' and target['role'] == 'Admin':
+                    admins = c.execute(
+                        "SELECT COUNT(*) n FROM users WHERE role='Admin' "
+                        'AND disabled=0').fetchone()['n']
+                    if admins <= 1:
+                        flash('Cannot disable the last active Admin.')
+                        return redirect(url_for('users'))
+                c.execute(
+                    'UPDATE users SET disabled=?, '
+                    'session_version=session_version+1 WHERE id=?',
+                    (1 if action == 'disable' else 0, user_id))
+                dbmod.audit(c, actor, f"user_{action}d", target['username'])
+                c.commit()
+                flash(f"User {target['username']} {action}d.")
+            elif action == 'reset_password':
+                password = request.form.get('password', '')
+                error = validate_password(password, target['username'])
+                if error:
+                    flash(error)
+                    return redirect(url_for('users'))
+                c.execute(
+                    'UPDATE users SET password_hash=?, '
+                    'session_version=session_version+1 WHERE id=?',
+                    (generate_password_hash(password), user_id))
+                dbmod.audit(c, actor, 'user_password_reset',
+                            target['username'])
+                c.commit()
+                flash(f"Password reset for {target['username']}. "
+                      'Existing sessions were signed out.')
+            else:
+                abort(400, 'unknown user action')
+            return redirect(url_for('users'))
+        rows = c.execute(
+            'SELECT id,username,role,created_at,disabled FROM users '
+            'ORDER BY username').fetchall()
+        return render_template('users.html', users=rows, roles=ROLES)
 
     # ------------------------------------------------------------- ingest
     @app.route('/api/v2/ingest', methods=['POST'])
@@ -1016,6 +1251,24 @@ def create_app(config=None):
                               if r['state'] == 'Connected'),
                           'total': len(service_rows)}
 
+        # ---- AI anomaly panel (honest state, never faked) ------------------
+        ai_status, ai_error = None, None
+        try:
+            ai_status = ai_anomaly.model_status(app.config['AI_MODEL_PATH'])
+        except Exception as exc:
+            ai_error = str(exc)
+        ai_incidents = [i for i in inc if i['method'] == 'ai_anomaly']
+        ai_panel = {
+            'trained': ai_status is not None,
+            'sklearn_available': ai_anomaly.sklearn_available(),
+            'error': ai_error,
+            'status': ai_status,
+            'incidents_window': len(ai_incidents),
+            'incidents_pct': _pct(len(ai_incidents), total_inc),
+            'open': sum(1 for i in ai_incidents
+                        if i['disposition'] in ('OPEN', 'INVESTIGATING')),
+        }
+
         return {'window': window, 'window_label': window_label,
                 'generated_at': now.isoformat(timespec='seconds'),
                 'kpis': kpis, 'stats': stats, 'chart': chart,
@@ -1028,6 +1281,7 @@ def create_app(config=None):
                 'detectors': detectors, 'db_panel': db_panel,
                 'heatmap': heatmap, 'distinct_days': distinct_days,
                 'ingest': ingest, 'ticker': ticker, 'owasp': owasp,
+                'ai': ai_panel,
                 'flood': flood, 'services': services_panel}
 
     @app.route('/')
@@ -1067,6 +1321,7 @@ def create_app(config=None):
                            if k != 'targets'},
                 'synthetic_share_pct': soc['stats']['synthetic_share_pct'],
                 'owasp': soc['owasp'], 'flood': soc['flood'],
+                'ai': soc['ai'],
                 'services': soc['services']}
 
     @app.route('/incidents')
@@ -1440,8 +1695,24 @@ def create_app(config=None):
                 except ValueError:
                     last_eval = None
                 break
+        ai_info, ai_error = None, None
+        try:
+            ai_info = ai_anomaly.model_status(app.config['AI_MODEL_PATH'])
+        except Exception as exc:
+            ai_error = str(exc)
+        last_ai_eval = None
+        for run in runs:
+            if run['action'] == 'evaluate_ai':
+                try:
+                    last_ai_eval = json.loads(run['detail'])
+                except ValueError:
+                    last_ai_eval = None
+                break
         return {'model': model_info, 'model_error': model_error,
-                'runs': runs, 'last_eval': last_eval}
+                'ai_model': ai_info, 'ai_error': ai_error,
+                'sklearn_available': ai_anomaly.sklearn_available(),
+                'runs': runs, 'last_eval': last_eval,
+                'last_ai_eval': last_ai_eval}
 
     @app.route('/lab')
     @lab_only
@@ -1457,7 +1728,8 @@ def create_app(config=None):
             return result
         if isinstance(result, dict) and 'flagged_total' in result:
             flash(f"Evaluated {result['evaluated_events']} events, "
-                  f"{result['flagged_total']} flagged (statistical). "
+                  f"{result['flagged_total']} flagged "
+                  f"({result.get('method', 'statistical')}). "
                   f"Nothing was blocked.")
         elif isinstance(result, dict):
             flash(result.get('note') or result.get('status') or 'Done.')
@@ -1466,7 +1738,8 @@ def create_app(config=None):
         return redirect(url_for('lab'))
 
     def _run_lab_action(action):
-        if action not in ('batch', 'rules', 'retrain', 'evaluate', 'tests'):
+        if action not in ('batch', 'rules', 'retrain', 'evaluate',
+                          'retrain_ai', 'evaluate_ai', 'tests'):
             abort(404)
         c = conn()
         actor = g.user['username']
@@ -1492,6 +1765,74 @@ def create_app(config=None):
             return (f"Baseline retrained on {model['training_events']} "
                     f"stored events ({model['version']}). Recorded in the "
                     f"audit log with who/when/window.")
+
+        if action in ('retrain_ai', 'evaluate_ai'):
+            if action == 'retrain_ai':
+                if request.form.get('confirm_poison_warning') != 'yes' and \
+                        request.args.get('confirm') != 'yes':
+                    return ({'error': 'confirm the baseline-poisoning '
+                                      'warning first'}, 400)
+                rows = [dict(r) for r in c.execute(
+                    'SELECT * FROM events ORDER BY received_at')]
+                try:
+                    artifact = ai_anomaly.train(
+                        rows, window_label='all stored events')
+                except ai_anomaly.SklearnMissing as exc:
+                    return ({'error': str(exc)}, 409)
+                except ValueError as exc:
+                    return ({'error': str(exc)}, 409)
+                ai_anomaly.save_model(artifact,
+                                      app.config['AI_MODEL_PATH'])
+                detail = (f"version={artifact['version']} "
+                          f"events={artifact['training_events']} "
+                          f"window={artifact['window_start']}.."
+                          f"{artifact['window_end']} "
+                          f"sha256={artifact['sha256'][:12]}")
+                dbmod.audit(c, actor, 'lab_retrain_ai', detail)
+                c.execute('INSERT INTO lab_runs(action,actor,detail,'
+                          'created_at) VALUES(?,?,?,?)',
+                          ('retrain_ai', actor, detail, dbmod.now_iso()))
+                c.commit()
+                return (f"AI model (Isolation Forest) trained on "
+                        f"{artifact['training_events']} stored events. "
+                        f"Recorded in the audit log with who/when/window.")
+            # evaluate_ai
+            try:
+                model = ai_anomaly.load_model(app.config['AI_MODEL_PATH'])
+            except FileNotFoundError:
+                return ({'error': 'AI model not trained yet; retrain '
+                                  'the AI model first. The statistical '
+                                  'detector remains available.'}, 409)
+            except ai_anomaly.ModelIntegrityError as exc:
+                dbmod.audit(c, actor, 'lab_evaluate_ai_refused', str(exc))
+                c.commit()
+                return ({'error': str(exc)}, 409)
+            rows = [dict(r) for r in c.execute(
+                'SELECT * FROM events ORDER BY received_at DESC '
+                'LIMIT 5000')]
+            flagged = ai_anomaly.evaluate(model, rows)
+            incident_ids = detection.create_ai_incidents(c, flagged)
+            payload = {'method': 'ai_anomaly',
+                       'algorithm': 'Isolation Forest',
+                       'model_version': model['artifact']['version'],
+                       'evaluated_events': len(rows),
+                       'flagged': flagged[:50],
+                       'flagged_total': len(flagged),
+                       'flagged_pct': round(
+                           100 * len(flagged) / len(rows), 1) if rows else 0,
+                       'incidents_created_or_updated': len(incident_ids),
+                       'note': 'AI flags for analyst review; unusual is '
+                               'not proof of attack and nothing was '
+                               'blocked.'}
+            dbmod.audit(c, actor, 'lab_evaluate_ai',
+                        f"evaluated={len(rows)} flagged={len(flagged)} "
+                        f"incidents={len(incident_ids)}")
+            c.execute('INSERT INTO lab_runs(action,actor,detail,'
+                      'created_at) VALUES(?,?,?,?)',
+                      ('evaluate_ai', actor, json.dumps(payload),
+                       dbmod.now_iso()))
+            c.commit()
+            return payload
         if action == 'evaluate':
             try:
                 model = anomaly.load_model(app.config['MODEL_PATH'])
@@ -1559,6 +1900,11 @@ def _bootstrap_admin(app):
     password = os.environ.get('SIEM_ADMIN_PASSWORD')
     if not username or not password:
         return
+    username, error = validate_username(username)
+    if error or validate_password(password, username or ''):
+        app.logger.error('SIEM_ADMIN_* bootstrap rejected: invalid '
+                         'username or weak password.')
+        return
     c = dbmod.connect(app.config['DB_PATH'])
     try:
         if c.execute('SELECT COUNT(*) n FROM users').fetchone()['n'] == 0:
@@ -1576,11 +1922,18 @@ def _bootstrap_admin(app):
 def create_user(db_path, username, password, role):
     if role not in ROLES:
         raise ValueError(f'role must be one of {ROLES}')
-    if len(password) < 10:
-        raise ValueError('password must be at least 10 characters')
+    username, error = validate_username(username)
+    if error:
+        raise ValueError(error)
+    error = validate_password(password, username)
+    if error:
+        raise ValueError(error)
     dbmod.init_db(db_path)
     c = dbmod.connect(db_path)
     try:
+        if c.execute('SELECT 1 FROM users WHERE lower(username)=lower(?)',
+                     (username,)).fetchone():
+            raise ValueError('username already exists')
         c.execute('INSERT INTO users(username,password_hash,role,created_at) '
                   'VALUES(?,?,?,?)',
                   (username, generate_password_hash(password), role,
@@ -1599,7 +1952,14 @@ def main():
         app.logger.warning('Binding to %s exposes the dashboard beyond '
                            'localhost; put it behind HTTPS and a firewall.',
                            host)
-    app.run(host=host, port=port)
+    try:
+        from waitress import serve
+    except ImportError as exc:
+        raise SystemExit(
+            'Production server missing. Install requirements and run via '
+            'gunicorn/waitress; the Flask development server is disabled.'
+        ) from exc
+    serve(app, host=host, port=port, threads=4)
 
 
 if __name__ == '__main__':

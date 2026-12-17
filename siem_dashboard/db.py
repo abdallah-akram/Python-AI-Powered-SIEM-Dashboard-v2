@@ -7,7 +7,9 @@ CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL,
   password_hash TEXT NOT NULL, role TEXT NOT NULL
     CHECK(role IN ('Admin','Analyst','Viewer')),
-  created_at TEXT NOT NULL);
+  created_at TEXT NOT NULL,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  session_version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS targets(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, url TEXT DEFAULT '',
   key_id TEXT UNIQUE NOT NULL, key_salt TEXT NOT NULL, key_hash TEXT NOT NULL,
@@ -88,6 +90,10 @@ def connect(path):
 # Columns added after the first release; applied to existing databases
 # in place (backward compatible, no data loss, safe to re-run).
 _MIGRATIONS = {
+    'users': {
+        'disabled': 'INTEGER NOT NULL DEFAULT 0',
+        'session_version': 'INTEGER NOT NULL DEFAULT 1',
+    },
     'events': {
         'http_method': "TEXT DEFAULT ''", 'path': "TEXT DEFAULT ''",
         'path_template': "TEXT DEFAULT ''",

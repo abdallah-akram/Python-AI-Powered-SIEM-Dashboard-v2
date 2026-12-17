@@ -113,20 +113,20 @@ DB_CATEGORY = {
 
 def _upsert_incident(conn, dedup_key, target_id, title, severity, risk,
                      reasons, mitre, username, source_ip, event_pk, synthetic,
-                     category='', service=''):
+                     category='', service='', method='rule-based'):
     ts = now_iso()
     conn.execute(
         """INSERT INTO incidents(dedup_key,target_id,title,severity,risk_score,
            reasons,mitre,method,username,source_ip,first_seen,last_seen,
            synthetic,category,service)
-           VALUES(?,?,?,?,?,?,?,'rule-based',?,?,?,?,?,?,?)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(dedup_key) DO UPDATE SET last_seen=excluded.last_seen,
              risk_score=MAX(risk_score,excluded.risk_score),
              severity=excluded.severity, reasons=excluded.reasons,
              category=excluded.category,
              service=excluded.service""",
         (dedup_key, target_id, title, severity, risk, json.dumps(reasons),
-         mitre, username, source_ip, ts, ts, synthetic, category,
+         mitre, method, username, source_ip, ts, ts, synthetic, category,
          service))
     row = conn.execute('SELECT id FROM incidents WHERE dedup_key=?',
                        (dedup_key,)).fetchone()
@@ -777,3 +777,48 @@ def explain_incident(incident, lang='en'):
                      'severity is derived from facts (severity floor) and '
                      'cannot be talked down by log content.',
     }
+
+
+AI_MAX_INCIDENTS_PER_RUN = _env_int('SIEM_AI_MAX_INCIDENTS', 20)
+
+
+def create_ai_incidents(conn, flagged, max_incidents=None):
+    """Turn AI-flagged events into deduped incidents (analyst decides).
+
+    Dedup: one incident per target/user/IP/event-type/day, so a burst
+    of similar anomalies updates one incident instead of flooding.
+    Capped per run. Returns incident ids touched.
+    """
+    cap = AI_MAX_INCIDENTS_PER_RUN if max_incidents is None \
+        else max_incidents
+    touched, seen_keys = [], set()
+    for item in flagged:
+        if len(seen_keys) >= cap:
+            break
+        day = (item.get('ts') or item.get('received_at') or '')[:10]
+        key = hashlib.sha256(
+            f"ai|{item.get('target_id')}|{item.get('username')}|"
+            f"{item.get('source_ip')}|{item.get('event_type')}|{day}"
+            .encode()).hexdigest()
+        risk = int(item.get('risk_score') or 60)
+        severity = ('critical' if risk >= 85 else
+                    'high' if risk >= 70 else 'medium')
+        reasons = [
+            f"AI anomaly score {item.get('score')} above threshold "
+            f"{item.get('threshold')} (Isolation Forest)",
+            *(item.get('reasons') or []),
+            'Unusual versus the trained baseline; not proof of attack. '
+            'An analyst decides; nothing was blocked.',
+        ]
+        incident_id = _upsert_incident(
+            conn, key, item.get('target_id'),
+            'AI anomaly: unusual activity', severity, risk, reasons,
+            'T1078', item.get('username') or '',
+            item.get('source_ip') or '', item.get('event_pk'),
+            1 if item.get('synthetic') else 0,
+            category='A09', service=item.get('service') or '',
+            method='ai_anomaly')
+        if key not in seen_keys:
+            seen_keys.add(key)
+            touched.append(incident_id)
+    return touched
