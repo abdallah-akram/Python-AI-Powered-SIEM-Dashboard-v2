@@ -175,6 +175,64 @@ class DashboardTest(unittest.TestCase):
         self.assertIn(b'Login-to-data attack story', page.data)
         self.assertIn(b'synthetic fixture', page.data)
 
+    def _incident_count(self, title):
+        conn = sqlite3.connect(self.db)
+        try:
+            return conn.execute(
+                'SELECT COUNT(*) FROM incidents WHERE title=?',
+                (title,)).fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_brute_force_after_prior_success_deduped(self):
+        api_key = self.make_target()
+        self.ingest(api_key, {'event_id': 'ok-before',
+                              'event_type': 'login_success',
+                              'username': 'test_user', 'synthetic': True})
+        for i in range(12):
+            resp = self.ingest(api_key, {
+                'event_id': f'bf{i}', 'event_type': 'login_failed',
+                'username': 'test_user', 'synthetic': True})
+            self.assertEqual(resp.status_code, 202)
+        self.assertEqual(
+            self._incident_count('Brute-force login burst'), 1)
+        page = self.client.get('/incidents')
+        self.assertIn(b'Brute-force login burst', page.data)
+        conn = sqlite3.connect(self.db)
+        reasons = conn.execute(
+            "SELECT reasons FROM incidents WHERE title=?",
+            ('Brute-force login burst',)).fetchone()[0]
+        conn.close()
+        self.assertIn('12 failed logins', reasons)
+        self.assertIn('10 minutes', reasons)
+
+    def test_brute_force_spread_over_window_no_incident(self):
+        api_key = self.make_target()
+        for i in range(4):
+            self.ingest(api_key, {'event_id': f'old{i}',
+                                  'event_type': 'login_failed',
+                                  'username': 'test_user',
+                                  'synthetic': True})
+        conn = sqlite3.connect(self.db)
+        conn.execute(
+            "UPDATE events SET received_at="
+            "datetime(received_at, '-11 minutes') "
+            "WHERE event_id LIKE 'old%'")
+        conn.commit(); conn.close()
+        for i in range(4):
+            self.ingest(api_key, {'event_id': f'new{i}',
+                                  'event_type': 'login_failed',
+                                  'username': 'test_user',
+                                  'synthetic': True})
+        self.assertEqual(
+            self._incident_count('Brute-force login burst'), 0)
+        # Fifth failure inside the current window crosses threshold.
+        self.ingest(api_key, {'event_id': 'new4',
+                              'event_type': 'login_failed',
+                              'username': 'test_user', 'synthetic': True})
+        self.assertEqual(
+            self._incident_count('Brute-force login burst'), 1)
+
     def test_honeytoken_db_fixture_incident(self):
         api_key = self.make_target()
         resp = self.ingest(api_key, {
