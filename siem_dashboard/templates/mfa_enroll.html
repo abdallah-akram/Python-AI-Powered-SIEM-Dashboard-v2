@@ -1,0 +1,26 @@
+{% extends 'base.html' %}{% block title %}Enrol in MFA{% endblock %}{% block content %}
+<div class="loginwrap"><section class="card logincard reveal reveal-3">
+<h1>Enrol in two-factor authentication</h1>
+<p class="sub">{% if forced %}Your role requires MFA, {{ username }}. Enrol now to finish signing in; until then only this page and logout are reachable. / دورك يتطلب التحقق بخطوتين؛ أكمل التسجيل لإنهاء تسجيل الدخول.{% else %}Add this account to your authenticator app, {{ username }}, then confirm with one code.{% endif %}</p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if secret %}
+<p class="panelnote">Shown once — it will not be shown again. In your authenticator app choose “enter a setup key” and type this secret, or paste the setup URI:</p>
+<p class="mono">{{ secret }}</p>
+<p class="mono muted">{{ uri }}</p>
+<form method="post" action="{{ url_for('mfa_enroll_confirm') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>6-digit code from the app <input name="code" required autocomplete="one-time-code" inputmode="numeric" pattern="[0-9 ]{6,7}"></label>
+<button type="submit">Confirm and enable MFA</button></form>
+<p class="panelnote">The enrolment expires in 15 minutes. If the code fails, start again for a fresh secret.</p>
+{% elif not encryption_ready %}
+<p class="error">Enrolment is unavailable: SIEM_ENCRYPTION_KEY is not set or not valid, so the MFA secret cannot be stored safely. An operator must set it and restart; then sign in again to enrol. You can log out below meanwhile.</p>
+{% else %}
+<form method="post" action="{{ url_for('mfa_enroll_start') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Show my enrolment secret</button></form>
+{% endif %}
+<form method="post" action="{{ url_for('logout') }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Logout</button></form>
+</section></div>
+{% endblock %}

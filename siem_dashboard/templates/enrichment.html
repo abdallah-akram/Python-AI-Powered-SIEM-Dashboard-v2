@@ -1,0 +1,59 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>Enrichment</h1>
+<span class="tag">Admin only</span></div>
+<p class="muted">Optional country / network (ASN) enrichment from local database files, plus IP reputation from downloaded lists and an opt-in external provider. Everything here is fail-open: with no database files, events and detection work exactly as before and pages say enrichment is unavailable. Nothing is blocked automatically.</p>
+
+<h2>Local geo databases</h2>
+{% if status.available %}
+<p><span class="tag">available</span> Precision: <b>{{ status.precision }}</b>{% if status.precision == 'country' %} (country only; coordinates are not stored){% else %} (rounded coordinates stored){% endif %}</p>
+{% else %}
+<p><span class="tag warn">enrichment unavailable</span> No readable local database file yet. Place the files under the data directory <code>geoip/</code> folder or run the <code>geoip-update</code> CLI. Ingest and detection are unaffected.</p>
+{% endif %}
+<div class="tablewrap"><table>
+<thead><tr><th>Database</th><th>File</th><th>State</th><th>Age</th></tr></thead>
+<tbody>
+{% for label, db in [('City / country', status.city_db), ('ASN', status.asn_db)] %}
+<tr><td>{{ label }}</td><td class="mono-cell">{{ db.path }}</td>
+<td>{% if not db.present %}missing{% elif db.readable %}readable{% if db.database_type %} · {{ db.database_type }}{% endif %}{% else %}present but unreadable{% endif %}</td>
+<td>{% if db.age_days is not none %}{{ db.age_days }} day(s){% if db.stale %} <span class="tag warn">stale — over {{ status.max_age_days }} days</span>{% endif %}{% else %}—{% endif %}</td></tr>
+{% endfor %}
+</tbody></table></div>
+{% if status.stale %}<p class="muted">A stale database still enriches, but country/network data drifts. Refresh it with the <code>geoip-update</code> CLI; an ops notification is sent while it stays stale.</p>{% endif %}
+
+<h2>IP reputation</h2>
+<p class="muted">Local blocklist / Tor-exit lists are checked first and never leave this server. The external provider is <b>{{ 'on' if status.reputation_external else 'off' }}</b>{% if status.reputation_external and not status.external_configured %} but no key is configured, so no external lookup happens{% endif %}; when on, only the actor IP address is sent, only when an incident is created or an analyst refreshes it, within a hard daily budget of {{ status.daily_budget }} lookups{% if status.budget_used_today is not none %} ({{ status.budget_used_today }} used today){% endif %}. Private/reserved IPs are never looked up or sent.</p>
+{% if status.list_sources %}
+<div class="tablewrap"><table>
+<thead><tr><th>List</th><th>Entries</th><th>Last refreshed (UTC)</th><th>Status</th></tr></thead>
+<tbody>
+{% for s in status.list_sources %}<tr><td class="mono-cell">{{ s.source }}</td><td>{{ s.entry_count }}</td><td class="mono-cell">{{ s.fetched_at }}</td><td>{{ s.status }}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No reputation lists downloaded yet. Configure list URLs and run the <code>reputation-update</code> CLI.</p>{% endif %}
+
+<h2>Geo rule allowlist</h2>
+<p class="muted">Suppress a geo rule for one user or IP (travel, a known VPN exit, a shared office). Every entry needs a reason and an expiry, is audited, and stops suppressing when it expires.</p>
+{% if allowlist %}
+<div class="tablewrap"><table>
+<thead><tr><th>Kind</th><th>Value</th><th>Rule</th><th>Target</th><th>Reason</th><th>Expires (UTC)</th><th>Added by</th><th></th></tr></thead>
+<tbody>
+{% for a in allowlist %}<tr><td>{{ a.kind }}</td><td class="mono-cell">{{ a.value }}</td>
+<td class="mono-cell">{{ a.rule_id or 'all geo rules' }}</td><td>{{ a.target_name or 'all targets' }}</td>
+<td>{{ a.reason }}</td><td class="mono-cell">{{ a.expires_at }}</td><td>{{ a.created_by }}</td>
+<td><form method="post" action="{{ url_for('enrichment_allowlist_delete', entry_id=a.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Remove</button></form></td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No allowlist entries. Geo rules apply to everyone.</p>{% endif %}
+<form method="post" action="{{ url_for('enrichment_allowlist_create') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Kind <select name="kind"><option value="user">user</option><option value="ip">ip</option></select></label>
+<label>Value <input name="value" required maxlength="128" placeholder="username or IP address"></label>
+<label>Rule <select name="rule_id"><option value="">all geo rules</option>
+{% for r in geo_rules %}<option value="{{ r }}">{{ r }}</option>{% endfor %}</select></label>
+<label>Target <select name="target_id"><option value="">all targets</option>
+{% for t in targets %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}</select></label>
+<label>Reason <input name="reason" required maxlength="500" placeholder="e.g. known travel until Friday"></label>
+<label>Expires <input type="date" name="expires_at" required></label>
+<button type="submit">Add allowlist entry</button></form>
+</section>{% endblock %}

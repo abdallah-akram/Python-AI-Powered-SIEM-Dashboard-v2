@@ -23,5 +23,10 @@
 <button type="submit">Change password</button></form>
 </section>
 </div>
+<section class="card">
+<h2>Two-factor authentication (MFA)</h2>
+<p class="panelnote">{% if mfa_state.enabled %}MFA is enabled; {{ mfa_state.recovery_remaining }} recovery code(s) remain.{% elif mfa_required %}MFA is required for your role and not enabled yet.{% else %}MFA is not enabled. It is optional right now, but strongly recommended.{% endif %}</p>
+<p><a href="{{ url_for('mfa_page') }}">Manage MFA and recovery codes</a></p>
+</section>
 </section>
 {% endblock %}

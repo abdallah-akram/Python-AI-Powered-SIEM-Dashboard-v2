@@ -2,7 +2,9 @@
 <section class="card reveal reveal-4">
 <div class="panelhead"><h1>Events</h1>
 <span class="panelnote">{{ total }} event(s) match. Evidence is redacted and untrusted.</span></div>
+{% if query_error %}<p class="error">{{ query_error }} Nothing was run.</p>{% endif %}
 <form method="get" class="filters">
+<label>Search <input name="q" value="{{ filters.q }}" placeholder="user:example ip:1.2.3.4 type:login_failed after:-24h"></label>
 <label>User <input name="username" value="{{ filters.username }}"></label>
 <label>Source IP <input name="source_ip" value="{{ filters.source_ip }}"></label>
 <label>Event type <select name="event_type"><option value="">any</option>
@@ -17,20 +19,24 @@
 <label>Until <input name="until" value="{{ filters.until }}" placeholder="2026-12-16T23:59:59"></label>
 <button type="submit">Filter</button>
 </form>
+<p class="muted">Search accepts plain text, or field filters: <span class="mono-cell">user: ip: type: service: target: category: after:-24h before:-7d</span> (quote values with spaces, <span class="mono-cell">user:~ali</span> matches a substring). Unknown fields are an error and nothing runs. / البحث يقبل نصاً عادياً أو حقولاً مثل user:alice after:-24h؛ الحقل غير المعروف خطأ ولا يُنفَّذ شيء.</p>
 {% if rows %}<div class="tablewrap"><table>
 <thead><tr><th>Received</th><th>Event time</th><th>Type</th><th>Service</th><th>Path / pattern</th><th>User</th><th>Source IP</th><th>Target</th><th>Synthetic</th></tr></thead>
 <tbody>
 {% for e in rows %}<tr><td class="mono-cell">{{ e.received_at }}</td><td class="mono-cell">{{ e.ts }}</td>
-<td class="mono-cell">{{ e.event_type }}</td>
-<td>{% if e.service %}<span class="tag">{{ dict(service_options).get(e.service, e.service) }}</span>{% endif %}</td>
+<td class="mono-cell"><a href="{{ url_for('events', q='type:' ~ e.event_type) }}">{{ e.event_type }}</a></td>
+<td>{% if e.service %}<a class="tag" href="{{ url_for('entity_service', key=e.service) }}">{{ dict(service_options).get(e.service, e.service) }}</a>{% endif %}</td>
 <td class="mono-cell">{{ e.http_method }} {{ e.path_template }}{% if e.web_category %} <span class="tag warn">{{ e.web_category|web_category_label }} · {{ e.web_pattern|pattern_label }}</span>{% endif %}</td>
-<td>{{ e.username }}</td><td class="mono-cell">{{ e.source_ip }}</td>
-<td>{{ e.target_name or '' }}</td>
+<td>{% if e.username %}<a href="{{ url_for('entity_user', key=e.username) }}">{{ e.username }}</a>{% endif %}</td>
+<td class="mono-cell">{% if e.source_ip %}<a href="{{ url_for('entity_ip', key=e.source_ip) }}">{{ e.source_ip }}</a>{% endif %}</td>
+<td>{% if e.target_id %}<a href="{{ url_for('events', q='target:' ~ e.target_id) }}">{{ e.target_name or e.target_id }}</a>{% endif %}</td>
 <td>{% if e.synthetic %}<span class="tag warn">synthetic</span>{% else %}no{% endif %}</td></tr>{% endfor %}
 </tbody></table></div>
 <p class="pager">Page {{ page }} — {{ total }} event(s) total.
-{% if page > 1 %}<a href="?page={{ page-1 }}&username={{ filters.username }}&source_ip={{ filters.source_ip }}&event_type={{ filters.event_type }}&target_id={{ filters.target_id }}">prev</a>{% endif %}
-{% if page * per_page < total %}<a href="?page={{ page+1 }}&username={{ filters.username }}&source_ip={{ filters.source_ip }}&event_type={{ filters.event_type }}&target_id={{ filters.target_id }}">next</a>{% endif %}</p>
-{% else %}<p class="empty">No events match this filter. That means nothing arrived, not that everything is normal.</p>{% endif %}
+{% if page > 1 %}<a href="{{ url_for('events', page=page-1, **filters) }}">prev</a>{% endif %}
+{% if page * per_page < total %}<a href="{{ url_for('events', page=page+1, **filters) }}">next</a>{% endif %}</p>
+{% elif query_error %}<p class="empty">Fix the search above and try again; no results were produced from the invalid query.</p>
+{% elif no_targets_assigned %}<p class="empty">No targets are assigned to you yet, so no events can be shown. Ask an Admin to assign a target to your account.</p>{% else %}<p class="empty">No events match this filter. That means nothing arrived, not that everything is normal.</p>{% endif %}
+{% set saved_kind = 'events' %}{% include '_saved_searches.html' %}
 </section>
 {% endblock %}

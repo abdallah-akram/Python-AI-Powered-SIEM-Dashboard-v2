@@ -1,0 +1,34 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>Web honeytokens</h1><span class="tag">Admin only</span></div>
+<p class="muted">A honeytoken is a decoy path or decoy key with <b>no legitimate use</b>. Nothing real links to it and nobody real knows it, so a match is a certain sign of probing with leaked or guessed material: it raises an immediate <b>critical (P1)</b> incident and notification. Nothing is blocked automatically. The connector must send the request <code>path</code> on <code>http_request</code> events, or <code>honeytoken_key</code> when a decoy key is presented (only its hash is stored).<br>
+الطُعم مسار أو مفتاح مزيف <b>لا استخدام شرعياً له</b>؛ لمسه علامة مؤكدة على التجسس بمادة مسرّبة أو مخمّنة، ويرفع حادثة <b>حرجة فورية (P1)</b>. لا يتم حظر أي شيء تلقائياً.</p>
+{% if not enabled %}<p class="error">Honeytoken matching is currently disabled by <code>SIEM_HONEYTOKENS_ENABLED=0</code>; decoys below will not fire.</p>{% endif %}
+{% if honeytokens %}<div class="tablewrap"><table>
+<thead><tr><th>Target</th><th>Kind</th><th>Label</th><th>Decoy path</th><th>State</th><th>Hits</th><th>Last hit</th><th>Created by</th><th></th></tr></thead>
+<tbody>
+{% for h in honeytokens %}<tr>
+<td>{{ h.target_name or h.target_id }}</td><td>{{ h.kind }}</td><td>{{ h.label or '—' }}</td>
+<td class="mono-cell">{{ h.path or 'key (hash only)' }}</td>
+<td>{% if h.enabled %}<span class="tag">enabled</span>{% else %}<span class="tag warn">disabled</span>{% endif %}</td>
+<td>{{ h.hit_count }}</td><td class="mono-cell">{{ h.last_hit_at or 'never' }}</td><td>{{ h.created_by }}</td>
+<td><span class="rowactions">
+<form method="post" action="{{ url_for('honeytoken_toggle', honeytoken_id=h.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">{{ 'Disable' if h.enabled else 'Enable' }}</button></form>
+<form method="post" action="{{ url_for('honeytoken_delete', honeytoken_id=h.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Delete</button></form>
+</span></td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No honeytokens yet. Add a decoy below; until then this trap cannot fire.</p>{% endif %}
+<h2>Add a decoy</h2>
+<form method="post" action="{{ url_for('honeytoken_create') }}" class="stackform">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Target <select name="target_id">{% for t in targets %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}</select></label>
+<label>Kind <select name="kind"><option value="path">decoy path</option><option value="key">decoy key</option></select></label>
+<label>Label <input name="label" maxlength="128" placeholder="old backup export"></label>
+<label>Decoy path (kind=path) <input name="path" placeholder="/internal/backup-export-2026"></label>
+<label>Decoy key (kind=key, stored only as a hash) <input name="key" type="password" autocomplete="off"></label>
+<button type="submit">Save honeytoken</button></form>
+</section>{% endblock %}

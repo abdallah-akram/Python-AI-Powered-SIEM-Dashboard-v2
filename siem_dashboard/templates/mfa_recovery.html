@@ -1,0 +1,11 @@
+{% extends 'base.html' %}{% block title %}Recovery codes{% endblock %}{% block content %}
+<section class="card reveal reveal-3">
+<div class="panelhead"><div><h1>Your recovery codes</h1>
+<p class="sub muted">{% if regenerated %}A fresh set of 10 codes. Every previous recovery code has stopped working.{% else %}MFA is now enabled. These 10 codes are your way back in if you lose the authenticator.{% endif %} Shown once — they cannot be shown again. / رموز الاسترداد تظهر مرة واحدة فقط؛ احفظها في مكان آمن.</p></div></div>
+<div class="tablewrap"><table><tbody>
+{% for code in codes %}<tr><td class="mono">{{ code }}</td></tr>{% endfor %}
+</tbody></table></div>
+<p class="panelnote">Store them offline (password manager or printed copy in a safe place), never in the same place as your password. Each code works exactly once; using one does not disable MFA. If you lose both the authenticator and these codes, an Admin must reset your MFA.</p>
+<p><a href="{{ continue_url }}">I saved them — continue</a></p>
+</section>
+{% endblock %}

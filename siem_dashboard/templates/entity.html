@@ -1,0 +1,113 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>{{ summary.entity_type }} · {{ summary.entity_key }}</h1>
+<span class="tag">entity page</span></div>
+<p class="muted">Everything known about this {{ summary.entity_type }} inside your assigned targets: risk, open incidents, peers and one timeline. Every value pivots into a pre-filtered Events or Incidents view. Nothing was blocked automatically; an analyst decides.<br>
+كل ما هو معروف عن هذا الكيان داخل الأهداف المخصصة لك: المخاطرة والحوادث المفتوحة والكيانات المرتبطة وخط زمني واحد. كل قيمة تنقلك إلى عرض مُصفّى مسبقاً. لم يتم حظر أي شيء تلقائياً؛ القرار للمحلل.</p>
+{% if not summary.has_data %}
+<p class="empty">No data for this {{ summary.entity_type }} in your assigned targets. That is the whole answer this page can give: it looks exactly the same whether the entity was never seen or was only seen on targets you cannot access, so this page never confirms another target's data.<br>
+لا توجد بيانات لهذا الكيان داخل أهدافك المخصصة، ويظهر هذا بنفس الشكل سواء لم يُرَ الكيان أبداً أو رُئي فقط على أهداف لا يمكنك الوصول إليها.</p>
+{% else %}
+<div class="meta">
+<span>First seen <span class="mono-cell">{{ summary.first_seen }}</span></span>
+<span>Last seen <span class="mono-cell">{{ summary.last_seen }}</span></span>
+<span><a href="{{ url_for('events', q=summary.entity_type ~ ':' ~ summary.entity_key) if summary.entity_type != 'user' else url_for('events', q='user:' ~ summary.entity_key) }}">{{ summary.event_count }} event(s)</a></span>
+<span><a href="{{ url_for('incidents', q=(summary.entity_type if summary.entity_type != 'user' else 'user') ~ ':' ~ summary.entity_key) }}">{{ summary.incident_count }} incident(s)</a></span>
+<span>{{ summary.open_incident_count }} open (OPEN or INVESTIGATING)</span>
+</div>
+
+<h2>Risk — why this score</h2>
+<div class="story">
+<p><b>{{ summary.risk.score }}</b> decayed risk points (threshold {{ summary.risk.threshold|int }}, half-life {{ summary.risk.half_life_hours|int }}h, window {{ summary.risk.window_days|int }} days), {{ summary.risk.techniques_24h|length }} distinct MITRE technique(s) in 24h{% if summary.risk.techniques_24h %} ({{ summary.risk.techniques_24h|join(', ') }}){% endif %}. Shadow (monitor-mode) points: <b>{{ summary.risk.shadow_score }}</b> — shown for tuning only, they never count toward alerting. Risk-Based Alerting means many small warning signs for one entity can open one incident; a single sign usually cannot.<br>
+نقاط مخاطرة متراكمة تتناقص مع الوقت؛ علامات تحذير صغيرة كثيرة لنفس الكيان قد تفتح حادثاً واحداً، والنقاط الظلّية لا تُحسب في التنبيه أبداً.</p>
+{% if summary.risk.contributors %}<div class="tablewrap"><table>
+<thead><tr><th>Signal</th><th>Points</th><th>Decayed now</th><th>When (UTC)</th><th>MITRE</th><th>Target</th><th>Incident</th></tr></thead>
+<tbody>
+{% for c in summary.risk.contributors %}<tr><td>{{ c.title }} <span class="tag">{{ c.rule_id }}</span></td>
+<td>+{{ c.points }}</td><td>{{ c.decayed }}</td><td class="mono-cell">{{ c.ts }}</td><td>{{ c.mitre or '—' }}</td>
+<td>{% if c.target_id %}<a href="{{ url_for('events', q='target:' ~ c.target_id) }}">{{ c.target_name or c.target_id }}</a>{% else %}—{% endif %}</td>
+<td>{% if c.incident_id %}<a href="{{ url_for('incident_detail', incident_id=c.incident_id) }}">INC-{{ c.incident_id }}</a>{% else %}—{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No counted risk signals in the current window.</p>{% endif %}
+{% if summary.risk.shadow_contributors %}<p class="muted">Shadow signals (monitor mode, not counted): {% for c in summary.risk.shadow_contributors %}{{ c.title }} +{{ c.points }} (decayed {{ c.decayed }}){% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+</div>
+
+{% if summary.entity_type == 'ip' %}
+<h2>Location, network and reputation</h2>
+<div class="story">
+{% if summary.geo %}
+<p>Country: <b>{{ summary.geo.country_code or 'unknown' }}</b>
+{% if summary.geo.asn %} · Network: <b>AS{{ summary.geo.asn }}</b>{% if summary.geo.asn_org %} ({{ summary.geo.asn_org }}){% endif %}{% endif %}
+{% if summary.geo.is_hosting %} · <span class="tag warn">hosting/cloud network (approximate)</span>{% endif %}
+{% if summary.geo.latitude is not none and summary.geo.longitude is not none %} · Approx. coordinates: {{ summary.geo.latitude }}, {{ summary.geo.longitude }}{% endif %}
+</p>
+{% elif not summary.is_public_ip %}
+<p class="muted">Enrichment unavailable: this address is private/reserved, so it is never looked up or sent anywhere.</p>
+{% elif not summary.geo_available %}
+<p class="muted">Enrichment unavailable: no local geo database is installed yet. Detection and triage are unaffected.</p>
+{% else %}
+<p class="muted">No location/network record for this IP in the local database.</p>
+{% endif %}
+{% if summary.reputation %}
+<ul>{% for r in summary.reputation %}<li>Reputation ({{ r.source }}): score {{ r.score if r.score is not none else '—' }}{% if r.categories %} · {{ r.categories|join(', ') }}{% endif %} · checked {{ r.fetched_at }}, valid until {{ r.expires_at }}</li>{% endfor %}</ul>
+{% else %}
+<p class="muted">No reputation verdict stored for this IP{% if not summary.external_reputation_enabled %} (external reputation is off; local lists only){% endif %}. A missing verdict is not a clean bill of health.</p>
+{% endif %}
+</div>
+{% endif %}
+
+<h2>Open incidents</h2>
+{% if summary.open_incidents %}<div class="tablewrap"><table>
+<thead><tr><th>ID</th><th>Title</th><th>Attack type</th><th>Severity</th><th>Risk</th><th>User / IP</th><th>Service</th><th>Target</th><th>Disposition</th><th>Last seen</th></tr></thead>
+<tbody>
+{% for r in summary.open_incidents %}<tr><td><a href="{{ url_for('incident_detail', incident_id=r.id) }}">INC-{{ r.id }}</a></td>
+<td>{{ r.title }}{% if r.synthetic %} <span class="tag warn">synthetic fixture</span>{% endif %}</td>
+<td>{% if r.category %}<a class="tag" href="{{ url_for('incidents', q='category:' ~ r.category) }}">{{ r.category|category_label }}</a>{% endif %}</td>
+<td><a class="tag sev-{{ r.severity }}" href="{{ url_for('incidents', q='severity:' ~ r.severity) }}">{{ r.severity }}</a></td>
+<td class="risk">{{ r.risk_score }}</td>
+<td>{% if r.username %}<a href="{{ url_for('entity_user', key=r.username) }}">{{ r.username }}</a>{% endif %}<span class="sub">{% if r.source_ip %}<a href="{{ url_for('entity_ip', key=r.source_ip) }}">{{ r.source_ip }}</a>{% endif %}</span></td>
+<td>{% if r.service %}<a class="tag" href="{{ url_for('entity_service', key=r.service) }}">{{ dict(service_options).get(r.service, r.service) }}</a>{% endif %}</td>
+<td>{% if r.target_name %}{{ r.target_name }}{% endif %}</td>
+<td><a class="disp" href="{{ url_for('incidents', q='disposition:' ~ r.disposition) }}">{{ r.disposition }}</a></td>
+<td class="mono-cell">{{ r.last_seen }}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No open incidents for this entity in your scope.</p>{% endif %}
+
+<h2>Peers — seen together in your events</h2>
+{% for peer_type, rows in peers.items() %}
+<h3>Top {{ peer_type }}s</h3>
+{% if rows %}<ul class="toplist">
+{% for peer in rows %}<li><span class="topname">{% if peer_type == 'user' %}<a href="{{ url_for('entity_user', key=peer.entity_key) }}">{{ peer.entity_key }}</a>{% elif peer_type == 'ip' %}<a href="{{ url_for('entity_ip', key=peer.entity_key) }}">{{ peer.entity_key }}</a>{% else %}<a href="{{ url_for('entity_service', key=peer.entity_key) }}">{{ dict(service_options).get(peer.entity_key, peer.entity_key) }}</a>{% endif %}</span>
+<span class="entitymeta">{{ peer.count }} event(s) · last {{ peer.last_seen }} · <a href="{{ url_for('events', q=(peer_type if peer_type != 'user' else 'user') ~ ':' ~ peer.entity_key) }}">events</a> · <a href="{{ url_for('incidents', q=(peer_type if peer_type != 'user' else 'user') ~ ':' ~ peer.entity_key) }}">incidents</a></span></li>{% endfor %}
+</ul>{% else %}<p class="empty">No {{ peer_type }} peers in your scoped events.</p>{% endif %}
+{% endfor %}
+
+<h2>Timeline — events, incidents, risk points and case notes, newest first</h2>
+{% if cursor_error %}<p class="error">{{ cursor_error }}</p>{% endif %}
+{% if timeline_items %}<div class="tablewrap"><table>
+<thead><tr><th>When (UTC)</th><th>Kind</th><th>What</th><th>User</th><th>Source IP</th><th>Service</th><th>Target</th></tr></thead>
+<tbody>
+{% for item in timeline_items %}<tr>
+<td class="mono-cell">{{ item.ts }}</td>
+<td><span class="tag">{{ item.kind }}{% if item.kind == 'risk' and item.shadow %} · shadow{% endif %}</span></td>
+<td>{% if item.kind == 'incident' %}<a href="{{ url_for('incident_detail', incident_id=item.id) }}">INC-{{ item.id }} — {{ item.title }}</a>
+<span class="tag sev-{{ item.severity }}">{{ item.severity }}</span>
+{% if item.category %}<a class="tag" href="{{ url_for('incidents', q='category:' ~ item.category) }}">{{ item.category|category_label }}</a>{% endif %}
+<a class="disp" href="{{ url_for('incidents', q='disposition:' ~ item.disposition) }}">{{ item.disposition }}</a>
+{% elif item.kind == 'note' %}Case note by {{ item.author }} on <a href="{{ url_for('incident_detail', incident_id=item.incident_id) }}">INC-{{ item.incident_id }}</a>: {{ item.title }}
+{% elif item.kind == 'event' %}<a href="{{ url_for('events', q='type:' ~ item.title) }}">{{ item.title }}</a>
+{% if item.web_category %}<a class="tag warn" href="{{ url_for('events', q='category:' ~ item.web_category) }}">{{ item.web_category|web_category_label }} · {{ item.web_pattern|pattern_label }}</a>{% endif %}
+{% else %}{{ item.title }} <span class="tag">{{ item.rule_id }}</span> +{{ item.points }} points{% if item.mitre %} · {{ item.mitre }}{% endif %}
+{% if item.incident_id %} · <a href="{{ url_for('incident_detail', incident_id=item.incident_id) }}">INC-{{ item.incident_id }}</a>{% endif %}{% endif %}
+{% if item.synthetic %} <span class="tag warn">synthetic</span>{% endif %}</td>
+<td>{% if item.username %}<a href="{{ url_for('entity_user', key=item.username) }}">{{ item.username }}</a>{% endif %}</td>
+<td class="mono-cell">{% if item.source_ip %}<a href="{{ url_for('entity_ip', key=item.source_ip) }}">{{ item.source_ip }}</a>{% endif %}</td>
+<td>{% if item.service %}<a class="tag" href="{{ url_for('entity_service', key=item.service) }}">{{ dict(service_options).get(item.service, item.service) }}</a>{% endif %}</td>
+<td>{% if item.target_id %}<a href="{{ url_for('events', q='target:' ~ item.target_id) }}">{{ item.target_name or item.target_id }}</a>{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table></div>
+{% if next_cursor %}<p class="pager"><a href="?cursor={{ next_cursor }}">Older entries</a> · keyset paging: new arrivals never duplicate or skip rows you are paging through.</p>{% endif %}
+{% elif not cursor_error %}<p class="empty">No timeline entries in your scope.</p>{% endif %}
+{% endif %}
+</section>
+{% endblock %}

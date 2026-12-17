@@ -2,6 +2,12 @@
 <section class="card reveal reveal-4">
 <div class="panelhead"><h1>Audit log</h1>
 <span class="panelnote">append-only: who did what, and when</span></div>
+<p class="muted">Tamper-evident hash chain: {% if chain.ok %}<span class="tag">verified</span> {{ chain.chained }} chained row(s), {{ chain.pre_chain }} pre-chain row(s).{% else %}<span class="tag warn">BROKEN</span> first broken link at audit row {{ chain.broken_id }}: {{ chain.reason }}{% endif %} Verify any time with <code>python -m siem_dashboard.cli audit-verify</code>. / سلسلة بصمات ضد العبث بسجل التدقيق.</p>
+{% if checkpoints %}<h2>Daily checkpoints</h2>
+<div class="tablewrap"><table><thead><tr><th>Day</th><th>Last audit row</th><th>Signed</th><th>Created</th></tr></thead>
+<tbody>{% for cp in checkpoints %}<tr><td class="mono-cell">{{ cp.day }}</td><td>{{ cp.last_audit_id or '—' }}</td>
+<td>{% if cp.signed %}HMAC-signed{% else %}<span class="tag warn">unsigned (set SIEM_AUDIT_CHECKPOINT_KEY)</span>{% endif %}</td>
+<td class="mono-cell">{{ cp.created_at }}</td></tr>{% endfor %}</tbody></table></div>{% endif %}
 {% if rows %}<div class="tablewrap"><table>
 <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Detail</th></tr></thead>
 <tbody>

@@ -2,7 +2,9 @@
 <section class="card reveal reveal-4">
 <div class="panelhead"><h1>Incidents</h1>
 <span class="panelnote">{{ total }} incident(s), found by rules. An analyst decides what happens next.</span></div>
+{% if query_error %}<p class="error">{{ query_error }} Nothing was run.</p>{% endif %}
 <form method="get" class="filters">
+<label>Search <input name="q" value="{{ filters.q }}" placeholder="user:example severity:&gt;=high after:-24h"></label>
 <label>User <input name="username" value="{{ filters.username }}"></label>
 <label>Source IP <input name="source_ip" value="{{ filters.source_ip }}"></label>
 <label>Severity <select name="severity"><option value="">any</option>
@@ -16,22 +18,30 @@
 <button type="submit">Filter</button>
 {% if user.role in ('Admin','Analyst') %}<a class="button ghost" href="{{ url_for('export_csv') }}">Export CSV</a> <a class="button ghost" href="{{ url_for('export_pdf') }}">Export PDF</a>{% endif %}
 </form>
+<p class="muted">Search accepts plain text, or field filters: <span class="mono-cell">user: ip: type: severity:&gt;=high service: target: category: disposition:OPEN after:-24h</span> (quote values with spaces). Unknown fields are an error and nothing runs. / البحث يقبل نصاً عادياً أو حقولاً مثل severity:&gt;=high؛ الحقل غير المعروف خطأ ولا يُنفَّذ شيء.</p>
 {% if rows %}<div class="tablewrap"><table>
-<thead><tr><th>ID</th><th>Title</th><th>Attack type</th><th>Service</th><th>Method</th><th>Severity</th><th>Risk</th><th>User / IP</th><th>Target</th><th>Disposition</th><th></th></tr></thead>
+<thead><tr><th>ID</th><th>Title</th><th>Attack type</th><th>Service</th><th>Method</th><th>Severity</th><th>Priority</th><th>Risk</th><th>User / IP</th><th>Target</th><th>Assignee</th><th>Disposition</th><th>SLA</th><th></th></tr></thead>
 <tbody>
 {% for r in rows %}<tr><td><span class="tag {% if r.severity in ('critical','high') %}sev-{{ r.severity }}{% endif %}">INC-{{ r.id }}</span></td>
 <td>{{ r.title }}{% if r.synthetic %} <span class="tag warn">synthetic fixture</span>{% endif %}</td>
-<td>{% if r.category %}<span class="tag">{{ r.category|category_label }}</span>{% endif %}</td>
-<td>{% if r.service %}<span class="tag">{{ dict(service_options).get(r.service, r.service) }}</span>{% endif %}</td>
-<td>{{ r.method }}</td><td><span class="tag sev-{{ r.severity }}">{{ r.severity }}</span></td>
+<td>{% if r.category %}<a class="tag" href="{{ url_for('incidents', q='category:' ~ r.category) }}">{{ r.category|category_label }}</a>{% endif %}</td>
+<td>{% if r.service %}<a class="tag" href="{{ url_for('entity_service', key=r.service) }}">{{ dict(service_options).get(r.service, r.service) }}</a>{% endif %}</td>
+<td><a href="{{ url_for('incidents', q='type:' ~ r.method) }}">{{ r.method }}</a></td>
+<td><a class="tag sev-{{ r.severity }}" href="{{ url_for('incidents', q='severity:' ~ r.severity) }}">{{ r.severity }}</a></td>
+<td><span class="tag">{{ r.priority }}</span></td>
 <td class="risk">{{ r.risk_score }}</td>
-<td>{{ r.username }}<span class="sub">{{ r.source_ip }}</span></td><td>{{ r.target_name or '' }}</td>
-<td><span class="disp">{{ r.disposition }}</span></td>
+<td>{% if r.username %}<a href="{{ url_for('entity_user', key=r.username) }}">{{ r.username }}</a>{% endif %}<span class="sub">{% if r.source_ip %}<a href="{{ url_for('entity_ip', key=r.source_ip) }}">{{ r.source_ip }}</a>{% endif %}</span></td>
+<td>{% if r.target_id %}<a href="{{ url_for('incidents', q='target:' ~ r.target_id) }}">{{ r.target_name or r.target_id }}</a>{% endif %}</td>
+<td>{{ r.assignee_name or 'unassigned' }}</td>
+<td><a class="disp" href="{{ url_for('incidents', q='disposition:' ~ r.disposition) }}">{{ r.disposition }}</a></td>
+<td>{% if r.sla.breached %}<span class="tag warn">SLA breached / تم تجاوز SLA</span>{% else %}<span class="tag state-connected">within SLA</span>{% endif %}</td>
 <td><a class="button ghost" href="{{ url_for('incident_detail', incident_id=r.id) }}">Open</a></td></tr>{% endfor %}
 </tbody></table></div>
 <p class="pager">Page {{ page }} — {{ total }} incident(s) total.
-{% if page > 1 %}<a href="?page={{ page-1 }}">prev</a>{% endif %}
-{% if page * per_page < total %}<a href="?page={{ page+1 }}">next</a>{% endif %}</p>
-{% else %}<p class="empty">No incidents match this filter.</p>{% endif %}
+{% if page > 1 %}<a href="{{ url_for('incidents', page=page-1, **filters) }}">prev</a>{% endif %}
+{% if page * per_page < total %}<a href="{{ url_for('incidents', page=page+1, **filters) }}">next</a>{% endif %}</p>
+{% elif query_error %}<p class="empty">Fix the search above and try again; no results were produced from the invalid query.</p>
+{% elif no_targets_assigned %}<p class="empty">No targets are assigned to you yet, so no incidents can be shown. Ask an Admin to assign a target to your account.</p>{% else %}<p class="empty">No incidents match this filter.</p>{% endif %}
+{% set saved_kind = 'incidents' %}{% include '_saved_searches.html' %}
 </section>
 {% endblock %}

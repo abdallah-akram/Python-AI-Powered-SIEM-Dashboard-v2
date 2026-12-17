@@ -1,0 +1,71 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>Assets — monitored services</h1>
+<span class="panelnote">{{ assets|length }} asset(s) in your scope{% if unconfirmed %} · <span class="tag warn">{{ unconfirmed }} unconfirmed</span>{% endif %}</span></div>
+<p class="muted">Services seen in ingest are auto-discovered as <b>unconfirmed</b> assets. An Admin confirms each one and sets its criticality (1–5), data class, expected heartbeat interval and owner. Only confirmed assets scale risk points, raise the documented severity floor, and get silence detection (no events/heartbeat for longer than the expected interval × the silence multiplier opens a “Source silent” incident — it starts in monitor mode until an Admin promotes it on the Rules page). Nothing is blocked automatically.<br>
+الخدمات التي تصل في الأحداث تُكتشف تلقائياً كأصول <b>غير مؤكدة</b>. يؤكدها المسؤول ويضبط أهميتها (1–5) ونوع بياناتها وفاصل النبض المتوقع ومالكها. الأصول المؤكدة فقط تؤثر في نقاط المخاطرة وحدّ الخطورة وكشف الصمت. لا يتم حظر أي شيء تلقائياً.</p>
+{% if unconfirmed %}<p class="error">{{ unconfirmed }} unconfirmed asset(s) need an Admin to confirm them; until then they do not affect scoring or silence detection. / {{ unconfirmed }} أصل غير مؤكد يحتاج تأكيد المسؤول.</p>{% endif %}
+{% if assets %}<div class="tablewrap"><table>
+<thead><tr><th>Target</th><th>Service</th><th>State</th><th>Criticality</th><th>Data class</th><th>Expected heartbeat (s)</th><th>Owner</th><th>Discovered</th><th>Last seen</th>{% if user.role == 'Admin' %}<th>Confirm / edit</th>{% endif %}</tr></thead>
+<tbody>
+{% for a in assets %}<tr>
+<td>{{ a.target_name or a.target_id }}</td>
+<td><a href="{{ url_for('entity_service', key=a.service) }}">{{ dict(service_options).get(a.service, a.service) }}</a></td>
+<td>{% if a.confirmed %}<span class="tag state-connected">confirmed</span>{% else %}<span class="tag warn">unconfirmed</span>{% endif %}</td>
+<td>{{ a.criticality }}/5</td><td>{{ a.data_class }}</td>
+<td>{{ a.expected_heartbeat_seconds }}</td><td>{{ a.owner or '—' }}</td>
+<td class="mono-cell">{{ a.discovered_at }}</td>
+<td class="mono-cell">{{ a.last_seen_at or 'never' }}</td>
+{% if user.role == 'Admin' %}<td>
+<form method="post" action="{{ url_for('asset_update', asset_id=a.id) }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Criticality <select name="criticality">{% for n in [1,2,3,4,5] %}<option {% if a.criticality==n %}selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+<label>Data class <select name="data_class">{% for d in ['payment','pii','public','internal'] %}<option {% if a.data_class==d %}selected{% endif %}>{{ d }}</option>{% endfor %}</select></label>
+<label>Heartbeat seconds <input name="expected_heartbeat_seconds" value="{{ a.expected_heartbeat_seconds }}"></label>
+<label>Owner <input name="owner" value="{{ a.owner }}"></label>
+<label>Daily cost budget (blank = none) <input name="daily_budget_cost" value="{{ a.daily_budget_cost if a.daily_budget_cost is not none else '' }}"></label>
+<label><input type="checkbox" name="confirmed" value="yes" {% if a.confirmed %}checked{% endif %}> confirmed</label>
+<button type="submit" class="ghost small">Save asset</button></form></td>{% endif %}
+</tr>{% endfor %}
+</tbody></table></div>
+{% elif no_targets_assigned %}<p class="empty">No targets are assigned to you yet, so no assets can be shown. Ask an Admin to assign a target to your account.</p>
+{% else %}<p class="empty">No assets discovered yet. Assets appear here automatically when a connector sends events for a service; that empty state means nothing has arrived, not that all is well.</p>{% endif %}
+
+<h2>Usage vs budget (today, UTC)</h2>
+<p class="panelnote">Estimated cost from connector usage events against each asset’s daily budget, scoped to your targets. No budget set means no budget rule for that asset — it does not mean usage is free. / الاستهلاك مقابل الميزانية اليوم.</p>
+{% if usage_budget %}<div class="tablewrap"><table>
+<thead><tr><th>Target</th><th>Service</th><th>Usage events today</th><th>Units today</th><th>Estimated cost today</th><th>Daily budget</th><th>Budget used</th></tr></thead>
+<tbody>
+{% for u in usage_budget %}<tr><td>{{ u.target_name or u.target_id }}</td><td>{{ dict(service_options).get(u.service, u.service) }}</td>
+<td>{{ u.usage_events }}</td><td>{{ u.today_units }}</td><td>{{ '%.2f'|format(u.today_cost) }}</td>
+<td>{% if u.daily_budget_cost is none %}not set{% else %}{{ '%.2f'|format(u.daily_budget_cost) }}{% endif %}</td>
+<td>{% if u.budget_pct is none %}—{% elif u.over_budget %}<span class="tag warn">{{ u.budget_pct }}% — over budget</span>{% else %}{{ u.budget_pct }}%{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No assets in scope, so no usage-versus-budget rows.</p>{% endif %}
+
+<h2>Maintenance windows</h2>
+<p class="muted">Silence detection is suppressed inside a maintenance window (one target, optionally one service). Windows are Admin-defined and audited. / كشف الصمت متوقف داخل نافذة الصيانة.</p>
+{% if maintenance %}<div class="tablewrap"><table>
+<thead><tr><th>Target</th><th>Service</th><th>Starts (UTC)</th><th>Ends (UTC)</th><th>Reason</th><th>Created by</th>{% if user.role == 'Admin' %}<th></th>{% endif %}</tr></thead>
+<tbody>
+{% for m in maintenance %}<tr><td>{{ m.target_name or m.target_id }}</td>
+<td>{{ dict(service_options).get(m.service, m.service) if m.service else 'all services' }}</td>
+<td class="mono-cell">{{ m.starts_at }}</td><td class="mono-cell">{{ m.ends_at }}</td>
+<td>{{ m.reason }}</td><td>{{ m.created_by }}</td>
+{% if user.role == 'Admin' %}<td><form method="post" action="{{ url_for('maintenance_delete', window_id=m.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Delete</button></form></td>{% endif %}
+</tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No maintenance windows defined.</p>{% endif %}
+{% if user.role == 'Admin' %}
+<form method="post" action="{{ url_for('maintenance_create') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Target <select name="target_id">{% for t in targets %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}</select></label>
+<label>Service <select name="service"><option value="">all services</option>{% for code, label in service_options %}<option value="{{ code }}">{{ label }}</option>{% endfor %}</select></label>
+<label>Starts (UTC, ISO) <input name="starts_at" placeholder="2026-12-18T02:00:00+00:00"></label>
+<label>Ends (UTC, ISO) <input name="ends_at" placeholder="2026-12-18T04:00:00+00:00"></label>
+<label>Reason <input name="reason"></label>
+<button type="submit">Add maintenance window</button></form>
+{% else %}<p class="muted">Viewer/Analyst roles can read assets and windows; only an Admin confirms assets or defines maintenance.</p>{% endif %}
+</section>{% endblock %}

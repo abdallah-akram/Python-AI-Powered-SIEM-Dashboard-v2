@@ -1,0 +1,24 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>Pipeline self-test</h1><span class="tag">Admin only · synthetic</span></div>
+<p class="muted">Sends a signed synthetic event through the <b>real ingest path</b> (key auth, HMAC, redaction, detection, incident, notification outbox) using an internal target labelled “Pipeline self-test (synthetic)”. Its key is rotated for each run, stored only as a hash, and revoked afterwards. Self-test data is excluded from KPIs, exports and user scopes. A real test message goes <b>only</b> to channels marked selftest-enabled on the Notifications page.<br>
+يرسل حدثاً اصطناعياً موقّعاً عبر مسار الاستقبال الحقيقي بهدف داخلي موسوم؛ بياناته مستبعدة من المؤشرات والتصدير ونطاقات المستخدمين.</p>
+{% if not cfg.selftest_enabled %}<p class="error">Self-test is disabled by <code>SIEM_SELFTEST_ENABLED=0</code>.</p>{% endif %}
+<p class="panelnote">Daily schedule: {% if cfg.selftest_schedule_enabled %}on, at {{ cfg.selftest_hour }}:00 server time{% else %}off (set <code>SIEM_SELFTEST_SCHEDULE_ENABLED=1</code>){% endif %} · retention {{ cfg.selftest_retention_days }} day(s)</p>
+<form method="post" action="{{ url_for('selftest_run') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Run self-test now</button></form>
+<h2>Channels marked for a real self-test message</h2>
+{% set marked = channels|selectattr('selftest_enabled')|list %}
+{% if marked %}<ul>{% for ch in marked %}<li>{{ ch.name }} ({{ ch.kind }})</li>{% endfor %}</ul>
+{% else %}<p class="empty">No channel is marked selftest-enabled, so a run sends no real message anywhere. Mark one on the Notifications page if you want that proof.</p>{% endif %}
+<h2>History</h2>
+{% if history %}<div class="tablewrap"><table>
+<thead><tr><th>Started (UTC)</th><th>Actor</th><th>Status</th><th>Incident</th><th>Outbox row</th><th>Detail</th></tr></thead>
+<tbody>
+{% for r in history %}<tr><td class="mono-cell">{{ r.started_at }}</td><td>{{ r.actor }}</td>
+<td>{% if r.status == 'passed' %}<span class="tag">passed</span>{% else %}<span class="tag warn">{{ r.status }}</span>{% endif %}</td>
+<td>{{ r.incident_id or '—' }}</td><td>{{ r.outbox_id or '—' }}</td><td class="mono-cell">{{ r.detail }}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No self-test has run yet. That empty state means the pipeline is unverified, not that it works.</p>{% endif %}
+</section>{% endblock %}

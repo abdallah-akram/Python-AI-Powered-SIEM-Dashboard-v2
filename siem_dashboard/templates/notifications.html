@@ -1,0 +1,99 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>Notifications</h1>
+<span class="tag">summary + link only</span></div>
+<p class="muted">Channels get a short bilingual summary and a link when an incident is created, its severity escalates, or a critical/high incident stays unacknowledged past its response target. Messages never contain evidence, usernames, addresses or secrets, and nothing is blocked automatically. Low-severity incidents arrive as an hourly digest; quiet hours hold everything below critical until the window ends.</p>
+{% if not encryption_ready %}<div class="flash">Channel secrets cannot be saved yet: <code>SIEM_ENCRYPTION_KEY</code> is not set (or is invalid) in the server environment. Generate one with <code>python -m siem_dashboard.cli notify-keygen</code>, set it, and restart. Existing channels stay listed below, masked.</div>{% endif %}
+
+<h2>Channels</h2>
+{% if channels %}<div class="tablewrap"><table>
+<thead><tr><th>Name</th><th>Kind</th><th>Scope</th><th>Min severity</th><th>Quiet hours</th><th>Secret</th><th>State</th><th>Actions</th></tr></thead>
+<tbody>
+{% for ch in channels %}<tr>
+<td>{{ ch.name }}{% if ch.secondary %}<br><small class="mono-cell">escalation only</small>{% endif %}</td>
+<td>{{ ch.kind }}</td>
+<td>{{ ch.target_name or 'global (all targets)' }}</td>
+<td>{{ ch.min_severity }}</td>
+<td class="mono-cell">{{ ch.quiet_hours or '—' }}</td>
+<td class="mono-cell">{{ ch.masked }}</td>
+<td>{% if ch.enabled %}<span class="tag">enabled</span>{% else %}<span class="tag warn">disabled</span>{% endif %}</td>
+<td><span class="rowactions">
+{% if user.role in ('Admin','Analyst') %}
+<form method="post" action="{{ url_for('notification_channel_test', channel_id=ch.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Test send</button></form>
+<form method="post" action="{{ url_for('notification_channel_toggle', channel_id=ch.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">{{ 'Disable' if ch.enabled else 'Enable' }}</button></form>
+{% if user.role == 'Admin' %}<form method="post" action="{{ url_for('notification_channel_selftest', channel_id=ch.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">{{ 'Selftest message: on' if ch.selftest_enabled else 'Selftest message: off' }}</button></form>{% endif %}
+<form method="post" action="{{ url_for('notification_channel_delete', channel_id=ch.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Delete</button></form>
+{% endif %}
+</span></td>
+</tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No notification channels yet. Add one below; until then incidents are only visible here in the dashboard.</p>{% endif %}
+
+{% if user.role in ('Admin','Analyst') %}
+<h2>Add a channel</h2>
+<p class="panelnote">Fill only the fields for the kind you pick. Secrets are encrypted before storage and never shown again. A channel scoped to one target only receives that target; {% if is_admin %}a global channel receives every target.{% else %}global channels are managed by an Admin.{% endif %} An escalation-only (secondary) channel is contacted only when an incident stays unacknowledged past its response target.</p>
+<form method="post" action="{{ url_for('notification_channel_create') }}" class="stackform">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Channel name <input name="name" required maxlength="80" placeholder="On-call alerts"></label>
+<label>Kind <select name="kind">
+<option value="telegram">telegram</option>
+<option value="webhook">webhook</option>
+<option value="email">email (SMTP)</option>
+</select></label>
+<label>Target <select name="target_id">
+{% if is_admin %}<option value="">Global — all targets</option>{% endif %}
+{% for t in targets %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}
+</select></label>
+<label>Minimum severity <select name="min_severity">
+<option value="low">low (hourly digest)</option>
+<option value="medium">medium</option>
+<option value="high" selected>high</option>
+<option value="critical">critical</option>
+</select></label>
+<label>Quiet hours (optional, e.g. 22:00-07:00) <input name="quiet_hours" placeholder="22:00-07:00"></label>
+<label><input type="checkbox" name="secondary" value="yes"> Escalation only (secondary channel)</label>
+<h3>telegram</h3>
+<label>Bot token <input name="bot_token" type="password" autocomplete="off" placeholder="123456789:secret"></label>
+<label>Chat id <input name="chat_id" placeholder="numeric chat id or @channelname"></label>
+<h3>webhook</h3>
+<label>Webhook URL (https) <input name="webhook_url" placeholder="https://hooks.example.com/…"></label>
+<label>Signing secret (optional) <input name="signing_secret" type="password" autocomplete="off"></label>
+<h3>email (SMTP)</h3>
+<label>SMTP host <input name="smtp_host" placeholder="mail.example.com"></label>
+<label>SMTP port <input name="smtp_port" value="587"></label>
+<label>SMTP username <input name="smtp_username" autocomplete="off"></label>
+<label>SMTP password <input name="smtp_password" type="password" autocomplete="off"></label>
+<label>From address <input name="from_addr" placeholder="siem@example.com"></label>
+<label>Recipients (comma separated) <input name="to_addrs" placeholder="oncall@example.com"></label>
+<label><input type="checkbox" name="use_tls" value="yes" checked> STARTTLS</label>
+<label><input type="checkbox" name="use_ssl" value="yes"> Implicit TLS (SSL port)</label>
+<button type="submit">Save channel</button>
+</form>
+{% else %}<p class="empty">Your role is read-only here. An Analyst or Admin can add and test channels for targets assigned to you.</p>{% endif %}
+
+<h2>Delivery log</h2>
+<p class="panelnote">One row per delivery attempt, newest first. Failures retry with backoff and stay visible here with their reason; a broken channel never blocks ingest.</p>
+{% if log %}<div class="tablewrap"><table>
+<thead><tr><th>When (UTC)</th><th>Kind</th><th>Event</th><th>Target</th><th>Status</th><th>Attempt</th><th>Detail</th></tr></thead>
+<tbody>
+{% for row in log %}<tr>
+<td class="mono-cell">{{ row.created_at }}</td>
+<td>{{ row.kind }}</td>
+<td class="mono-cell">{{ row.event_kind }}</td>
+<td>{{ row.target_name or 'global' }}</td>
+<td>{% if row.status == 'sent' %}<span class="tag">sent</span>{% elif row.status == 'dead' %}<span class="tag warn">dead</span>{% else %}<span class="tag warn">failed</span>{% endif %}</td>
+<td>{{ row.attempt }}</td>
+<td>{{ row.detail }}</td>
+</tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No deliveries yet. Nothing has been sent, and nothing has failed.</p>{% endif %}
+</section>
+{% endblock %}

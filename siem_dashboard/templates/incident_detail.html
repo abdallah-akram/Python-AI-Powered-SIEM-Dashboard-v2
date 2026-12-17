@@ -8,9 +8,12 @@
 {% if incident.synthetic %}<span class="tag warn">synthetic fixture</span>{% endif %}
 <span>Risk <span class="risk">{{ incident.risk_score }}/100</span></span>
 <span>MITRE {{ incident.mitre }}</span>
-<span>{{ incident.username }} / {{ incident.source_ip }}</span>
+<span>{% if incident.username %}<a href="{{ url_for('entity_user', key=incident.username) }}">{{ incident.username }}</a>{% endif %} / {% if incident.source_ip %}<a href="{{ url_for('entity_ip', key=incident.source_ip) }}">{{ incident.source_ip }}</a>{% endif %}{% if incident.service %} · <a href="{{ url_for('entity_service', key=incident.service) }}">{{ dict(service_options).get(incident.service, incident.service) }}</a>{% endif %}</span>
 <span>{{ incident.target_name or '' }}</span>
 <span class="disp">{{ incident.disposition }}</span>
+<span class="tag">{{ case_priority }}</span>
+{% if case_sla.breached %}<span class="tag warn">SLA breached / تم تجاوز SLA</span>{% else %}<span class="tag state-connected">within SLA</span>{% endif %}
+<span>Assignee: {{ assignee_name or 'unassigned' }}</span>
 </div>
 <p class="langrow"><a href="?lang=en">English</a> · <a href="?lang=ar">العربية</a></p>
 <div class="story">
@@ -18,19 +21,130 @@
 <ul>{% for reason in explanation.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>
 <p>{{ explanation.action }}</p><p class="muted">{{ explanation.guardrail }}</p>
 </div>
+
+<h2>Case — priority, assignee and SLA</h2>
+<div class="story">
+<p>Priority <b>{{ case_priority }}</b> (derived from severity at creation, editable) · Assignee <b>{{ assignee_name or 'unassigned' }}</b> · Reopened <b>{{ incident.reopened_count }}</b> time(s).<br>
+First evidence <span class="mono-cell">{{ incident.first_evidence_at or '—' }}</span> · Detected <span class="mono-cell">{{ incident.detected_at or incident.first_seen }}</span> · Acknowledged <span class="mono-cell">{{ incident.acked_at or 'not yet' }}</span> · Contained <span class="mono-cell">{{ incident.contained_at or 'not yet' }}</span> · Resolved <span class="mono-cell">{{ incident.resolved_at or 'not yet' }}</span>.<br>
+SLA ack due <span class="mono-cell">{{ case_sla.ack_due or '—' }}</span>{% if case_sla.ack_breach %} <span class="tag warn">ack SLA breached</span>{% endif %} · SLA resolve due <span class="mono-cell">{{ case_sla.resolve_due or '—' }}</span>{% if case_sla.resolve_breach %} <span class="tag warn">resolve SLA breached</span>{% endif %}</p>
+<p class="muted">Acknowledgement is any disposition leaving OPEN. A breach notifies and badges the case; nothing is blocked automatically. / الإقرار هو أي تغيير من OPEN. التجاوز يُشعِر ويُعلِّم الحالة؛ لا يُحظر شيء تلقائياً.</p>
+{% if user.role in ('Admin','Analyst') %}
+<form method="post" action="{{ url_for('incident_assign', incident_id=incident.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Assignee <select name="assignee_id"><option value="">unassigned</option>
+{% for u in assignable %}<option value="{{ u.id }}" {% if incident.assignee_id==u.id %}selected{% endif %}>{{ u.username }} ({{ u.role }})</option>{% endfor %}</select></label>
+<button type="submit" class="ghost small">Assign</button></form>
+<form method="post" action="{{ url_for('incident_priority', incident_id=incident.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Priority <select name="priority">{% for p in ['P1','P2','P3','P4'] %}<option {% if case_priority==p %}selected{% endif %}>{{ p }}</option>{% endfor %}</select></label>
+<button type="submit" class="ghost small">Set priority</button></form>
+<p><a class="button ghost" href="{{ url_for('incident_export_json', incident_id=incident.id) }}">Export case JSON</a>
+<a class="button ghost" href="{{ url_for('incident_export_pdf', incident_id=incident.id) }}">Export case PDF</a></p>
+{% else %}<p class="muted">Viewer role is read-only.</p>{% endif %}
+</div>
+{% if risk_detail %}
+<h2>Why this score — risk contributors</h2>
+<div class="story">
+<p>{{ risk_detail.entity_type }} <b>{{ risk_detail.entity_key }}</b> carries <b>{{ risk_detail.score }}</b> decayed risk points (threshold {{ risk_detail.threshold|int }}, half-life {{ risk_detail.half_life_hours|int }}h, window {{ risk_detail.window_days|int }} days) and {{ risk_detail.techniques_24h|length }} distinct MITRE technique(s) in 24h{% if risk_detail.techniques_24h %} ({{ risk_detail.techniques_24h|join(', ') }}){% endif %}. Shadow (monitor-mode) points: <b>{{ risk_detail.shadow_score }}</b> — shown for tuning only, they never count toward alerting.</p>
+{% if risk_detail.contributors %}<div class="tablewrap"><table>
+<thead><tr><th>Signal</th><th>Points</th><th>Decayed now</th><th>When (UTC)</th><th>MITRE</th><th>Incident</th></tr></thead>
+<tbody>
+{% for c in risk_detail.contributors %}<tr><td>{{ c.title }} <span class="tag">{{ c.rule_id }}</span></td>
+<td>+{{ c.points }}</td><td>{{ c.decayed }}</td><td>{{ c.ts }}</td><td>{{ c.mitre or '—' }}</td>
+<td>{% if c.incident_id %}<a href="{{ url_for('incident_detail', incident_id=c.incident_id) }}">INC-{{ c.incident_id }}</a>{% else %}—{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No contributing signals in the current window; the points that opened this incident have decayed or aged out.</p>{% endif %}
+{% if risk_detail.shadow_contributors %}<p class="muted">Shadow signals (monitor mode, not counted): {% for c in risk_detail.shadow_contributors %}{{ c.title }} +{{ c.points }} (decayed {{ c.decayed }}){% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+<p class="muted">Many small warning signs for one entity can mean a slow attack no single rule would catch. Nothing was blocked; the analyst decides.</p>
+</div>
+{% endif %}
 {% if incident.method == 'ai_anomaly' %}
 <div class="story"><h2>AI anomaly</h2>
 <p>Flagged by the Isolation Forest AI model because this activity looks unusual versus the trained baseline. The score and reasons are listed under “What happened” above. Unusual is not proof of attack; an analyst decides, and nothing was blocked.</p></div>
 {% endif %}
+<h2>Location, network and reputation</h2>
+<div class="story">
+{% if enrichment.geo %}
+<p>Country: <b>{{ enrichment.geo.country_code or 'unknown' }}</b>
+{% if enrichment.geo.asn %} · Network: <b>AS{{ enrichment.geo.asn }}</b>{% if enrichment.geo.asn_org %} ({{ enrichment.geo.asn_org }}){% endif %}{% endif %}
+{% if enrichment.geo.is_hosting %} · <span class="tag warn">hosting/cloud network (approximate)</span>{% endif %}
+{% if enrichment.geo.latitude is not none and enrichment.geo.longitude is not none %} · Approx. coordinates: {{ enrichment.geo.latitude }}, {{ enrichment.geo.longitude }}{% endif %}
+</p>
+{% elif not enrichment.is_public_ip %}
+<p class="muted">Enrichment unavailable: the source address is private/reserved, so it is never looked up or sent anywhere.</p>
+{% elif not enrichment.available %}
+<p class="muted">Enrichment unavailable: no local geo database is installed yet. Detection and triage are unaffected.</p>
+{% else %}
+<p class="muted">No location/network record for this source IP in the local database.</p>
+{% endif %}
+{% if enrichment.reputation %}
+<ul>{% for r in enrichment.reputation %}<li>Reputation ({{ r.source }}): score {{ r.score if r.score is not none else '—' }}{% if r.categories %} · {{ r.categories|join(', ') }}{% endif %} · checked {{ r.fetched_at }}, valid until {{ r.expires_at }}</li>{% endfor %}</ul>
+{% else %}
+<p class="muted">No reputation verdict stored for this IP{% if not enrichment.external_enabled %} (external reputation is off; local lists only){% endif %}. A missing verdict is not a clean bill of health.</p>
+{% endif %}
+{% if user.role in ('Admin','Analyst') and enrichment.is_public_ip %}
+<form method="post" action="{{ url_for('incident_reputation_refresh', incident_id=incident.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Refresh reputation</button></form>
+<p class="muted">Checks local lists{% if enrichment.external_enabled %} and the external provider (only this IP address is sent, within the daily budget){% endif %}. Nothing is blocked automatically.</p>
+{% endif %}
+</div>
 <h2>Timeline</h2>
 {% if timeline %}<div class="tablewrap"><table>
 <thead><tr><th>Time</th><th>Event</th><th>Path / pattern</th><th>User</th><th>Source IP</th><th>Evidence (secrets removed; treat as untrusted)</th></tr></thead>
 <tbody>
 {% for e in timeline %}<tr><td>{{ e.ts }}</td><td>{{ e.event_type }}</td>
 <td><code>{{ e.http_method }} {{ e.path_template }}{% if e.web_category %} · {{ e.web_category|web_category_label }} · {{ e.web_pattern|pattern_label }} ({{ e.web_confidence }}){% endif %}</code></td>
-<td>{{ e.username }}</td>
-<td>{{ e.source_ip }}</td><td><code>{{ e.evidence }}</code></td></tr>{% endfor %}</tbody></table></div>
+<td>{% if e.username %}<a href="{{ url_for('entity_user', key=e.username) }}">{{ e.username }}</a>{% endif %}</td>
+<td>{% if e.source_ip %}<a href="{{ url_for('entity_ip', key=e.source_ip) }}">{{ e.source_ip }}</a>{% endif %}</td><td><code>{{ e.evidence }}</code></td></tr>{% endfor %}</tbody></table></div>
 {% else %}<p class="empty">No linked events.</p>{% endif %}
+
+<h2>Case notes — append-only</h2>
+<div class="story">
+{% if notes %}<ul class="history">
+{% for n in notes %}<li>{{ n.created_at }} — {{ n.author }}: {{ n.body }}</li>{% endfor %}</ul>
+{% else %}<p class="empty">No case notes yet. Notes cannot be edited or deleted; correct a mistake with a new note.</p>{% endif %}
+{% if user.role in ('Admin','Analyst') %}
+<form method="post" action="{{ url_for('incident_note_create', incident_id=incident.id) }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Add note <textarea name="body" rows="3"></textarea></label>
+<button type="submit">Add note</button></form>
+{% endif %}
+</div>
+<h2>Linked incidents</h2>
+<div class="story">
+{% if linked %}<ul class="history">
+{% for l in linked %}<li><a href="{{ url_for('incident_detail', incident_id=l.id) }}">INC-{{ l.id }} — {{ l.title }}</a>
+<span class="tag sev-{{ l.severity }}">{{ l.severity }}</span> <span class="disp">{{ l.disposition }}</span>
+{% if l.target_name %} · {{ l.target_name }}{% endif %} · linked by {{ l.created_by }} at {{ l.linked_at }}
+{% if user.role in ('Admin','Analyst') %}<form method="post" action="{{ url_for('incident_link_delete', incident_id=incident.id, other_id=l.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Unlink</button></form>{% endif %}</li>{% endfor %}</ul>
+{% else %}<p class="empty">No linked incidents.</p>{% endif %}
+{% if link_suggestions %}<p class="muted">Same-entity suggestions in your scope:
+{% for l in link_suggestions %}<a href="{{ url_for('incident_detail', incident_id=l.id) }}">INC-{{ l.id }} — {{ l.title }}</a> ({{ l.severity }}, {{ l.disposition }}){% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+{% if user.role in ('Admin','Analyst') %}
+<form method="post" action="{{ url_for('incident_link_create', incident_id=incident.id) }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Link incident id <input name="other_id" placeholder="INC id number"></label>
+<button type="submit" class="ghost small">Link</button></form>
+{% endif %}
+</div>
+<h2>Evidence {% if evidence.snapshot %}snapshot at creation{% else %}— current evidence (no creation snapshot){% endif %}</h2>
+<div class="story">
+{% if evidence.snapshot %}<p class="muted">Captured {{ evidence.data.captured_at }} when the incident was created; later events do not change this snapshot.</p>
+{% else %}<p class="muted">This incident predates evidence snapshots, so this is its <b>current</b> linked evidence, labelled as such — not a creation-time snapshot.</p>{% endif %}
+{% if evidence.data.events %}<ul class="history">
+{% for e in evidence.data.events %}<li>Event {{ e.id }} · {{ e.event_type }} · {{ e.received_at or e.ts }}{% if e.service %} · {{ e.service }}{% endif %}{% if e.enrichment and e.enrichment.geo_country %} · country {{ e.enrichment.geo_country }}{% endif %}{% if e.evidence %} · <code>{{ e.evidence }}</code>{% endif %}</li>{% endfor %}</ul>
+{% else %}<p class="empty">No evidence events captured for this case.</p>{% endif %}
+</div>
+<h2>Case timeline — events, notes and triage</h2>
+{% if case_timeline %}<ul class="history">
+{% for item in case_timeline %}<li>{{ item.ts }} — <span class="tag">{{ item.kind }}</span>
+{% if item.kind == 'event' %}{{ item.event_type }}{% if item.service %} · {{ item.service }}{% endif %}
+{% elif item.kind == 'note' %}{{ item.author }}: {{ item.body }}
+{% else %}{{ item.author }} → {{ item.disposition }}{% if item.body %}: {{ item.body }}{% endif %}{% endif %}</li>{% endfor %}</ul>
+{% else %}<p class="empty">No case timeline entries yet.</p>{% endif %}
 <h2>Triage</h2>
 {% if user.role in ('Admin','Analyst') %}
 <form method="post" action="{{ url_for('triage', incident_id=incident.id) }}">

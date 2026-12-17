@@ -1,0 +1,14 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>Weekly digest {{ digest.week }}</h1><span class="tag">only your targets</span></div>
+<p class="muted">Your scoped weekly summary: incidents by severity, response times, top risky entities, silent sources and backup/model health. It never includes another user’s targets. Schedule: {% if cfg.digest_schedule_enabled %}on (weekday {{ cfg.digest_weekday }}, {{ cfg.digest_hour }}:00){% else %}off by default (<code>SIEM_DIGEST_SCHEDULE_ENABLED=1</code> to enable){% endif %}.<br>
+ملخصك الأسبوعي لأهدافك فقط؛ لا يشمل أهداف أي مستخدم آخر.</p>
+<pre class="mono-cell">{{ text }}</pre>
+<p class="panelnote">Your enabled channels: {{ channels }}. Sending queues the digest to your own channels only, once per week.</p>
+<span class="rowactions">
+<a href="{{ url_for('digest_pdf') }}"><button type="button" class="ghost">Download PDF</button></a>
+<form method="post" action="{{ url_for('digest_send') }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Send to my channels</button></form>
+</span>
+</section>{% endblock %}

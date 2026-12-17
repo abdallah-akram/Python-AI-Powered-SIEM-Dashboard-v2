@@ -1,25 +1,27 @@
 {% extends 'base.html' %}{% block content %}
 <section class="card reveal reveal-4">
-<h1>Targets</h1>
-<p class="muted">Registering a site creates its API key. That alone does not monitor anything: the site still needs its connector, which comes later. Only add sites you own or have written permission to monitor. There is no log-path field here, on purpose.</p>
+{% if user.role == 'Admin' %}<h1>Targets</h1>
+<p class="muted">Registering a site creates its API key. That alone does not monitor anything: the site still needs its connector, which comes later. Only add sites you own or have written permission to monitor. There is no log-path field here, on purpose. Analyst and Viewer users see only targets you assign to them on the Users page; API keys stay Admin-only.</p>
 {% if new_key %}<div class="flash">API key for {{ new_key_for }} (shown once, store it as a secret): <code>{{ new_key }}</code></div>{% endif %}
 <form method="post" action="{{ url_for('create_target') }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <label>Site name <input name="name" required></label>
 <label>Site URL <input name="url" placeholder="https://example.com"></label>
 <button type="submit">Register and create API key</button></form>
-<h2>Registered targets</h2>
+<h2>Registered targets</h2>{% else %}<h1>Your targets</h1>
+<p class="muted">These are the targets an Admin assigned to you. You see events, incidents and statistics for these targets only. API keys are managed by Admins and are never shown here.</p>
+{% endif %}
 {% if rows %}<div class="tablewrap"><table>
-<thead><tr><th>Name</th><th>URL</th><th>Key ID</th><th>Revoked</th><th>Last used</th><th>Actions</th></tr></thead>
+<thead><tr><th>Name</th><th>URL</th>{% if user.role == 'Admin' %}<th>Key ID</th>{% endif %}<th>Revoked</th><th>Last used</th>{% if user.role == 'Admin' %}<th>Actions</th>{% endif %}</tr></thead>
 <tbody>
-{% for r in rows %}<tr><td>{{ r.name }}</td><td>{{ r.url }}</td><td><code>{{ r.key_id }}</code></td>
+{% for r in rows %}<tr><td>{{ r.name }}{% if user.role == 'Admin' and r.is_selftest %} <span class="tag warn">internal self-test · synthetic</span>{% endif %}</td><td>{{ r.url }}</td>{% if user.role == 'Admin' %}<td><code>{{ r.key_id }}</code></td>{% endif %}
 <td>{{ 'yes' if r.revoked else 'no' }}</td><td>{{ r.last_used_at or 'never' }}</td>
-<td><span class="rowactions">
+{% if user.role == 'Admin' %}<td><span class="rowactions">
 <form method="post" action="{{ url_for('rotate_target', target_id=r.id) }}" class="inline">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="ghost">Rotate key</button></form>
 <form method="post" action="{{ url_for('revoke_target', target_id=r.id) }}" class="inline">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="ghost">Revoke</button></form>
-</span></td></tr>{% endfor %}
-</tbody></table></div>{% else %}<p class="empty">No targets yet.</p>{% endif %}
+</span></td>{% endif %}</tr>{% endfor %}
+</tbody></table></div>{% elif user.role == 'Admin' %}<p class="empty">No targets yet.</p>{% else %}<p class="empty">No targets are assigned to you yet, so there is no target data to show. Ask an Admin to assign a target to your account on the Users page.</p>{% endif %}
 </section>
 {% endblock %}

@@ -1,0 +1,41 @@
+{% extends 'base.html' %}{% block title %}Account security — MFA{% endblock %}{% block content %}
+<section class="card reveal reveal-3">
+<div class="panelhead"><div><h1>Account security</h1><p class="sub muted">Two-factor authentication (TOTP) for {{ user.username }}. / التحقق بخطوتين لحسابك: رمز من تطبيق المصادقة بالإضافة إلى كلمة المرور.</p></div>
+<span class="pill role"><span class="dot"></span>{{ 'MFA on' if mfa_state.enabled else 'MFA off' }}</span></div>
+{% if mfa_state.enabled %}
+<p>MFA is <b>enabled</b>{% if mfa_state.enrolled_at %} since {{ mfa_state.enrolled_at }}{% endif %}. Signing in needs your password plus a 6-digit authenticator code (or one recovery code). Sensitive actions — API-key rotate/revoke, user management, notification-channel secrets, rule promotion, asset confirmation — need a fresh code when the last proof is older than the step-up window.</p>
+<p class="muted">Recovery codes remaining: <b>{{ mfa_state.recovery_remaining }}</b> of 10. Each code works once. If this is getting low, regenerate a fresh set below (the old set stops working immediately).</p>
+<div class="grid-main">
+<section class="card">
+<h2>Regenerate recovery codes</h2>
+<p class="panelnote">Needs your password and a fresh authenticator or recovery code. The new 10 codes are shown once; every old code is invalidated.</p>
+<form method="post" action="{{ url_for('mfa_recovery_regenerate') }}" class="stackform">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Current password <input name="password" type="password" required autocomplete="current-password"></label>
+<label>Authenticator or recovery code <input name="code" required autocomplete="one-time-code" inputmode="text"></label>
+<button type="submit">Regenerate recovery codes</button></form>
+</section>
+<section class="card">
+<h2>Disable MFA</h2>
+<p class="panelnote">Needs your password and a fresh authenticator or recovery code.{% if mfa_required %} Your role requires MFA, so disabling forces you to enrol again before using the dashboard.{% endif %}</p>
+<form method="post" action="{{ url_for('mfa_disable') }}" class="stackform">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Current password <input name="password" type="password" required autocomplete="current-password"></label>
+<label>Authenticator or recovery code <input name="code" required autocomplete="one-time-code" inputmode="text"></label>
+<button type="submit">Disable MFA</button></form>
+</section>
+</div>
+{% else %}
+<p>MFA is <b>not enabled</b> for this account.{% if mfa_required %} Your role requires it (SIEM_REQUIRE_MFA={{ require_mode }}).{% else %} It is optional right now (SIEM_REQUIRE_MFA={{ require_mode }}), but strongly recommended.{% endif %}</p>
+{% if not encryption_ready %}
+<p class="error">Enrolment is unavailable: SIEM_ENCRYPTION_KEY is not set or not valid, so the MFA secret cannot be stored safely. An operator must set it (python -m siem_dashboard.cli notify-keygen) and restart. Nothing is stored meanwhile.</p>
+{% else %}
+<p class="muted">You will get a secret to add to any authenticator app, confirm with one code, then receive 10 single-use recovery codes to keep somewhere safe offline.</p>
+<form method="post" action="{{ url_for('mfa_enroll_start') }}" class="stackform">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Start MFA enrolment</button></form>
+{% endif %}
+{% endif %}
+<p class="panelnote">Lost your authenticator and recovery codes? An Admin can reset your MFA from the Users page; the operator break-glass is the local <span class="mono">mfa-reset</span> CLI command. See docs/MFA.md.</p>
+</section>
+{% endblock %}

@@ -1,0 +1,54 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>Detection rules</h1>
+<span class="tag">Admin only</span></div>
+<p class="muted"><b>Enforce</b> rules create incidents for an analyst. <b>Monitor</b> (shadow) rules only record what they would have raised — no incident, no notification — so a new rule can prove itself before it alerts. New rules start in monitor mode for {{ monitor_days }} day(s); after that an Admin may promote them here. Nothing promotes itself, and nothing is blocked automatically in either mode.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Rule</th><th>Mode</th><th>Since (UTC)</th><th>Shadow hits</th><th>Last hit</th><th>Promotion</th><th></th></tr></thead>
+<tbody>
+{% for r in rules %}<tr>
+<td>{{ r.title }}<br><small class="mono-cell">{{ r.rule_id }}</small></td>
+<td>{% if r.mode == 'monitor' %}<span class="tag warn">monitor</span>{% else %}<span class="tag">enforce</span>{% endif %}</td>
+<td class="mono-cell">{{ r.since or 'before rule modes existed' }}</td>
+<td>{{ r.hit_total }}</td>
+<td class="mono-cell">{{ r.last_hit or '—' }}</td>
+<td>{% if r.mode == 'monitor' %}eligible {{ r.eligible_at or '—' }}{% elif r.promoted_by %}by {{ r.promoted_by }} · {{ r.promoted_at }}{% else %}—{% endif %}</td>
+<td>{% if r.mode == 'monitor' %}
+<form method="post" action="{{ url_for('rule_promote', rule_id=r.rule_id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="small">Promote to enforce</button></form>
+{% else %}
+<form method="post" action="{{ url_for('rule_demote', rule_id=r.rule_id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Move to monitor</button></form>
+{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table></div>
+
+{% if quality %}
+<h2>Rule quality</h2>
+<p class="panelnote">Global statistics (Admin only; self-test data excluded). <b>TP</b> = analyst disposition CONTAINED, <b>FP</b> = FALSE_POSITIVE; open/investigating incidents are undecided and excluded from the FP rate. Suggestions are advice only — nothing auto-tunes, promotes or demotes. / إحصائيات عامة للمسؤول فقط؛ الاقتراحات نصيحة فقط.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Rule</th><th>Mode</th><th>Fires</th><th>Incidents</th><th>Shadow hits</th><th>Last fired</th><th>TP</th><th>FP</th><th>FP rate</th><th>Undecided</th><th>Suggestion</th></tr></thead>
+<tbody>
+{% for q in quality %}<tr>
+<td>{{ q.title }}<br><small class="mono-cell">{{ q.rule_id }}</small></td>
+<td>{{ q.mode }}</td><td>{{ q.fires }}</td><td>{{ q.incidents }}</td><td>{{ q.shadow_hits }}</td>
+<td class="mono-cell">{{ q.last_fired or 'never' }}</td><td>{{ q.true_positives }}</td><td>{{ q.false_positives }}</td>
+<td>{% if q.fp_rate is none %}not enough data{% else %}{{ q.fp_rate }}%{% endif %}</td><td>{{ q.undecided }}</td>
+<td>{{ q.suggestion }}</td></tr>{% endfor %}
+</tbody></table></div>
+{% endif %}
+
+<h2>Recent shadow hits</h2>
+<p class="panelnote">What monitor-mode rules would have raised. Review these before promoting a rule; they never created incidents.</p>
+{% if hits %}<div class="tablewrap"><table>
+<thead><tr><th>Last seen (UTC)</th><th>Rule</th><th>Entity</th><th>Hits</th><th>What would have been raised</th></tr></thead>
+<tbody>
+{% for h in hits %}<tr><td class="mono-cell">{{ h.last_seen }}</td>
+<td class="mono-cell">{{ h.rule_id }}</td><td>{{ h.entity or '—' }}</td>
+<td>{{ h.hit_count }}</td><td>{{ h.explanation }}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No shadow hits recorded yet. Monitor-mode rules have not matched anything.</p>{% endif %}
+</section>
+{% endblock %}

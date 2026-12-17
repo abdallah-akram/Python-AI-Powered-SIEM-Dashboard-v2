@@ -1,0 +1,37 @@
+<h2>Saved searches</h2>
+<p class="muted">A saved search always runs under your own target scope, so a shared search can never show you another target's data. Shared searches appear only when your scope overlaps the search's targets. / البحث المحفوظ يعمل دائماً داخل نطاق أهدافك، فالمشاركة لا تُظهر بيانات هدف آخر أبداً.</p>
+{% if saved_searches %}<div class="tablewrap"><table>
+<thead><tr><th>Name</th><th>Query</th><th>Owner</th><th>Shared</th><th></th></tr></thead>
+<tbody>
+{% for s in saved_searches %}<tr><td>{{ s.name }}</td>
+<td class="mono-cell">{{ s.query }}</td>
+<td>{{ s.owner_username }}{% if s.is_owner %} (you){% endif %}</td>
+<td>{% if s.shared %}<span class="tag">shared within scope</span>{% else %}private{% endif %}</td>
+<td><a class="button ghost" href="{{ url_for('saved_search_run', search_id=s.id) }}">Run</a>
+{% if s.is_owner and user.role in ('Admin','Analyst') %}
+<details><summary>Edit</summary>
+<form method="post" action="{{ url_for('saved_search_edit', search_id=s.id) }}" class="filters">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="kind" value="{{ s.kind }}">
+<label>Name <input name="name" value="{{ s.name }}" maxlength="80"></label>
+<label>Query <input name="query" value="{{ s.query }}"></label>
+<label>Share within scope <input type="checkbox" name="shared" value="yes" {% if s.shared %}checked{% endif %}></label>
+<button type="submit">Save changes</button>
+</form>
+<form method="post" action="{{ url_for('saved_search_delete', search_id=s.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" class="ghost small">Delete</button></form>
+</details>
+{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No saved searches for this view yet.</p>{% endif %}
+{% if user.role in ('Admin','Analyst') %}
+<form method="post" action="{{ url_for('saved_search_create') }}" class="filters">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="kind" value="{{ saved_kind }}">
+<label>Save current search as <input name="name" maxlength="80" placeholder="name"></label>
+<label>Query <input name="query" value="{{ current_query }}"></label>
+<label>Share within scope <input type="checkbox" name="shared" value="yes"></label>
+<button type="submit">Save search</button>
+</form>
+{% else %}<p class="muted">Viewer role can run shared searches; saving is Admin/Analyst only.</p>{% endif %}
