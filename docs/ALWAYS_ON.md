@@ -9,7 +9,9 @@
   `80/443` بس عن طريق بروكسي HTTPS (Caddy) لما الدومين يجهز.
 - `LAB_MODE=0` في أي تشغيل حقيقي. وضع المختبر للعرض الجامعي بس.
 - الأسرار في ملف `.env` على الجهاز نفسه، مش في Git ومش في الشات.
-  انسخ `.env.example` إلى `.env` واملأ `SIEM_SECRET_KEY` بقيمة عشوائية:
+  اعمل ملف `.env` بنفسك على الجهاز (مفيش ملف مثال في الريبو)
+  وحط `SIEM_SECRET_KEY` بقيمة عشوائية، و`SIEM_DOMAIN` لما الدومين
+  يجهز، و`SIEM_COOKIE_SECURE=1` مع HTTPS بس:
 
   ```bash
   python -c "import secrets; print(secrets.token_hex(32))"
@@ -25,14 +27,14 @@
 
 ## الطريقة أ — الموصى بها: سيرفر صغير + Docker
 
-تنفع على VPS صغير أو AWS EC2. الداشبورد بيشتغل بـ gunicorn (خادم
+تنفع على VPS صغير أو خادم سحابي. الداشبورد بيشتغل بـ gunicorn (خادم
 إنتاج حقيقي، مش خادم Flask التجريبي) ويرجع لوحده بعد أي إعادة تشغيل.
 
 ```bash
 # على السيرفر، مرة واحدة:
-git clone <رابط الريبو البرايفت> siem-dashboard
+git clone <رابط الريبو> siem-dashboard
 cd siem-dashboard
-cp .env.example .env        # وعدّل SIEM_SECRET_KEY
+# اعمل .env بنفسك: SIEM_SECRET_KEY عشوائي (وSIEM_DOMAIN لما يجهز)
 docker compose up -d --build
 docker compose ps           # الحالة
 curl http://127.0.0.1:5000/health
@@ -40,13 +42,16 @@ docker compose logs -f dashboard
 ```
 
 - قاعدة البيانات والنسخ الاحتياطي والنموذج عايشين في volume اسمه
-  `siem-data`، فبيفضلوا موجودين بعد تحديث الصورة.
+  `siem-data` مربوط على `/data`، فبيفضلوا موجودين بعد تحديث الصورة.
+  التفاصيل وخطوات منصات الاستضافة: `docs/PERSISTENCE_AR.md`.
 - تحديث: `git pull && docker compose up -d --build`
-- إيقاف: `docker compose down` (البيانات بتفضل في الـ volume)
-- نسخ احتياطي:
+- إيقاف: `docker compose down` (البيانات بتفضل في الـ volume).
+  **ما تستخدمش `docker compose down -v`** — دي بتمسح الـ volume
+  والبيانات معاه.
+- نسخ احتياطي (بيروح لـ `/data/backups/` باسم فيه التاريخ):
 
   ```bash
-  docker compose exec dashboard python -m siem_dashboard.cli backup --to /data/backups/siem.db
+  docker compose exec dashboard python -m siem_dashboard.cli backup
   ```
 
 ### HTTPS بالدومين (اختياري، لما الدومين يجهز)
@@ -74,7 +79,7 @@ Task Scheduler. الخادم هنا waitress لأن gunicorn مش بيشتغل �
 cd <مجلد المشروع>
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-copy .env.example .env      # وعدّل SIEM_SECRET_KEY وخلي LAB_MODE=0
+# اعمل .env بنفسك: SIEM_SECRET_KEY عشوائي وخلي LAB_MODE=0
 powershell -ExecutionPolicy Bypass -File deploy\windows\install-task.ps1
 ```
 
@@ -113,7 +118,7 @@ journalctl -u siem-dashboard -f
 | تحديث؟ | `git pull && docker compose up -d --build` |
 | نسخ احتياطي؟ | أمر `backup` اللي فوق، وانسخ الملف بره السيرفر دورياً |
 
-## لسه قرار صاحب الشغل
+## قرارات تشغيل لسه مفتوحة
 
-مكان الاستضافة (VPS ولا EC2)، والدومين، ومين يدير السيرفر. الحزمة دي
+مكان الاستضافة (VPS ولا سحابة)، والدومين، ومين يدير السيرفر. الحزمة دي
 جاهزة للتشغيل، بس مفيش حاجة اتنشرت ولا اتصرف عليها لحد ما يتأكد القرار.

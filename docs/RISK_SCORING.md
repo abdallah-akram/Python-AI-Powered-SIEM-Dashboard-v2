@@ -1,0 +1,139 @@
+# Entity risk scoring (Risk-Based Alerting, RBA-lite)
+
+Many small warning signs for one user, IP or service can mean a slow
+attack that no single rule would catch on its own. Phase 5 adds
+**Risk-Based Alerting (RBA)**: every detection adds risk points to
+its entities, points decay over time, and crossing a threshold
+opens one **risk incident** per entity that lists exactly which
+signals produced the number. Nothing is ever blocked automatically;
+the score informs, the analyst decides.
+
+Arabic version: [RISK_SCORING_AR.md](RISK_SCORING_AR.md).
+
+## How points are awarded
+
+Every incident/hit passes through the single detection choke point
+(`detection._upsert_incident`), so all current and future rules
+contribute without per-rule plumbing:
+
+- **Enforce-mode incidents** write real points (`shadow=0`).
+- **Monitor-mode shadow hits** write shadow points (`shadow=1`).
+  They are shown separately (leaderboard + contributors) for tuning
+  and **never** count toward the alerting score or open incidents.
+
+Entities per detection: **user** (from `username`), **ip** (from
+`source_ip`) and **service** (from the generic `service` field;
+empty values skipped). Points:
+
+```
+points = round(risk_score × rule_weight × severity_multiplier
+               × entity_factor × criticality_multiplier)
+```
+
+Defaults (`rules/risk_weights.json`, versioned in the repo):
+`default_weight` 0.4; severity multipliers low 0.5 / medium 0.75 /
+high 1.0 / critical 1.25; entity factors user 1.0 / ip 1.0 /
+service 0.25 (one service aggregates many actors, so it earns a
+reduced share); per-rule overrides for the honeytoken rule (0.8 — nearly crosses alone; any second signal tips it),
+the login-to-data story (1.25), `ai_anomaly` (0.75) and
+`statistical_baseline` (0.5). One high incident (risk ~80) is worth
+~32 user/IP points, so a single incident never crosses the default
+threshold alone — accumulation does. A rule weight of `0` disables
+that rule's points. The criticality multiplier is a hook for the
+future assets feature: it is 1.0 until an assets table exists.
+
+No double-counting one story:
+
+- Incident **creation** awards full points.
+- A plain dedup **repeat** awards nothing.
+- A **severity escalation** awards only the delta over the
+  incident's previous severity/risk state (minimum 1 point).
+- A monitor hit awards full shadow points on first hit; repeats
+  award a quarter of the base each, capped at twice the base per
+  story.
+- Risk incidents themselves never award points (no feedback loop).
+
+## Score, decay and thresholds
+
+An entity's score is the **exponentially decayed sum** of its
+enforce points over a rolling window: points halve every
+`SIEM_RISK_HALF_LIFE_HOURS` (default 12) and age out after
+`SIEM_RISK_WINDOW_DAYS` (default 7).
+
+A `risk_threshold` incident opens when either:
+
+- decayed score ≥ `SIEM_RISK_THRESHOLD` (default **100**), or
+- one **user/IP** entity shows ≥ `SIEM_RISK_TECHNIQUES_24H`
+  (default **3**, `0` disables) distinct MITRE techniques in 24
+  hours. Only each detection's primary technique counts, so one
+  multi-technique story cannot trigger this by itself; diversity
+  means several different detections. Services alert on score only
+  (varied techniques across many actors are expected there).
+
+There is **one open risk incident per entity + target**: further
+crossings update it (severity never downgrades; `risk_score` keeps
+the peak clamped to 100, while the reasons show the current decayed
+score). After an analyst closes it (**CONTAINED** or
+**FALSE_POSITIVE**), a later crossing opens a fresh incident.
+Creation and severity escalation notify through the Phase 3 outbox
+like any incident; messages carry no usernames or IPs. Severity:
+critical at ≥ 1.5× threshold, high at ≥ threshold (or ≥
+techniques-threshold + 2 techniques), otherwise medium
+(technique-diversity trigger only). Existing high-severity direct
+incidents are unchanged.
+
+## Seeing why
+
+- **Overview → Top risky entities**: leaderboard per target +
+  entity with decayed score, shadow score labelled separately,
+  technique count and over-threshold flag. Scoped to the signed-in
+  user's assigned targets like every aggregate; no assignment means
+  an honest empty state.
+- **Risk incident detail → Why this score**: every contributor
+  (signal, points, decayed value now, when, MITRE, link to the
+  incident that awarded it) plus the shadow signals that were not
+  counted.
+- API for later entity pages: `risk.entity_risk(conn, scope,
+  entity_type, entity_key)` returns score, shadow score, 24h
+  techniques and contributor lists inside the caller's scope.
+
+## Configuration
+
+| Variable | Meaning |
+|---|---|
+| `SIEM_RISK_THRESHOLD` | Decayed-score threshold for a risk incident. Default `100`. |
+| `SIEM_RISK_TECHNIQUES_24H` | Distinct MITRE techniques in 24h (user/IP) that open a risk incident. Default `3`; `0` disables. |
+| `SIEM_RISK_HALF_LIFE_HOURS` | Points half-life. Default `12`. |
+| `SIEM_RISK_WINDOW_DAYS` | Rolling scoring window. Default `7`. |
+| `SIEM_RISK_WEIGHTS_PATH` | Weights JSON path. Default `rules/risk_weights.json` in the repo (shipped in the Docker image). |
+
+Invalid values fall back to the defaults. A missing or invalid
+weights file logs a warning and uses the documented defaults —
+ingest never crashes because of tuning config. Weights are cached
+by file mtime/size, so an edit applies on the next detection
+without a restart.
+
+## Storage and retention
+
+Points live in the additive `risk_events` table (target, entity
+type/key, rule, points, primary MITRE technique, timestamp,
+incident link or NULL for shadow, bilingual explanation JSON,
+shadow flag, story dedup key). The retention purge deletes expired
+points with the incidents they reference. Explanations carry the
+signal title and the arithmetic inputs (weights/multipliers) so an
+analyst can audit exactly how a number was produced; no secrets are
+stored.
+
+## Honest limitations
+
+- Points are only as good as the detections behind them: a
+  connector that sends login outcomes only produces login-shaped
+  risk. Absence of points is not proof of safety.
+- User/IP identity is whatever the connector reports; shared IPs
+  (NAT, VPN exits) aggregate many people into one IP entity.
+- The score is a triage ranking, not a probability of compromise.
+  Tune weights/thresholds against your own shadow data before
+  trusting the defaults.
+- Risk incidents are not demotable to monitor mode: they aggregate
+  already-enforced detections. Tune them via the threshold/weights
+  instead.

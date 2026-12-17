@@ -77,7 +77,7 @@ with an honest limit · **Missing** = not present.
 
 | Requirement | Status | Evidence |
 |---|---|---|
-| Existing tests green + new coverage | Done | Full suite: see README test count; `tests/test_part1.py` adds anomaly/tamper, guardrails/injection, SSE auth, events search, lab retrain/evaluate, PDF + role gate, append-only audit, lag/skew, retention, backup/restore |
+| Existing tests green + new coverage | Done | Full suite: see README test count (342 after Phase 10); `tests/test_part1.py` adds anomaly/tamper, guardrails/injection, SSE auth, events search, lab retrain/evaluate, PDF + role gate, append-only audit, lag/skew, retention, backup/restore |
 | README + Part B deferred section | Done | README updated; Part B section retained |
 | Arabic guide update | Partial | The Arabic project guide is **not in this repo** (it lives with the original project), so it could not be updated here. This file is the Part 1 record to fold into it |
 | No production claim beyond tested | Done | This document; Flask dev server, synchronous ingest, SQLite, and no load test remain explicit limits |
@@ -96,3 +96,28 @@ with an honest limit · **Missing** = not present.
 - No user-management UI (CLI/env only), no MTTR (no closed-at timestamp),
   auto-refresh updates headline numbers; charts refresh on reload.
 - Deployment (WSGI, HTTPS, firewall, hosting) is Part B, deferred.
+
+## v3 Phases 1-10 — status update
+
+The Part 1 gaps listed below were closed by the v3 build; this
+section supersedes the "Remaining honest gaps" where they
+conflict. Evidence: `docs/PLAN_V3.md` progress log per phase,
+`docs/DECISIONS.md`, `docs/SECURITY_REVIEW_V3.md`, full test
+suite (342 tests).
+
+| Capability | Status | Evidence |
+|---|---|---|
+| Production AI/statistical training + monitor-mode rules | Done | Phase 1; training guardrails, shadow hits, Admin promotion |
+| Per-user target scoping | Done | Phase 2; `scope.py`, route-policy registry test, `docs/SCOPING_AR.md` |
+| Notifications + escalation + outbox | Done | Phase 3; encrypted secrets, SSRF guard, ack-SLA |
+| Geo/ASN enrichment, impossible travel, reputation | Done (opt-in external) | Phase 4; local-first fail-open, budget-capped provider |
+| Entity risk scoring (RBA-lite) | Done | Phase 5; decayed points, shadow points, leaderboard |
+| Entity pages, pivoting, saved searches, query syntax | Done | Phase 6; no existence oracle, allowlisted syntax |
+| Cases/SLA/assets/silence | Done | Phase 7; append-only notes, breach notify, maintenance |
+| TOTP MFA + step-up | Done | Phase 8; recovery codes, replay guard, break-glass CLI |
+| Scheduled backups/verify/status/retention/shutdown | Done | Phase 9; rotation, encryption, off-box fake-transport tested |
+| Cost-abuse, self-test, rule quality, audit chain, honeytokens, digest | Done | Phase 10; `docs/DIFFERENTIATORS.md` |
+| Chat ack button (10g) | Missing by design | Skipped: would move triage outside session/MFA/CSRF (DECISIONS #47) |
+| Sigma engine / external LLM / automatic blocking | Missing by design | Not claimed; deterministic rules + local model only |
+| Multi-node / async queue | Partial | Synchronous ingest + SQLite, one instance per database (documented limit) |
+| Real external service verification | Partial | Fake transports/fixtures only in this build; operator manual test per service still required |
