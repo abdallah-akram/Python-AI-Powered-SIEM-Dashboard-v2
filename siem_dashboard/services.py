@@ -1,17 +1,17 @@
 """Part B service adapters: normalize -> detect, SIEM-side only.
 
-Confirmed production stack (owner voice notes, 2026-12-16): Next.js
-frontend, Hasura GraphQL + PostgreSQL, Studio product, AWS S3, Paymob
-payment gateway, ElevenLabs TTS, RunPod GPU STT server. Nothing here
+Adapters for common production service types: web frontend,
+GraphQL API, database, object storage, payment gateway,
+text-to-speech API and speech-to-text GPU service. Nothing here
 connects to production: adapters accept log-shaped events through the
-existing signed ingest contract and run on synthetic fixtures until the
-owner enables each source (see docs/PARTB_INTEGRATION.md).
+existing signed ingest contract and run on synthetic fixtures until an
+operator enables each source (see docs/PARTB_INTEGRATION.md).
 
 Safety rules enforced here, before storage:
 - GraphQL variables, raw queries, API keys, card data/PAN and webhook
   secrets are never stored. Only operation name/type, fingerprints,
   hashes, buckets and verdicts survive normalization.
-- Paymob HMAC verification happens in their backend/connector with the
+- Payment-gateway HMAC verification happens in the payment backend/connector with the
   secret in env/secret manager; the SIEM receives only the verdict.
 - Identifiers (transaction ids, object keys, job ids) are hashed.
 """
@@ -20,19 +20,19 @@ import re
 
 # key -> (display name, simple explanation, priority note)
 SERVICES = {
-    'nextjs': ('Next.js frontend',
-               'pages, logins and API calls from the Studio web app'),
-    'hasura': ('Hasura GraphQL',
+    'frontend': ('Web frontend',
+               'pages, logins and API calls from the web app'),
+    'graphql': ('GraphQL API',
                'GraphQL operations, permissions and admin actions'),
-    'postgresql': ('PostgreSQL',
+    'database': ('Database',
                    'database logins, roles, schema changes and exports'),
-    's3': ('AWS S3',
+    'storage': ('Object storage',
            'file reads, writes, deletes and bucket policy changes'),
-    'paymob': ('Paymob payments',
+    'payment': ('Payment gateway',
                'payment webhooks, failures, refunds and voids'),
-    'elevenlabs': ('ElevenLabs TTS',
+    'tts': ('Text-to-speech API',
                    'text-to-speech API errors, quota and usage cost'),
-    'runpod': ('RunPod GPU STT',
+    'stt': ('Speech-to-text GPU',
                'speech-to-text GPU health, queue, jobs and cost'),
 }
 SERVICE_KEYS = tuple(SERVICES)
@@ -40,17 +40,17 @@ SERVICE_KEYS = tuple(SERVICES)
 # Event types per service. Existing Part A types keep working; a sender
 # may also set "service" explicitly on generic http/login/db events.
 SERVICE_EVENT_TYPES = {
-    'nextjs': {'nextjs_error', 'nextjs_auth_failed'},
-    'hasura': {'hasura_operation', 'hasura_auth_failed',
-               'hasura_permission_denied', 'hasura_introspection',
-               'hasura_admin_event', 'hasura_error'},
-    'postgresql': {'db_connection_failed', 'db_long_query',
+    'frontend': {'frontend_error', 'frontend_auth_failed'},
+    'graphql': {'graphql_operation', 'graphql_auth_failed',
+               'graphql_permission_denied', 'graphql_introspection',
+               'graphql_admin_event', 'graphql_error'},
+    'database': {'db_connection_failed', 'db_long_query',
                    'db_lock_wait', 'db_replication_lag'},
-    's3': {'s3_object_access', 's3_policy_change', 's3_access_denied'},
-    'paymob': {'paymob_webhook', 'paymob_payment', 'paymob_refund',
-               'paymob_void'},
-    'elevenlabs': {'elevenlabs_api', 'elevenlabs_usage'},
-    'runpod': {'runpod_health', 'runpod_job', 'runpod_auth_failed'},
+    'storage': {'storage_object_access', 'storage_policy_change', 'storage_access_denied'},
+    'payment': {'payment_webhook', 'payment_transaction', 'payment_refund',
+               'payment_void'},
+    'tts': {'tts_api', 'tts_usage'},
+    'stt': {'stt_health', 'stt_job', 'stt_auth_failed'},
 }
 ALL_SERVICE_EVENT_TYPES = set().union(*SERVICE_EVENT_TYPES.values())
 
@@ -59,10 +59,10 @@ _INFERRED = {}
 for _t in ('db_login_failed', 'db_grant', 'db_revoke', 'db_drop',
            'db_alter', 'db_bulk_export', 'db_query',
            'db_injection_pattern', 'honeytoken_access'):
-    _INFERRED[_t] = 'postgresql'
+    _INFERRED[_t] = 'database'
 for _t in ('http_request', 'page_view', 'login_success', 'login_failed',
            'privilege_change', 'data_export'):
-    _INFERRED[_t] = 'nextjs'
+    _INFERRED[_t] = 'frontend'
 
 _SAFE_NAME = re.compile(r'[^A-Za-z0-9_.\- ]')
 _OPERATION_TYPES = {'query', 'mutation', 'subscription'}
@@ -72,6 +72,20 @@ _METRIC_NAMES = {
     'cost_usd', 'gpu_util_pct', 'gpu_temp_c', 'gpu_memory_pct',
     'queue_depth', 'cost_per_hour_usd', 'bytes_out', 'duration_ms',
 }
+# v3 Phase 10 cost-abuse usage: optional, additive, numbers/kind
+# only — never user content (no text/audio/prompt ever rides here).
+USAGE_UNIT_KINDS = {'chars', 'audio_seconds', 'gpu_seconds',
+                    'requests'}
+_USAGE_MAX = 1e12
+
+
+def _usage_number(value):
+    number = _number(value)
+    if number is None or number < 0:
+        return None
+    return min(number, _USAGE_MAX)
+
+
 # Fields that must never be stored even if a sender includes them.
 _DROPPED_FIELDS = (
     'variables', 'query', 'graphql_query', 'admin_secret', 'api_key',
@@ -163,6 +177,19 @@ def normalize_service(payload):
         amount = metric_value
     fingerprint_src = payload.get('operation_fingerprint') \
         or payload.get('query_fingerprint') or ''
+    # Phase 10 usage fields (optional; invalid/negative values are
+    # dropped to NULL, never a rejection — ingest stays backward
+    # compatible). cost_estimate is the sender's own estimate in
+    # its billing currency unit; the dashboard never prices usage
+    # itself and never stores the content that was billed.
+    usage_units = _usage_number(payload.get('usage_units'))
+    usage_unit_kind = str(
+        payload.get('usage_unit_kind', '')).lower().strip()
+    if usage_unit_kind not in USAGE_UNIT_KINDS:
+        usage_unit_kind = ''
+    if usage_units is None:
+        usage_unit_kind = ''
+    cost_estimate = _usage_number(payload.get('cost_estimate'))
     return {
         'service': service,
         'service_operation': operation,
@@ -174,4 +201,7 @@ def normalize_service(payload):
         'amount_bucket': amount_bucket(amount),
         'operation_fingerprint': _hash(fingerprint_src)
         if fingerprint_src else '',
+        'usage_units': usage_units,
+        'usage_unit_kind': usage_unit_kind,
+        'cost_estimate': cost_estimate,
     }

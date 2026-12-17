@@ -1,14 +1,16 @@
 """Python AI-Powered SIEM — Dashboard v2 (fresh implementation).
 
-Part A dashboard + Part B SIEM-side service adapters for the confirmed
-stack (Next.js, Hasura/PostgreSQL, S3, Paymob, ElevenLabs, RunPod).
-Adapters run on synthetic fixtures only; nothing connects to production
-until the owner enables each source. No automatic blocking, ever.
+Part A dashboard + Part B SIEM-side service adapters for common
+production service types (web frontend, GraphQL API, database, object
+storage, payment gateway, text-to-speech, speech-to-text). Adapters run
+on synthetic fixtures only; nothing connects to production until an
+operator enables each source. No automatic blocking, ever.
 """
 import csv
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import os
 import re
@@ -22,12 +24,13 @@ from flask import (Flask, Response, abort, flash, g, redirect,
                    render_template, request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import (ai_anomaly, anomaly, db as dbmod, detection,
-               llm_guardrails, services,
-               webdetect)
+from . import (ai_anomaly, anomaly, cases, db as dbmod, detection,
+               enrich, entities, llm_guardrails, mfa, notify, ops,
+               phase10, risk, scheduler, scope as scopemod,
+               services, training, webdetect)
 from .detection import evaluate_event
 from .redactor import redact_mapping, redact_text
-from .report import incidents_pdf
+from .report import case_pdf, incidents_pdf, text_pdf
 
 ROLES = ('Admin', 'Analyst', 'Viewer')
 USERNAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$')
@@ -61,7 +64,8 @@ FIELD_LIMITS = {'event_id': 128, 'event_type': 64, 'username': 128,
                 'user_agent': 512, 'referer': 512, 'referer_host': 128,
                 'service': 32, 'operation_name': 128, 'operation': 128,
                 'action': 128, 'operation_type': 16, 'bucket': 128,
-                'resource_name': 128, 'metric_name': 64}
+                'resource_name': 128, 'metric_name': 64, 'source_ip': 64,
+                'usage_unit_kind': 32, 'honeytoken_key': 256}
 EVENT_TYPES = {
     'http_request', 'page_view', 'login_success', 'login_failed',
     'privilege_change', 'data_export', 'connector_heartbeat',
@@ -227,10 +231,16 @@ def _spark(values, width=96, height=30):
 
 
 def create_app(config=None):
+    config = config or {}
+    # One persistent data directory holds the database, models and
+    # backups; a single volume mount there survives redeploys.
+    # Explicit config wins, then SIEM_DB_PATH, then SIEM_DATA_DIR.
+    data_dir, db_path = dbmod.resolve_paths(config)
     app = Flask(__name__)
     app.config.update(
         SECRET_KEY=os.environ.get('SIEM_SECRET_KEY') or secrets.token_hex(32),
-        DB_PATH=os.environ.get('SIEM_DB_PATH', 'siem_dashboard.db'),
+        DATA_DIR=data_dir,
+        DB_PATH=db_path,
         LAB_MODE=_env_bool('LAB_MODE', False),
         COOKIE_SECURE=_env_bool('SIEM_COOKIE_SECURE', False),
         TRUSTED_PROXIES={p.strip() for p in
@@ -239,11 +249,76 @@ def create_app(config=None):
         INGEST_RATE_PER_MIN=int(os.environ.get('SIEM_INGEST_RATE_PER_MIN', '1000')),
         LOGIN_MAX_ATTEMPTS=int(os.environ.get('SIEM_LOGIN_MAX_ATTEMPTS', '5')),
         SETUP_MAX_ATTEMPTS=int(os.environ.get('SIEM_SETUP_MAX_ATTEMPTS', '5')),
-        MODEL_PATH=os.environ.get('SIEM_MODEL_PATH',
-                                  'models/stat_baseline.json'),
+        MODEL_PATH=os.environ.get(
+            'SIEM_MODEL_PATH',
+            os.path.join(data_dir, 'models', 'stat_baseline.json')),
         AI_MODEL_PATH=os.environ.get(
-            'SIEM_AI_MODEL_PATH', 'models/ai_isolation_forest.json'),
+            'SIEM_AI_MODEL_PATH',
+            os.path.join(data_dir, 'models', 'ai_isolation_forest.json')),
         RETENTION_DAYS=int(os.environ.get('SIEM_RETENTION_DAYS', '0')),
+        # Production training guardrails + monitor-mode period
+        # (v3 Phase 1; see training.py / detection.py).
+        TRAIN_MIN_EVENTS=training.min_events(),
+        TRAIN_MIN_SPAN_DAYS=training.min_span_days(),
+        RULE_MONITOR_DAYS=detection.monitor_days(),
+        # Notifications (v3 Phase 3; see notify.py). The encryption
+        # key is required only when channels are used; the worker
+        # thread runs unless TESTING or SIEM_NOTIFY_WORKER=0.
+        SIEM_ENCRYPTION_KEY=os.environ.get('SIEM_ENCRYPTION_KEY', ''),
+        SIEM_PUBLIC_URL=os.environ.get('SIEM_PUBLIC_URL', ''),
+        SIEM_DOMAIN=os.environ.get('SIEM_DOMAIN', ''),
+        NOTIFY_WORKER=_env_bool('SIEM_NOTIFY_WORKER', True),
+        # Geo/ASN enrichment + reputation (v3 Phase 4; see
+        # enrich.py). Safe defaults: local files under the data
+        # directory, country precision, external reputation OFF.
+        SIEM_GEOIP_CITY_DB=os.environ.get('SIEM_GEOIP_CITY_DB', ''),
+        SIEM_GEOIP_ASN_DB=os.environ.get('SIEM_GEOIP_ASN_DB', ''),
+        SIEM_GEO_PRECISION=os.environ.get('SIEM_GEO_PRECISION',
+                                          'country'),
+        SIEM_GEOIP_MAX_AGE_DAYS=os.environ.get(
+            'SIEM_GEOIP_MAX_AGE_DAYS', ''),
+        SIEM_REPUTATION_EXTERNAL=os.environ.get(
+            'SIEM_REPUTATION_EXTERNAL', '0'),
+        SIEM_ABUSEIPDB_KEY=os.environ.get('SIEM_ABUSEIPDB_KEY', ''),
+        SIEM_REPUTATION_DAILY_BUDGET=os.environ.get(
+            'SIEM_REPUTATION_DAILY_BUDGET', ''),
+        SIEM_REPUTATION_LIST_URLS=os.environ.get(
+            'SIEM_REPUTATION_LIST_URLS', ''),
+        # Entity risk scoring (v3 Phase 5; see risk.py). Safe
+        # defaults live in risk.resolve_config; empty = default.
+        SIEM_RISK_THRESHOLD=os.environ.get('SIEM_RISK_THRESHOLD', ''),
+        SIEM_RISK_TECHNIQUES_24H=os.environ.get(
+            'SIEM_RISK_TECHNIQUES_24H', ''),
+        SIEM_RISK_HALF_LIFE_HOURS=os.environ.get(
+            'SIEM_RISK_HALF_LIFE_HOURS', ''),
+        SIEM_RISK_WINDOW_DAYS=os.environ.get(
+            'SIEM_RISK_WINDOW_DAYS', ''),
+        SIEM_RISK_WEIGHTS_PATH=os.environ.get(
+            'SIEM_RISK_WEIGHTS_PATH', ''),
+        # Entity pages / saved searches (v3 Phase 6; see
+        # entities.py). Safe defaults live in
+        # entities.resolve_config; empty = default.
+        SIEM_ENTITY_TIMELINE_PAGE_SIZE=os.environ.get(
+            'SIEM_ENTITY_TIMELINE_PAGE_SIZE', ''),
+        SIEM_ENTITY_PEER_LIMIT=os.environ.get(
+            'SIEM_ENTITY_PEER_LIMIT', ''),
+        SIEM_SAVED_SEARCH_MAX_PER_USER=os.environ.get(
+            'SIEM_SAVED_SEARCH_MAX_PER_USER', ''),
+        # Cases/SLA/assets/silence (v3 Phase 7; see cases.py).
+        # Safe defaults live in cases.resolve_config.
+        **{key: os.environ.get(key, '')
+           for key in cases.CONFIG_KEYS},
+        # TOTP MFA + step-up (v3 Phase 8; see mfa.py). Default
+        # SIEM_REQUIRE_MFA=off: login is unchanged until an
+        # operator explicitly requires MFA for a role class.
+        **{key: os.environ.get(key, '')
+           for key in mfa.CONFIG_KEYS},
+        # Operational hardening (v3 Phase 9; see ops.py /
+        # scheduler.py). Scheduled backups default on; off-box
+        # upload and backup encryption are opt-in via env.
+        **{key: os.environ.get(key, '')
+           for key in ops.CONFIG_KEYS
+           if key.startswith('SIEM_')},
         MAX_CONTENT_LENGTH=MAX_BODY,
         PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
         SESSION_COOKIE_HTTPONLY=True,
@@ -252,11 +327,91 @@ def create_app(config=None):
     if config:
         app.config.update(config)
     app.config['SESSION_COOKIE_SECURE'] = app.config['COOKIE_SECURE']
-    if not os.environ.get('SIEM_SECRET_KEY') and not (config or {}).get('SECRET_KEY'):
+    if not os.environ.get('SIEM_SECRET_KEY') and not config.get('SECRET_KEY'):
         app.logger.warning('SIEM_SECRET_KEY not set: using an ephemeral key; '
                            'sessions will not survive restart.')
+    # Fail loudly here if the data directory cannot be written,
+    # instead of silently starting with an empty database.
+    dbmod.ensure_writable_dir(app.config['DATA_DIR'])
     dbmod.init_db(app.config['DB_PATH'])
+    # Seed monitor rows for monitor-default rules so their shadow
+    # period starts at deployment, not at first hit.
+    _seed = dbmod.connect(app.config['DB_PATH'])
+    try:
+        detection.ensure_rule_modes(_seed)
+        _seed.commit()
+    finally:
+        _seed.close()
+    app.logger.warning(
+        'SIEM database: %s (data dir: %s). Attach a persistent '
+        'volume to the data dir or redeploys will wipe it.',
+        app.config['DB_PATH'], app.config['DATA_DIR'])
     _bootstrap_admin(app)
+    _mfa_boot = mfa.resolve_config(
+        {key: app.config.get(key) for key in mfa.CONFIG_KEYS})
+    if not _mfa_boot['require_valid']:
+        app.logger.warning(
+            'SIEM_REQUIRE_MFA=%r is not one of off/admin/'
+            'admin_analyst/all; treating it as off so nobody is '
+            'locked out by a typo.', _mfa_boot['require_raw'])
+    if _mfa_boot['require'] != 'off' and not \
+            notify.encryption_configured(
+                {'encryption_key':
+                 app.config.get('SIEM_ENCRYPTION_KEY', '')}):
+        app.logger.warning(
+            'SIEM_REQUIRE_MFA=%s but SIEM_ENCRYPTION_KEY is not '
+            'set/valid: required users cannot enrol until it is. '
+            'Set it (cli notify-keygen) before requiring MFA.',
+            _mfa_boot['require'])
+    # Notification config for enqueue calls inside detection, plus
+    # the single lease-guarded delivery worker. Tests never start
+    # the worker implicitly (TESTING), so delivery in tests happens
+    # only through explicit process_outbox_once()/test-send calls.
+    notify.set_runtime_config(
+        {key: app.config.get(key) for key in notify.CONFIG_KEYS})
+    enrich.set_runtime_config(
+        {key: app.config.get(key) for key in enrich.CONFIG_KEYS})
+    risk.set_runtime_config(
+        {key: app.config.get(key) for key in risk.CONFIG_KEYS})
+    entities.set_runtime_config(
+        {key: app.config.get(key) for key in entities.CONFIG_KEYS})
+    cases.set_runtime_config(
+        {key: app.config.get(key) for key in cases.CONFIG_KEYS})
+    # Stale geo database: ops notification (deduped), fail-open.
+    try:
+        _geo = dbmod.connect(app.config['DB_PATH'])
+        try:
+            enrich.check_geoip_age(_geo)
+            _geo.commit()
+        finally:
+            _geo.close()
+    except Exception:
+        pass
+    app.extensions['notify_worker'] = None
+    if app.config.get('NOTIFY_WORKER', True) \
+            and not app.config.get('TESTING'):
+        app.extensions['notify_worker'] = notify.start_worker(
+            app.config['DB_PATH'],
+            notify.resolve_config(
+                {key: app.config.get(key)
+                 for key in notify.CONFIG_KEYS}))
+    # Ops scheduler (Phase 9): daily backup/retention/checks under
+    # its own lease. Never implicit in tests; explicit run_once()
+    # calls are the test/CLI path. SIGTERM graceful shutdown is
+    # installed only in this serving path (not TESTING, main
+    # thread only — see scheduler.install_signal_handlers).
+    _ops_cfg = ops.resolve_config(
+        {key: app.config.get(key) for key in ops.CONFIG_KEYS})
+    app.extensions['ops_cfg'] = _ops_cfg
+    app.extensions['ops_scheduler'] = None
+    if _ops_cfg['scheduler_enabled'] \
+            and not app.config.get('TESTING'):
+        app.extensions['ops_scheduler'] = \
+            scheduler.start_scheduler(app.config['DB_PATH'],
+                                      _ops_cfg)
+    if not app.config.get('TESTING'):
+        scheduler.install_signal_handlers(app.config['DB_PATH'],
+                                          _ops_cfg)
 
     login_attempts = defaultdict(deque)   # (ip, username) -> timestamps
     setup_attempts = defaultdict(deque)   # ip -> timestamps
@@ -289,6 +444,16 @@ def create_app(config=None):
         if 'csrf' not in session:
             session['csrf'] = secrets.token_hex(16)
 
+    @app.before_request
+    def _shutdown_gate():
+        # Graceful shutdown (Phase 9): once SIGTERM starts the
+        # drain, stop accepting new work; /health stays up so the
+        # platform can see the degraded state until exit.
+        if ops.is_shutting_down() and request.path != '/health':
+            if request.path.startswith('/api/'):
+                return {'error': 'shutting down'}, 503
+            return 'Shutting down; retry shortly.', 503
+
     @app.after_request
     def _headers(resp):
         resp.headers.setdefault(
@@ -307,7 +472,18 @@ def create_app(config=None):
 
     @app.context_processor
     def _ctx():
+        # Explicit empty state for non-Admins with no assigned
+        # target: pages say so instead of looking broken/empty.
+        no_targets = (g.user is not None
+                      and not scopemod.is_admin(g.user)
+                      and not scopemod.visible_target_ids(conn(), g.user))
+        try:
+            geo_attribution = enrich.attribution()
+        except Exception:
+            geo_attribution = ''
         return {'user': g.user, 'lab_mode': app.config['LAB_MODE'],
+                'geo_attribution': geo_attribution,
+                'no_targets_assigned': no_targets,
                 'csrf_token': session.get('csrf', ''),
                 'category_options': [(code, category_label(code))
                                      for code in CATEGORY_FILTER_CODES],
@@ -319,11 +495,43 @@ def create_app(config=None):
         @wraps(view)
         def wrapped(*a, **kw):
             if g.user is None:
+                # A pending-MFA session (password proven, second
+                # factor not) reaches ONLY the MFA pages + logout,
+                # never an authenticated route.
+                pending = _pending_user()
+                if pending is not None:
+                    if request.path.startswith('/api/'):
+                        return {'error': 'authentication required'}, 401
+                    return redirect(url_for(
+                        'mfa_enroll_page'
+                        if pending[1] == 'enroll'
+                        else 'mfa_challenge'))
                 if request.path.startswith('/api/'):
                     return {'error': 'authentication required'}, 401
                 if _user_count() == 0:
                     return redirect(url_for('setup'))
                 return redirect(url_for('login', next=request.path))
+            # Full session, but MFA state moved since login (user
+            # enrolled in another browser, or the operator turned
+            # SIEM_REQUIRE_MFA on): convert to a pending session
+            # instead of letting the old session bypass MFA.
+            cfg = _mfa_cfg()
+            state = mfa.get_state(conn(), g.user['id'])
+            if state['enabled'] and not session.get('mfa_verified'):
+                _start_pending(g.user, 'challenge',
+                               _safe_next(request.path))
+                g.user = None
+                if request.path.startswith('/api/'):
+                    return {'error': 'authentication required'}, 401
+                return redirect(url_for('mfa_challenge'))
+            if (not state['enabled']
+                    and mfa.required_for(g.user['role'], cfg)):
+                _start_pending(g.user, 'enroll',
+                               _safe_next(request.path))
+                g.user = None
+                if request.path.startswith('/api/'):
+                    return {'error': 'authentication required'}, 401
+                return redirect(url_for('mfa_enroll_page'))
             return view(*a, **kw)
         return wrapped
 
@@ -348,6 +556,57 @@ def create_app(config=None):
             return view(*a, **kw)
         return wrapped
 
+    # Landing page per sensitive endpoint: after a step-up the
+    # user returns here and repeats the action (the original POST
+    # is never replayed automatically).
+    _STEPUP_LANDING = {
+        'create_target': 'targets', 'rotate_target': 'targets',
+        'revoke_target': 'targets', 'users': 'users',
+        'notification_channel_create': 'notifications_page',
+        'notification_channel_test': 'notifications_page',
+        'notification_channel_delete': 'notifications_page',
+        'rule_promote': 'rules_page', 'rule_demote': 'rules_page',
+        'asset_update': 'assets_page',
+        'maintenance_create': 'assets_page',
+        'maintenance_delete': 'assets_page',
+        'honeytoken_create': 'honeytokens_page',
+        'honeytoken_delete': 'honeytokens_page',
+        'selftest_run': 'selftest_page',
+    }
+
+    def _stepup_gate():
+        """Redirect response when a fresh MFA proof is needed for
+        a sensitive action, else None. Only users WITH MFA
+        enrolled are gated; a required-but-not-enrolled user never
+        reaches here (forced enrolment happens first), and a
+        not-required, not-enrolled user keeps pre-Phase-8
+        behaviour."""
+        if g.user is None:
+            return None
+        if not mfa.is_enabled(conn(), g.user['id']):
+            return None
+        cfg = _mfa_cfg()
+        fresh_at = session.get('mfa_stepup_at') or 0
+        if time.time() - fresh_at <= cfg['stepup_minutes'] * 60:
+            return None
+        nxt = _safe_next(
+            _referrer_path()
+            or url_for(_STEPUP_LANDING.get(request.endpoint,
+                                           'index')))
+        flash('This action needs a fresh MFA code. Confirm it, '
+              'then repeat the action. / هذا الإجراء يحتاج رمز '
+              'تحقق حديثًا؛ أكّده ثم كرر الإجراء.')
+        return redirect(url_for('mfa_stepup', next=nxt))
+
+    def stepup_required(view):
+        @wraps(view)
+        def wrapped(*a, **kw):
+            gate = _stepup_gate()
+            if gate is not None:
+                return gate
+            return view(*a, **kw)
+        return wrapped
+
     def client_ip():
         remote = request.remote_addr or ''
         if remote in app.config['TRUSTED_PROXIES']:
@@ -356,16 +615,147 @@ def create_app(config=None):
                 return forwarded.split(',')[0].strip()
         return remote
 
+    def actor_ip(payload, connection_ip):
+        """Actor IP reported by the HMAC-authenticated connector.
+
+        The connector is already authenticated (API key + signature)
+        before this runs, so it may report the real client IP it saw
+        at login time in the event body. Only a syntactically valid
+        IPv4/IPv6 address is accepted, stored in canonical form;
+        anything else (missing, malformed, non-string) falls back to
+        the ingest connection address. The connection address itself
+        is always kept separately in ingest_ip for audit."""
+        value = payload.get('source_ip')
+        if isinstance(value, str):
+            try:
+                return str(ipaddress.ip_address(value.strip()))
+            except ValueError:
+                pass
+        return connection_ip
+
     def _user_count(c=None):
         c = c or conn()
         return c.execute('SELECT COUNT(*) n FROM users').fetchone()['n']
 
-    def _start_session(user):
+    def _start_session(user, mfa_verified=False):
         session.clear()
         session['user_id'] = user['id']
         session['session_version'] = user['session_version']
         session['csrf'] = secrets.token_hex(16)
         session.permanent = True
+        if mfa_verified:
+            # Second factor just proven: counts as a fresh
+            # step-up for sensitive actions too.
+            session['mfa_verified'] = True
+            session['mfa_stepup_at'] = time.time()
+
+    # ------------------------------------------------- MFA (Phase 8)
+    def _mfa_cfg():
+        return mfa.resolve_config(
+            {key: app.config.get(key) for key in mfa.CONFIG_KEYS})
+
+    def _safe_next(value, default='/'):
+        """Same-site path only: no scheme/host, no protocol-
+        relative or backslash tricks, no auth-page loops."""
+        from urllib.parse import urlsplit
+        value = (value or '').strip()
+        if (not value.startswith('/') or value.startswith('//')
+                or value.startswith('/\\') or '\\' in value):
+            return default
+        parts = urlsplit(value)
+        if parts.scheme or parts.netloc:
+            return default
+        if parts.path in ('/login', '/logout', '/setup',
+                          '/mfa/challenge', '/mfa/enroll',
+                          '/mfa/step-up'):
+            return default
+        return value
+
+    def _referrer_path():
+        from urllib.parse import urlsplit
+        ref = request.referrer or ''
+        if not ref:
+            return ''
+        parts = urlsplit(ref)
+        if parts.netloc and parts.netloc != request.host:
+            return ''
+        return parts.path or ''
+
+    def _start_pending(user, mode, nxt):
+        """Password proven, MFA not: a session that can reach
+        only the MFA pages and logout (g.user stays None)."""
+        session.clear()
+        session['mfa_pending_user_id'] = user['id']
+        session['mfa_pending_mode'] = mode
+        session['mfa_pending_at'] = time.time()
+        session['mfa_pending_version'] = user['session_version']
+        session['mfa_pending_next'] = _safe_next(nxt)
+        session['csrf'] = secrets.token_hex(16)
+        session.permanent = False
+
+    def _pending_user():
+        """(user, mode, next) for a live pending session, else
+        None (expired/disabled/session-version moved: cleared)."""
+        uid = session.get('mfa_pending_user_id')
+        if not uid:
+            return None
+        cfg = _mfa_cfg()
+        started = session.get('mfa_pending_at') or 0
+        user = conn().execute(
+            'SELECT * FROM users WHERE id=?', (uid,)).fetchone()
+        if (user is None or user['disabled']
+                or session.get('mfa_pending_version')
+                != user['session_version']
+                or time.time() - started
+                > cfg['pending_minutes'] * 60):
+            session.clear()
+            session['csrf'] = secrets.token_hex(16)
+            return None
+        mode = session.get('mfa_pending_mode')
+        if mode not in ('challenge', 'enroll'):
+            session.clear()
+            session['csrf'] = secrets.token_hex(16)
+            return None
+        return user, mode, _safe_next(
+            session.get('mfa_pending_next', '/'))
+
+    def _finish_login(user, nxt, mfa_method=None):
+        _start_session(user, mfa_verified=bool(mfa_method))
+        c = conn()
+        dbmod.audit(c, user['username'], 'login',
+                    f'mfa:{mfa_method}' if mfa_method else '')
+        c.commit()
+        return redirect(_safe_next(nxt, url_for('index')))
+
+    def _post_password(user, nxt):
+        """After password success: MFA challenge, forced
+        enrolment, or (default) straight in exactly as before."""
+        cfg = _mfa_cfg()
+        state = mfa.get_state(conn(), user['id'])
+        if state['enabled']:
+            _start_pending(user, 'challenge', nxt)
+            c = conn()
+            mfa.audit(c, user['username'], 'mfa_challenge_started')
+            c.commit()
+            return redirect(url_for('mfa_challenge'))
+        if mfa.required_for(user['role'], cfg):
+            _start_pending(user, 'enroll', nxt)
+            c = conn()
+            mfa.audit(c, user['username'],
+                      'mfa_enrollment_required', cfg['require'])
+            c.commit()
+            return redirect(url_for('mfa_enroll_page'))
+        return _finish_login(user, nxt)
+
+    def _mfa_actor():
+        """(user, pending_mode_or_None) for enrolment routes: a
+        fully signed-in user, or a pending-enrolment session."""
+        if g.user is not None:
+            return g.user, None
+        pending = _pending_user()
+        if pending is not None and pending[1] == 'enroll':
+            return pending[0], 'enroll'
+        return None, None
 
     def _username_taken(c, username, exclude_id=None):
         row = c.execute(
@@ -373,9 +763,90 @@ def create_app(config=None):
             (username,)).fetchone()
         return row is not None and row['id'] != exclude_id
 
+    def _scope(c=None):
+        """Visible-target scope for the signed-in user (Phase 2):
+        None = Admin (all targets), else assigned ids only."""
+        return scopemod.visible_target_ids(c or conn(), g.user)
+
+    # ------------------------------------------------- model detectors
+    # Production inference (v3 Phase 1): when a model artifact exists
+    # it scores every ingested event, LAB_MODE or not. Artifacts are
+    # cached by (path, mtime, size) so retraining is picked up without
+    # a restart and the pickle is not re-read per event. A tampered
+    # artifact is refused (fail closed), audited once per artifact
+    # version, and never breaks ingest.
+    _model_cache = {}
+
+    def _load_model_cached(kind, path, loader):
+        try:
+            stat = os.stat(path)
+        except OSError:
+            _model_cache.pop(kind, None)
+            return None, None
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        cached = _model_cache.get(kind)
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        try:
+            model, error = loader(path), None
+        except Exception as exc:  # integrity/missing sklearn/corrupt
+            model, error = None, str(exc)
+        _model_cache[kind] = (key, model, error)
+        return model, error
+
+    def _run_model_detectors(c, event):
+        """Score one stored event with the trained models, if any.
+        Returns incident ids touched (monitor-mode rules record
+        shadow hits instead and contribute none)."""
+        touched = []
+        row = dict(event)
+        ai_model, ai_error = _load_model_cached(
+            'ai', app.config['AI_MODEL_PATH'], ai_anomaly.load_model)
+        if ai_error:
+            _audit_model_refusal(c, 'ai', ai_error)
+        elif ai_model is not None:
+            try:
+                flagged = ai_anomaly.evaluate(ai_model, [row])
+                touched += detection.create_ai_incidents(c, flagged)
+            except Exception:
+                app.logger.exception('AI detector failed on ingest')
+        stat_model, stat_error = _load_model_cached(
+            'statistical', app.config['MODEL_PATH'], anomaly.load_model)
+        if stat_error:
+            _audit_model_refusal(c, 'statistical', stat_error)
+        elif stat_model is not None:
+            try:
+                flagged = anomaly.evaluate(stat_model, [row])
+                touched += detection.create_statistical_incidents(
+                    c, flagged)
+            except Exception:
+                app.logger.exception(
+                    'statistical detector failed on ingest')
+        return touched
+
+    _refused_artifacts = set()
+
+    def _audit_model_refusal(c, kind, error):
+        marker = (kind, _model_cache.get(kind, (None,))[0])
+        if marker in _refused_artifacts:
+            return
+        _refused_artifacts.add(marker)
+        app.logger.error('%s model artifact refused: %s', kind, error)
+        dbmod.audit(c, 'system', 'model_artifact_refused',
+                    f'{kind}: {error}'[:500])
+
     # ------------------------------------------------------------- public
     @app.route('/health')
     def health():
+        # Public and minimal by design: ok/degraded only, never
+        # paths, counts or versions (details are Admin-only on
+        # /api/v2/status).
+        if ops.is_shutting_down():
+            return {'status': 'degraded'}, 503
+        try:
+            conn().execute('SELECT 1').fetchone()
+        except Exception:
+            return {'status': 'degraded'}, 503
         return {'status': 'ok'}
 
 
@@ -429,10 +900,11 @@ def create_app(config=None):
             c.rollback()
             raise
         setup_attempts.pop(key, None)
-        _start_session(user)
         flash('Admin account created. Create a target next, then connect '
               'the website connector with its one-time API key.')
-        return redirect(url_for('index'))
+        # Same gate as login: with SIEM_REQUIRE_MFA covering Admin
+        # the first Admin enrols before reaching any other page.
+        return _post_password(user, url_for('index'))
 
     @app.route('/login', methods=['GET', 'POST'])
     def login():
@@ -456,13 +928,9 @@ def create_app(config=None):
             if user and not user['disabled'] and check_password_hash(
                     user['password_hash'], password):
                 login_attempts.pop(key, None)
-                _start_session(user)
-                username = user['username']
-                c = conn()
-                dbmod.audit(c, username, 'login')
-                c.commit()
-                nxt = request.args.get('next', '')
-                return redirect(nxt if nxt.startswith('/') else url_for('index'))
+                nxt = _safe_next(request.args.get('next', ''),
+                                 url_for('index'))
+                return _post_password(user, nxt)
             attempts.append(now)
             return render_template('login.html',
                                    error='Invalid username or password.'), 401
@@ -471,12 +939,20 @@ def create_app(config=None):
         return render_template('login.html', error=None)
 
     @app.route('/logout', methods=['POST'])
-    @login_required
     @csrf_protect
     def logout():
+        # Full and pending-MFA sessions may both log out; anyone
+        # else just gets a cleared session and the login page.
         c = conn()
-        dbmod.audit(c, g.user['username'], 'logout')
-        c.commit()
+        if g.user is not None:
+            dbmod.audit(c, g.user['username'], 'logout')
+            c.commit()
+        else:
+            pending = _pending_user()
+            if pending is not None:
+                mfa.audit(c, pending[0]['username'],
+                          'mfa_pending_logout', pending[1])
+                c.commit()
         session.clear()
         return redirect(url_for('login'))
 
@@ -511,7 +987,9 @@ def create_app(config=None):
                 c.commit()
                 user = c.execute('SELECT * FROM users WHERE id=?',
                                  (g.user['id'],)).fetchone()
-                _start_session(user)
+                _start_session(
+                    user,
+                    mfa_verified=bool(session.get('mfa_verified')))
                 flash('Username changed. Other sessions were signed out.')
             elif action == 'change_password':
                 new = request.form.get('new', '')
@@ -533,17 +1011,284 @@ def create_app(config=None):
                 c.commit()
                 user = c.execute('SELECT * FROM users WHERE id=?',
                                  (g.user['id'],)).fetchone()
-                _start_session(user)
+                _start_session(
+                    user,
+                    mfa_verified=bool(session.get('mfa_verified')))
                 flash('Password changed. Other sessions were signed out.')
             else:
                 abort(400, 'unknown account action')
             return redirect(url_for('account'))
-        return render_template('account.html')
+        return render_template(
+            'account.html',
+            mfa_state=mfa.get_state(conn(), g.user['id']),
+            mfa_required=mfa.required_for(g.user['role'],
+                                          _mfa_cfg()))
 
     @app.route('/change-password')
     @login_required
     def change_password():
         return redirect(url_for('account'))
+
+    # ------------------------------------------------- MFA pages
+    # Phase 8. Every state-changing route: login-or-pending +
+    # CSRF + audit; secrets/codes are never audited or re-shown.
+    @app.route('/account/mfa')
+    @login_required
+    def mfa_page():
+        cfg = _mfa_cfg()
+        return render_template(
+            'mfa.html',
+            mfa_state=mfa.get_state(conn(), g.user['id']),
+            mfa_required=mfa.required_for(g.user['role'], cfg),
+            require_mode=cfg['require'],
+            encryption_ready=notify.encryption_configured(
+                {'encryption_key':
+                 app.config.get('SIEM_ENCRYPTION_KEY', '')}))
+
+    @app.route('/mfa/enroll')
+    def mfa_enroll_page():
+        """Forced-enrolment landing for a pending session: the
+        only pages reachable are this, enrolment and logout."""
+        if g.user is not None:
+            return redirect(url_for('mfa_page'))
+        pending = _pending_user()
+        if pending is None:
+            return redirect(url_for('login'))
+        if pending[1] != 'enroll':
+            return redirect(url_for('mfa_challenge'))
+        return render_template(
+            'mfa_enroll.html', forced=True, secret=None, uri=None,
+            error=None, username=pending[0]['username'],
+            encryption_ready=notify.encryption_configured(
+                {'encryption_key':
+                 app.config.get('SIEM_ENCRYPTION_KEY', '')}))
+
+    @app.route('/account/mfa/enroll', methods=['POST'])
+    @csrf_protect
+    def mfa_enroll_start():
+        user, pending_mode = _mfa_actor()
+        if user is None:
+            return redirect(url_for('login'))
+        c = conn()
+        try:
+            secret, uri = mfa.begin_enrollment(
+                c, user, app.config.get('SIEM_ENCRYPTION_KEY', ''),
+                _mfa_cfg()['issuer'])
+        except mfa.MfaError as exc:
+            c.rollback()
+            flash(str(exc))
+            return redirect(url_for(
+                'mfa_enroll_page' if pending_mode else 'mfa_page'))
+        mfa.audit(c, user['username'], 'mfa_enrollment_started',
+                  'forced' if pending_mode else 'voluntary')
+        c.commit()
+        # One-time display: the secret/URI render in THIS response
+        # only; nothing stores them in the session or re-shows them.
+        return render_template(
+            'mfa_enroll.html', forced=bool(pending_mode),
+            secret=secret, uri=uri, error=None,
+            username=user['username'], encryption_ready=True)
+
+    @app.route('/account/mfa/enroll/confirm', methods=['POST'])
+    @csrf_protect
+    def mfa_enroll_confirm():
+        user, pending_mode = _mfa_actor()
+        if user is None:
+            return redirect(url_for('login'))
+        c = conn()
+        cfg = _mfa_cfg()
+        if mfa.rate_limited(c, user['id'], client_ip(), cfg):
+            c.commit()
+            return render_template(
+                'mfa_enroll.html', forced=bool(pending_mode),
+                secret=None, uri=None, username=user['username'],
+                encryption_ready=True,
+                error='Too many MFA attempts; wait and retry, '
+                      'then start enrolment again.'), 429
+        try:
+            codes = mfa.confirm_enrollment(
+                c, user, request.form.get('code', ''),
+                app.config.get('SIEM_ENCRYPTION_KEY', ''))
+        except mfa.MfaError as exc:
+            c.rollback()
+            mfa.record_attempt(c, user['id'], client_ip(), False)
+            mfa.audit(c, user['username'],
+                      'mfa_enrollment_confirm_failed')
+            c.commit()
+            return render_template(
+                'mfa_enroll.html', forced=bool(pending_mode),
+                secret=None, uri=None, username=user['username'],
+                encryption_ready=True, error=str(exc)), 400
+        mfa.record_attempt(c, user['id'], client_ip(), True)
+        mfa.audit(c, user['username'], 'mfa_enrolled',
+                  'forced' if pending_mode else 'voluntary')
+        nxt = '/'
+        if pending_mode:
+            pending = _pending_user()
+            nxt = pending[2] if pending else '/'
+            # Enrolment completes the login that was pending.
+            _start_session(user, mfa_verified=True)
+            dbmod.audit(c, user['username'], 'login',
+                        'mfa:enrollment')
+        else:
+            session['mfa_verified'] = True
+            session['mfa_stepup_at'] = time.time()
+            session['csrf'] = secrets.token_hex(16)
+        c.commit()
+        return render_template(
+            'mfa_recovery.html', codes=codes,
+            continue_url=_safe_next(nxt, url_for('index'))
+            if pending_mode else url_for('mfa_page'),
+            regenerated=False)
+
+    @app.route('/mfa/challenge', methods=['GET', 'POST'])
+    def mfa_challenge():
+        if g.user is not None:
+            return redirect(url_for('index'))
+        pending = _pending_user()
+        if pending is None:
+            return redirect(url_for('login'))
+        user, mode, nxt = pending
+        if mode != 'challenge':
+            return redirect(url_for('mfa_enroll_page'))
+        if request.method == 'GET':
+            return render_template(
+                'mfa_challenge.html', error=None,
+                username=user['username'])
+        token = request.form.get('csrf_token', '')
+        if not hmac.compare_digest(token, session.get('csrf', '')):
+            abort(400, 'bad CSRF token')
+        c = conn()
+        result = mfa.verify(
+            c, user['id'], request.form.get('code', ''),
+            app.config.get('SIEM_ENCRYPTION_KEY', ''),
+            client_ip(), _mfa_cfg())
+        if not result['ok']:
+            mfa.audit(c, user['username'], 'mfa_login_failed',
+                      'rate_limited' if result['rate_limited']
+                      else 'bad_code')
+            c.commit()
+            status = 429 if result['rate_limited'] else 401
+            return render_template(
+                'mfa_challenge.html', error=result['error'],
+                username=user['username']), status
+        mfa.audit(c, user['username'], 'mfa_login_ok',
+                  result['method'])
+        c.commit()
+        return _finish_login(user, nxt,
+                             mfa_method=result['method'])
+
+    @app.route('/mfa/step-up', methods=['GET', 'POST'])
+    @login_required
+    def mfa_stepup():
+        nxt = _safe_next(
+            request.args.get('next') or request.form.get('next', ''),
+            url_for('index'))
+        if not mfa.is_enabled(conn(), g.user['id']):
+            return redirect(nxt)
+        if request.method == 'GET':
+            return render_template(
+                'mfa_stepup.html', error=None, next=nxt,
+                stepup_minutes=_mfa_cfg()['stepup_minutes'])
+        token = request.form.get('csrf_token', '')
+        if not hmac.compare_digest(token, session.get('csrf', '')):
+            abort(400, 'bad CSRF token')
+        c = conn()
+        result = mfa.verify(
+            c, g.user['id'], request.form.get('code', ''),
+            app.config.get('SIEM_ENCRYPTION_KEY', ''),
+            client_ip(), _mfa_cfg())
+        if not result['ok']:
+            mfa.audit(c, g.user['username'], 'mfa_stepup_failed',
+                      'rate_limited' if result['rate_limited']
+                      else 'bad_code')
+            c.commit()
+            status = 429 if result['rate_limited'] else 401
+            return render_template(
+                'mfa_stepup.html', error=result['error'], next=nxt,
+                stepup_minutes=_mfa_cfg()['stepup_minutes']), status
+        session['mfa_stepup_at'] = time.time()
+        session['mfa_verified'] = True
+        mfa.audit(c, g.user['username'], 'mfa_stepup_ok',
+                  result['method'])
+        c.commit()
+        flash('MFA confirmed. Repeat the action to complete it.')
+        return redirect(nxt)
+
+    def _mfa_password_and_code():
+        """Shared gate for disable/regenerate: password re-entry
+        AND a fresh TOTP/recovery code, every time (DECISIONS).
+        Returns (ok, error, status); caller commits on success."""
+        if not check_password_hash(
+                g.user['password_hash'],
+                request.form.get('password', '')):
+            c = conn()
+            mfa.audit(c, g.user['username'],
+                      'mfa_sensitive_action_failed', 'bad_password')
+            c.commit()
+            return False, 'Current password is wrong.', 401
+        c = conn()
+        result = mfa.verify(
+            c, g.user['id'], request.form.get('code', ''),
+            app.config.get('SIEM_ENCRYPTION_KEY', ''),
+            client_ip(), _mfa_cfg())
+        if not result['ok']:
+            mfa.audit(c, g.user['username'],
+                      'mfa_sensitive_action_failed',
+                      'rate_limited' if result['rate_limited']
+                      else 'bad_code')
+            c.commit()
+            return (False, result['error'],
+                    429 if result['rate_limited'] else 401)
+        return True, result['method'], 200
+
+    @app.route('/account/mfa/disable', methods=['POST'])
+    @login_required
+    @csrf_protect
+    def mfa_disable():
+        if not mfa.is_enabled(conn(), g.user['id']):
+            flash('MFA is not enabled for this account.')
+            return redirect(url_for('mfa_page'))
+        ok, detail, status = _mfa_password_and_code()
+        if not ok:
+            flash(detail)
+            return redirect(url_for('mfa_page')), status \
+                if status == 429 else 302
+        c = conn()
+        mfa.disable(c, g.user['id'])
+        mfa.audit(c, g.user['username'], 'mfa_disabled', detail)
+        c.commit()
+        session.pop('mfa_verified', None)
+        session.pop('mfa_stepup_at', None)
+        if mfa.required_for(g.user['role'], _mfa_cfg()):
+            flash('MFA disabled. Your role requires MFA, so you '
+                  'must enrol again before using the dashboard.')
+        else:
+            flash('MFA disabled for this account.')
+        return redirect(url_for('mfa_page'))
+
+    @app.route('/account/mfa/recovery/regenerate',
+               methods=['POST'])
+    @login_required
+    @csrf_protect
+    def mfa_recovery_regenerate():
+        if not mfa.is_enabled(conn(), g.user['id']):
+            flash('MFA is not enabled for this account.')
+            return redirect(url_for('mfa_page'))
+        ok, detail, status = _mfa_password_and_code()
+        if not ok:
+            flash(detail)
+            return redirect(url_for('mfa_page')), status \
+                if status == 429 else 302
+        c = conn()
+        codes = mfa.regenerate_recovery_codes(c, g.user['id'])
+        session['mfa_stepup_at'] = time.time()
+        mfa.audit(c, g.user['username'],
+                  'mfa_recovery_regenerated', detail)
+        c.commit()
+        return render_template(
+            'mfa_recovery.html', codes=codes,
+            continue_url=url_for('mfa_page'), regenerated=True)
 
     @app.route('/users', methods=['GET', 'POST'])
     @role_required('Admin')
@@ -553,6 +1298,11 @@ def create_app(config=None):
             token = request.form.get('csrf_token', '')
             if not hmac.compare_digest(token, session.get('csrf', '')):
                 abort(400, 'bad CSRF token')
+            # User management is step-up gated (Phase 8) when the
+            # acting Admin has MFA enrolled.
+            gate = _stepup_gate()
+            if gate is not None:
+                return gate
             action = request.form.get('action', '')
             actor = g.user['username']
             if action == 'create':
@@ -575,8 +1325,12 @@ def create_app(config=None):
                      dbmod.now_iso()))
                 dbmod.audit(c, actor, 'user_created', f'{username} ({role})')
                 c.commit()
+                note = ('' if role == 'Admin' else
+                        ' They see no target data until you assign '
+                        'targets below.')
                 flash(f'User {username} created as {role}. Share the '
-                      'initial password securely and ask them to change it.')
+                      'initial password securely and ask them to '
+                      f'change it.{note}')
                 return redirect(url_for('users'))
             try:
                 user_id = int(request.form.get('user_id', ''))
@@ -586,7 +1340,25 @@ def create_app(config=None):
                                (user_id,)).fetchone()
             if target is None:
                 abort(404)
-            if action in ('disable', 'enable'):
+            if action == 'mfa_reset':
+                if target['id'] == g.user['id']:
+                    flash('Use Account security to disable your '
+                          'own MFA, or the mfa-reset CLI as '
+                          'break-glass.')
+                    return redirect(url_for('users'))
+                existed = mfa.reset_user(c, user_id)
+                mfa.audit(c, actor, 'mfa_reset_by_admin',
+                          target['username'])
+                c.commit()
+                flash(
+                    f"MFA reset for {target['username']}. "
+                    + ('Their sessions were signed out; they must '
+                       'enrol again at next login if MFA is '
+                       'required for their role.'
+                       if existed else
+                       'They had no MFA enrolled; their sessions '
+                       'were still signed out.'))
+            elif action in ('disable', 'enable'):
                 if action == 'disable' and target['id'] == g.user['id']:
                     flash('You cannot disable your own account.')
                     return redirect(url_for('users'))
@@ -619,13 +1391,59 @@ def create_app(config=None):
                 c.commit()
                 flash(f"Password reset for {target['username']}. "
                       'Existing sessions were signed out.')
+            elif action in ('assign_target', 'unassign_target'):
+                try:
+                    target_id = int(request.form.get('target_id', ''))
+                except ValueError:
+                    abort(400, 'bad target id')
+                target_row = c.execute(
+                    'SELECT id,name,is_selftest FROM targets '
+                    'WHERE id=?', (target_id,)).fetchone()
+                if target_row is None:
+                    abort(404)
+                if action == 'assign_target' and \
+                        target_row['is_selftest']:
+                    flash('The internal pipeline self-test target '
+                          'cannot be assigned to a user.')
+                    return redirect(url_for('users'))
+                if action == 'assign_target':
+                    changed = scopemod.grant(
+                        c, user_id, target_id, actor, dbmod.now_iso())
+                    verb = 'assigned to'
+                else:
+                    changed = scopemod.revoke(c, user_id, target_id)
+                    verb = 'unassigned from'
+                if changed:
+                    dbmod.audit(
+                        c, actor, f'target_{action}',
+                        f"{target['username']} {verb} "
+                        f"{target_row['name']}")
+                    c.commit()
+                    flash(f"Target {target_row['name']} {verb} "
+                          f"{target['username']}.")
+                else:
+                    flash(f"No change: {target['username']} was "
+                          f"{'already assigned to' if action == 'assign_target' else 'not assigned to'} "
+                          f"{target_row['name']}.")
             else:
                 abort(400, 'unknown user action')
             return redirect(url_for('users'))
         rows = c.execute(
             'SELECT id,username,role,created_at,disabled FROM users '
             'ORDER BY username').fetchall()
-        return render_template('users.html', users=rows, roles=ROLES)
+        all_targets = c.execute(
+            'SELECT id,name FROM targets '
+            'WHERE COALESCE(is_selftest,0)=0 ORDER BY name'
+        ).fetchall()
+        assignments = {}
+        for r in c.execute(
+                'SELECT user_id,target_id FROM user_targets'):
+            assignments.setdefault(r['user_id'], set()).add(
+                r['target_id'])
+        return render_template('users.html', users=rows, roles=ROLES,
+                               all_targets=all_targets,
+                               assignments=assignments,
+                               mfa_status=mfa.status_map(c))
 
     # ------------------------------------------------------------- ingest
     @app.route('/api/v2/ingest', methods=['POST'])
@@ -683,8 +1501,18 @@ def create_app(config=None):
         # stored — raw query values/payloads never reach the DB.
         web = webdetect.normalize_http(payload)
         svc = services.normalize_service(payload)
+        # Phase 10 decoy key: hashed transiently, raw never stored
+        # (redactor also strips the field from the payload).
+        honeytoken_key = payload.get('honeytoken_key')
+        honeytoken_key_hash = (
+            phase10.decoy_key_hash(honeytoken_key)
+            if isinstance(honeytoken_key, str) and honeytoken_key
+            else '')
         payload = redact_mapping(payload)
-        # payload target_id / source_ip are NEVER trusted
+        # payload target_id is NEVER trusted. payload source_ip is
+        # accepted only from this HMAC-authenticated connector and
+        # only after validation (see actor_ip); the ingest connection
+        # address is kept separately in ingest_ip.
         event_id = str(payload.get('event_id', ''))
         event_type = str(payload.get('event_type', ''))
         if not event_id or event_type not in EVENT_TYPES:
@@ -708,19 +1536,23 @@ def create_app(config=None):
         rows_returned = payload.get('rows_returned')
         if rows_returned is not None and not isinstance(rows_returned, int):
             return {'error': 'rows_returned must be an integer'}, 400
+        connection_ip = client_ip()
         cur = c.execute(
             """INSERT OR IGNORE INTO events(event_id,target_id,ts,received_at,
-               username,source_ip,event_type,outcome,http_status,db_user,
-               table_name,rows_returned,query_fingerprint,duration_ms,
-               synthetic,evidence,http_method,path,path_template,
-               param_names,ua_family,referer_host,bytes_out,
+               username,source_ip,ingest_ip,event_type,outcome,http_status,
+               db_user,table_name,rows_returned,query_fingerprint,
+               duration_ms,synthetic,evidence,http_method,path,
+               path_template,param_names,ua_family,referer_host,bytes_out,
                request_fingerprint,web_category,web_pattern,
                web_confidence,object_ref_hash,service,service_operation,
                operation_type,resource_name,resource_hash,metric_name,
-               metric_value,amount_bucket,operation_fingerprint)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               metric_value,amount_bucket,operation_fingerprint,
+               usage_units,usage_unit_kind,cost_estimate,
+               honeytoken_key_hash)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (event_id, target['id'], ts_iso, dbmod.now_iso(),
-             str(payload.get('username', '')), client_ip(), event_type,
+             str(payload.get('username', '')),
+             actor_ip(payload, connection_ip), connection_ip, event_type,
              str(payload.get('outcome', '')),
              payload.get('http_status') if isinstance(
                  payload.get('http_status'), int) else None,
@@ -740,24 +1572,50 @@ def create_app(config=None):
              svc['operation_type'], svc['resource_name'],
              svc['resource_hash'], svc['metric_name'],
              svc['metric_value'], svc['amount_bucket'],
-             svc['operation_fingerprint']))
+             svc['operation_fingerprint'], svc['usage_units'],
+             svc['usage_unit_kind'], svc['cost_estimate'],
+             honeytoken_key_hash))
         if cur.rowcount == 0:  # duplicate event_id: idempotent
             c.commit()
             return {'status': 'duplicate', 'event_id': event_id}, 200
         event = c.execute('SELECT * FROM events WHERE event_id=?',
                           (event_id,)).fetchone()
+        # Phase 4 enrichment (local MMDB, cache-first, fail-open):
+        # absent databases/private IPs leave the event untouched.
+        enrich.enrich_event(c, event)
+        event = c.execute('SELECT * FROM events WHERE event_id=?',
+                          (event_id,)).fetchone()
+        # Phase 7: auto-discover this service as an (unconfirmed)
+        # asset and auto-resolve any open silence incident for it
+        # now that activity resumed, in the ingest transaction.
+        cases.note_activity(c, target['id'], svc['service'])
         incident_ids = evaluate_event(c, event)
+        incident_ids += _run_model_detectors(c, event)
         c.execute('UPDATE targets SET last_used_at=? WHERE id=?',
                   (dbmod.now_iso(), target['id']))
         dbmod.bump(c, 'ingested_events')
         c.commit()
+        # Phase 4 reputation: only when an incident was created/
+        # touched, after commit, fail-open with a <=3s external
+        # timeout. Monitor-mode hits create no incident and trigger
+        # no lookup; private IPs are never sent anywhere.
+        if incident_ids:
+            try:
+                for incident_id in incident_ids:
+                    enrich.check_incident_reputation(c, incident_id)
+                c.commit()
+            except Exception:
+                c.rollback()
         return {'status': 'accepted', 'event_id': event_id,
                 'incidents': incident_ids}, 202
 
     # ------------------------------------------------------------- pages
-    def _target_health(c):
+    def _target_health(c, scope):
+        # scope is required (Phase 2): None = Admin/all, else only
+        # the assigned target ids; empty scope = no rows at all.
+        clause, params = scopemod.clause('t.id', scope)
         rows = c.execute(
-            """SELECT t.id,t.name,t.url,t.revoked,t.last_used_at,
+            f"""SELECT t.id,t.name,t.url,t.revoked,t.last_used_at,
                (SELECT MAX(received_at) FROM events e WHERE e.target_id=t.id)
                  AS last_event,
                (SELECT e.ts FROM events e WHERE e.target_id=t.id
@@ -766,7 +1624,10 @@ def create_app(config=None):
                (SELECT COUNT(*) FROM events e WHERE e.target_id=t.id
                  AND e.received_at >= datetime('now','-1 minute'))
                  AS events_last_min
-               FROM targets t ORDER BY t.name""").fetchall()
+               FROM targets t WHERE {clause}
+                 AND COALESCE(t.is_selftest,0)=0
+               ORDER BY t.name""",
+            params).fetchall()
         health = []
         for r in rows:
             state = 'NO_LOG_SOURCE'
@@ -785,26 +1646,36 @@ def create_app(config=None):
                            'skew_warning': bool(skew_warning)})
         return health
 
-    def _soc_stats(c, window):
+    def _soc_stats(c, window, scope):
         """Every Live-page statistic, from real DB rows in the window.
 
         Events are windowed by received_at, incidents by first_seen.
         Percentages always carry their definition in the template.
+        ``scope`` is required (Phase 2): every event, incident,
+        target, KPI, facet and aggregate below is computed only from
+        rows in scope. Global ingest counters (dropped/parse/
+        ingested) cannot be split per target, so they are shown to
+        Admins only and are None for scoped users (DECISIONS #13).
         """
         now = datetime.now(timezone.utc)
         window_s = WINDOWS[window]
         cutoff = now - timedelta(seconds=window_s) if window_s else None
-        counters = dbmod.counters(c)
-        health = _target_health(c)
+        counters = dbmod.counters(c) if scope is None else None
+        health = _target_health(c, scope)
         target_names = {h['id']: h['name'] for h in health}
 
+        ev_clause, ev_params = scopemod.clause('target_id', scope)
+        # Phase 10: pipeline self-test data never enters KPIs.
+        ev_clause += (' AND COALESCE(target_id,-1) NOT IN '
+                      '(SELECT id FROM targets WHERE is_selftest=1)')
         events = [dict(r) for r in c.execute(
             'SELECT id,target_id,ts,received_at,username,source_ip,'
             'event_type,http_status,synthetic,web_category,path_template,service '
-            'FROM events '
-            'ORDER BY received_at, id')]
+            f'FROM events WHERE {ev_clause} '
+            'ORDER BY received_at, id', ev_params)]
         incidents = [dict(r) for r in c.execute(
-            'SELECT * FROM incidents ORDER BY first_seen, id')]
+            f'SELECT * FROM incidents WHERE {ev_clause} '
+            'ORDER BY first_seen, id', ev_params)]
         for e in events:
             e['_at'] = _parse_ts(e['received_at'])
         for i in incidents:
@@ -906,13 +1777,16 @@ def create_app(config=None):
         failed_total = sum(1 for e in ev
                            if e['event_type'] == 'login_failed')
         synthetic_n = sum(1 for e in ev if e['synthetic'])
-        parse_errors = counters.get('parse_errors', 0)
+        parse_errors = (counters.get('parse_errors', 0)
+                        if counters is not None else None)
         crit_high_open = sum(1 for i in open_inc
                              if i['severity'] in ('critical', 'high'))
         stats = {
             'crit_high_pct': _pct(crit_high_open, len(open_inc)),
             'connected_pct': _pct(connected, targets_n),
-            'parse_rate_pct': _pct(parse_errors, len(events) + parse_errors),
+            'parse_rate_pct': (_pct(parse_errors,
+                                    len(events) + parse_errors)
+                               if parse_errors is not None else None),
             'failed_share_pct': _pct(failed_total, total_ev),
             'synthetic_share_pct': _pct(synthetic_n, total_ev),
             'failed_total': failed_total,
@@ -1127,9 +2001,11 @@ def create_app(config=None):
         ingest = {'events_per_min': sum(
                       1 for e in events if e['_at'] and
                       e['_at'] >= now - timedelta(minutes=1)),
-                  'dropped': counters.get('dropped_events', 0),
+                  'dropped': (counters.get('dropped_events', 0)
+                              if counters is not None else None),
                   'parse_errors': parse_errors,
-                  'ingested_total': counters.get('ingested_events', 0),
+                  'ingested_total': (counters.get('ingested_events', 0)
+                                     if counters is not None else None),
                   'last_event_age': _age_label(
                       (now - last_event).total_seconds())
                   if last_event else 'never',
@@ -1218,6 +2094,12 @@ def create_app(config=None):
         # ---- Part B services panel -------------------------------------
         # Health is honest: NO_LOG_SOURCE until a connector actually
         # sends events for that service; Connected/LOST by last event.
+        asset_rows = cases.list_assets(c, scope)
+        unconfirmed_by_service = {}
+        for asset in asset_rows:
+            if not asset['confirmed']:
+                unconfirmed_by_service[asset['service']] = \
+                    unconfirmed_by_service.get(asset['service'], 0) + 1
         service_rows = []
         for key, (label, description) in services.SERVICES.items():
             svc_ev = [e for e in ev if (e.get('service') or '') == key]
@@ -1244,11 +2126,15 @@ def create_app(config=None):
                     if i['disposition'] in ('OPEN', 'INVESTIGATING')),
                 'last_event_age': _age_label(
                     (now - last).total_seconds()) if last else 'never',
+                'unconfirmed_assets': unconfirmed_by_service.get(
+                    key, 0),
                 'width': min(100, len(svc_ev)) if svc_ev else 0})
         services_panel = {'rows': service_rows,
                           'connected': sum(
                               1 for r in service_rows
                               if r['state'] == 'Connected'),
+                          'unconfirmed_assets': sum(
+                              unconfirmed_by_service.values()),
                           'total': len(service_rows)}
 
         # ---- AI anomaly panel (honest state, never faked) ------------------
@@ -1270,6 +2156,9 @@ def create_app(config=None):
         }
 
         return {'window': window, 'window_label': window_label,
+                'scope_admin': scope is None,
+                'scope_targets': (None if scope is None
+                                  else len(scope)),
                 'generated_at': now.isoformat(timespec='seconds'),
                 'kpis': kpis, 'stats': stats, 'chart': chart,
                 'sev_trend': sev_trend, 'donut': donut,
@@ -1281,7 +2170,8 @@ def create_app(config=None):
                 'detectors': detectors, 'db_panel': db_panel,
                 'heatmap': heatmap, 'distinct_days': distinct_days,
                 'ingest': ingest, 'ticker': ticker, 'owasp': owasp,
-                'ai': ai_panel,
+                'ai': ai_panel, 'cases': cases.metrics(c, scope,
+                                                       now=now),
                 'flood': flood, 'services': services_panel}
 
     @app.route('/')
@@ -1290,7 +2180,11 @@ def create_app(config=None):
         window = request.args.get('window', '24h')
         if window not in WINDOWS:
             window = '24h'
-        soc = _soc_stats(conn(), window)
+        soc = _soc_stats(conn(), window, _scope())
+        # Phase 5 leaderboard: decayed entity risk, scoped, with
+        # shadow (monitor-mode) points shown separately.
+        soc['risk_entities'] = risk.top_risky_entities(
+            conn(), _scope())
         return render_template('index.html', soc=soc, window=window,
                                windows=('15m', '1h', '24h', 'all'),
                                **{k: soc[k] for k in (
@@ -1304,8 +2198,10 @@ def create_app(config=None):
         window = request.args.get('window', '24h')
         if window not in WINDOWS:
             window = '24h'
-        soc = _soc_stats(conn(), window)
+        soc = _soc_stats(conn(), window, _scope())
         return {'window': window, 'window_label': soc['window_label'],
+                'risk_entities': risk.top_risky_entities(
+                    conn(), _scope()),
                 'generated_at': soc['generated_at'],
                 'events': soc['kpis']['events'],
                 'events_all': soc['kpis']['events_all'],
@@ -1321,7 +2217,7 @@ def create_app(config=None):
                            if k != 'targets'},
                 'synthetic_share_pct': soc['stats']['synthetic_share_pct'],
                 'owasp': soc['owasp'], 'flood': soc['flood'],
-                'ai': soc['ai'],
+                'cases': soc['cases'], 'ai': soc['ai'],
                 'services': soc['services']}
 
     @app.route('/incidents')
@@ -1331,16 +2227,38 @@ def create_app(config=None):
         filters = {k: request.args.get(k, '').strip()
                    for k in ('username', 'source_ip', 'severity',
                              'target_id', 'q', 'category', 'service')}
+        filters['q'] = filters['q'][:512]
         page = max(1, request.args.get('page', 1, type=int))
         per_page = 20
-        clauses, params = [], []
+        scope_clause, scope_params = scopemod.clause('i.target_id',
+                                                     _scope(c))
+        clauses, params = [scope_clause], list(scope_params)
+        # Phase 6 mini query syntax (user:alice severity:>=high
+        # after:-24h) compiles to parameterized SQL; plain text
+        # keeps the old free-text search. A query error runs
+        # nothing (no partial execution) and says why.
+        query_error = ''
         if filters['q']:
-            clauses.append('(i.title LIKE ? OR i.username LIKE ? '
-                           'OR i.source_ip LIKE ? OR i.severity LIKE ?)')
-            params += [f"%{filters['q']}%"] * 4
+            if entities.is_query_syntax(filters['q']):
+                try:
+                    q_clauses, q_params = entities.compile_filters(
+                        entities.parse_query(filters['q'],
+                                             'incidents'),
+                        'incidents')
+                    clauses += q_clauses
+                    params += q_params
+                except entities.QueryError as exc:
+                    query_error = str(exc)
+            else:
+                clause, bound = entities.plain_text_clause(
+                    'incidents', filters['q'])
+                clauses.append(clause)
+                params += bound
         if filters['username']:
-            clauses.append('i.username LIKE ?')
-            params.append(f"%{filters['username']}%")
+            clause, bound = entities.contains_clause(
+                'i.username', filters['username'])
+            clauses.append(clause)
+            params += bound
         if filters['source_ip']:
             clauses.append('i.source_ip=?')
             params.append(filters['source_ip'])
@@ -1358,18 +2276,41 @@ def create_app(config=None):
         if filters['service'] in services.SERVICES:
             clauses.append('i.service=?')
             params.append(filters['service'])
-        where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
-        total = c.execute(f'SELECT COUNT(*) n FROM incidents i {where}',
-                          params).fetchone()['n']
-        rows = c.execute(
-            f"""SELECT i.*, t.name AS target_name FROM incidents i
-                LEFT JOIN targets t ON t.id=i.target_id {where}
-                ORDER BY i.id DESC LIMIT ? OFFSET ?""",
-            params + [per_page, (page - 1) * per_page]).fetchall()
-        targets = c.execute('SELECT id,name FROM targets ORDER BY name').fetchall()
-        return render_template('incidents.html', rows=rows, filters=filters,
-                               page=page, total=total, per_page=per_page,
-                               targets=targets)
+        where = 'WHERE ' + ' AND '.join(clauses)
+        if query_error:
+            total, rows = 0, []
+        else:
+            total = c.execute(
+                f'SELECT COUNT(*) n FROM incidents i '
+                f'LEFT JOIN targets t ON t.id=i.target_id {where}',
+                params).fetchone()['n']
+            rows = [dict(r) for r in c.execute(
+                f"""SELECT i.*, t.name AS target_name,
+                    u.username AS assignee_name FROM incidents i
+                    LEFT JOIN targets t ON t.id=i.target_id
+                    LEFT JOIN users u ON u.id=i.assignee_id {where}
+                    ORDER BY i.id DESC LIMIT ? OFFSET ?""",
+                params + [per_page, (page - 1) * per_page])]
+            for row in rows:
+                row['sla'] = cases.sla_state(row)
+                row['priority'] = row.get('priority') or \
+                    cases.priority_for_severity(row['severity'])
+        t_clause, t_params = scopemod.clause('id', _scope(c))
+        targets = c.execute(
+            f'SELECT id,name FROM targets WHERE {t_clause} '
+            'ORDER BY name', t_params).fetchall()
+        try:
+            current_query = entities.page_query(
+                'incidents', filters, filters['q'])
+        except entities.QueryError:
+            current_query = filters['q']
+        return render_template(
+            'incidents.html', rows=rows, filters=filters,
+            page=page, total=total, per_page=per_page,
+            targets=targets, query_error=query_error,
+            saved_searches=entities.list_saved_searches(
+                c, g.user, _scope(c), kind='incidents'),
+            current_query=current_query)
 
     @app.route('/events')
     @login_required
@@ -1380,12 +2321,35 @@ def create_app(config=None):
                    for k in ('username', 'source_ip', 'event_type',
                              'target_id', 'since', 'until',
                              'web_category', 'service')}
+        filters['q'] = request.args.get('q', '').strip()[:512]
         page = max(1, request.args.get('page', 1, type=int))
         per_page = 25
-        clauses, params = [], []
+        scope_clause, scope_params = scopemod.clause('e.target_id',
+                                                     _scope(c))
+        clauses, params = [scope_clause], list(scope_params)
+        # Phase 6 search box: mini query syntax or plain text,
+        # same rules as incidents (error = nothing runs).
+        query_error = ''
+        if filters['q']:
+            if entities.is_query_syntax(filters['q']):
+                try:
+                    q_clauses, q_params = entities.compile_filters(
+                        entities.parse_query(filters['q'], 'events'),
+                        'events')
+                    clauses += q_clauses
+                    params += q_params
+                except entities.QueryError as exc:
+                    query_error = str(exc)
+            else:
+                clause, bound = entities.plain_text_clause(
+                    'events', filters['q'])
+                clauses.append(clause)
+                params += bound
         if filters['username']:
-            clauses.append('e.username LIKE ?')
-            params.append(f"%{filters['username']}%")
+            clause, bound = entities.contains_clause(
+                'e.username', filters['username'])
+            clauses.append(clause)
+            params += bound
         if filters['source_ip']:
             clauses.append('e.source_ip=?')
             params.append(filters['source_ip'])
@@ -1409,20 +2373,164 @@ def create_app(config=None):
         if filters['until']:
             clauses.append('e.received_at<=?')
             params.append(filters['until'])
-        where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
-        total = c.execute(f'SELECT COUNT(*) n FROM events e {where}',
-                          params).fetchone()['n']
-        rows = c.execute(
-            f"""SELECT e.*, t.name AS target_name FROM events e
-                LEFT JOIN targets t ON t.id=e.target_id {where}
-                ORDER BY e.received_at DESC, e.id DESC LIMIT ? OFFSET ?""",
-            params + [per_page, (page - 1) * per_page]).fetchall()
+        where = 'WHERE ' + ' AND '.join(clauses)
+        if query_error:
+            total, rows = 0, []
+        else:
+            total = c.execute(
+                f'SELECT COUNT(*) n FROM events e '
+                f'LEFT JOIN targets t ON t.id=e.target_id {where}',
+                params).fetchone()['n']
+            rows = c.execute(
+                f"""SELECT e.*, t.name AS target_name FROM events e
+                    LEFT JOIN targets t ON t.id=e.target_id {where}
+                    ORDER BY e.received_at DESC, e.id DESC
+                    LIMIT ? OFFSET ?""",
+                params + [per_page, (page - 1) * per_page]).fetchall()
+        t_clause, t_params = scopemod.clause('id', _scope(c))
         targets = c.execute(
-            'SELECT id,name FROM targets ORDER BY name').fetchall()
-        return render_template('events.html', rows=rows, filters=filters,
-                               page=page, total=total, per_page=per_page,
-                               targets=targets,
-                               event_types=sorted(EVENT_TYPES))
+            f'SELECT id,name FROM targets WHERE {t_clause} '
+            'ORDER BY name', t_params).fetchall()
+        try:
+            current_query = entities.page_query(
+                'events', filters, filters['q'])
+        except entities.QueryError:
+            current_query = filters['q']
+        return render_template(
+            'events.html', rows=rows, filters=filters,
+            page=page, total=total, per_page=per_page,
+            targets=targets, event_types=sorted(EVENT_TYPES),
+            query_error=query_error,
+            saved_searches=entities.list_saved_searches(
+                c, g.user, _scope(c), kind='events'),
+            current_query=current_query)
+
+    # --------------------------------- entity pages + saved searches
+    # Phase 6: one page per user/IP/service entity, scoped like
+    # every other data read. An entity with no data in the
+    # viewer's scope renders the same honest empty state as a
+    # nonexistent entity (200, no existence oracle across scopes;
+    # see DECISIONS). Field values pivot into pre-filtered
+    # Events/Incidents views via the mini query syntax.
+    def _entity_page(entity_type, key):
+        c = conn()
+        scope = _scope(c)
+        key = (key or '').strip()[:128]
+        summary = entities.entity_summary(c, scope, entity_type,
+                                          key)
+        timeline_items, next_cursor = [], None
+        peer_map = {}
+        cursor_error = ''
+        if summary['has_data']:
+            try:
+                timeline_items, next_cursor = entities.timeline(
+                    c, scope, entity_type, key,
+                    cursor=request.args.get('cursor') or None)
+            except entities.QueryError as exc:
+                cursor_error = str(exc)
+            peer_map = entities.peers(c, scope, entity_type, key)
+        return render_template(
+            'entity.html', summary=summary,
+            timeline_items=timeline_items,
+            next_cursor=next_cursor, peers=peer_map,
+            cursor_error=cursor_error)
+
+    @app.route('/entities/user/<path:key>')
+    @login_required
+    def entity_user(key):
+        return _entity_page('user', key)
+
+    @app.route('/entities/ip/<path:key>')
+    @login_required
+    def entity_ip(key):
+        return _entity_page('ip', key)
+
+    @app.route('/entities/service/<path:key>')
+    @login_required
+    def entity_service(key):
+        return _entity_page('service', key)
+
+    def _saved_redirect(kind):
+        return redirect(url_for(
+            'events' if kind == 'events' else 'incidents'))
+
+    @app.route('/saved-searches', methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def saved_search_create():
+        c = conn()
+        kind = request.form.get('kind', 'events')
+        try:
+            entities.create_saved_search(
+                c, g.user, _scope(c),
+                request.form.get('name', ''), kind,
+                request.form.get('query', ''),
+                shared=request.form.get('shared') == 'yes')
+            c.commit()
+            flash('Saved search stored. It always runs under '
+                  'your own target scope; sharing never widens '
+                  'what anyone can see.')
+        except entities.QueryError as exc:
+            c.rollback()
+            flash(f'Saved search not stored: {exc}')
+        return _saved_redirect(kind)
+
+    @app.route('/saved-searches/<int:search_id>/edit',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def saved_search_edit(search_id):
+        c = conn()
+        saved = entities.get_saved_search(c, search_id, g.user,
+                                          _scope(c))
+        if saved is None:
+            abort(404)
+        if not saved['is_owner']:
+            abort(403)  # visible shared search: owner-only edit
+        kind = request.form.get('kind', saved['kind'])
+        try:
+            entities.update_saved_search(
+                c, g.user, _scope(c), search_id,
+                request.form.get('name', ''), kind,
+                request.form.get('query', ''),
+                shared=request.form.get('shared') == 'yes')
+            c.commit()
+            flash('Saved search updated.')
+        except entities.QueryError as exc:
+            c.rollback()
+            flash(f'Saved search not updated: {exc}')
+        return _saved_redirect(kind)
+
+    @app.route('/saved-searches/<int:search_id>/delete',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def saved_search_delete(search_id):
+        c = conn()
+        saved = entities.get_saved_search(c, search_id, g.user,
+                                          _scope(c))
+        if saved is None:
+            abort(404)
+        if not saved['is_owner']:
+            abort(403)
+        entities.delete_saved_search(c, g.user, search_id)
+        c.commit()
+        flash('Saved search deleted.')
+        return _saved_redirect(saved['kind'])
+
+    @app.route('/saved-searches/<int:search_id>/run')
+    @login_required
+    def saved_search_run(search_id):
+        c = conn()
+        saved = entities.get_saved_search(c, search_id, g.user,
+                                          _scope(c))
+        if saved is None:
+            abort(404)
+        # Runs through the normal search box, so the viewer's
+        # scope clause applies exactly as for a typed query.
+        return redirect(url_for(
+            'events' if saved['kind'] == 'events' else 'incidents',
+            q=saved['query']))
 
     @app.route('/incidents/<int:incident_id>')
     @login_required
@@ -1432,19 +2540,50 @@ def create_app(config=None):
             """SELECT i.*, t.name AS target_name FROM incidents i
                LEFT JOIN targets t ON t.id=i.target_id WHERE i.id=?""",
             (incident_id,)).fetchone()
-        if incident is None:
+        if incident is None or not scopemod.can_see(
+                _scope(c), incident['target_id']):
             abort(404)
+        ev_clause, ev_params = scopemod.clause('e.target_id',
+                                               _scope(c))
         timeline = c.execute(
-            """SELECT e.* FROM events e JOIN incident_events ie
-               ON ie.event_id=e.id WHERE ie.incident_id=? ORDER BY e.ts""",
-            (incident_id,)).fetchall()
+            f"""SELECT e.* FROM events e JOIN incident_events ie
+               ON ie.event_id=e.id WHERE ie.incident_id=?
+               AND {ev_clause} ORDER BY e.ts""",
+            [incident_id] + ev_params).fetchall()
         history = c.execute(
             'SELECT * FROM triage_history WHERE incident_id=? ORDER BY id DESC',
             (incident_id,)).fetchall()
         lang = 'ar' if request.args.get('lang') == 'ar' else 'en'
+        assignee_name = None
+        if incident['assignee_id']:
+            row = c.execute('SELECT username FROM users WHERE id=?',
+                            (incident['assignee_id'],)).fetchone()
+            assignee_name = row['username'] if row else None
         return render_template(
             'incident_detail.html', incident=incident, timeline=timeline,
             history=history,
+            # Phase 7 case panel: priority/assignee/SLA, notes,
+            # links + same-entity suggestions, evidence snapshot
+            # (or labelled current evidence), merged timeline.
+            case_sla=cases.sla_state(incident),
+            case_priority=incident['priority'] or
+            cases.priority_for_severity(incident['severity']),
+            assignee_name=assignee_name,
+            assignable=cases.assignable_users(
+                c, incident['target_id']),
+            notes=cases.list_notes(c, incident_id),
+            linked=cases.linked_incidents(c, incident_id,
+                                          _scope(c)),
+            link_suggestions=cases.link_suggestions(
+                c, incident, _scope(c)),
+            evidence=cases.evidence_view(c, incident),
+            case_timeline=cases.incident_timeline(c, incident_id),
+            # Phase 5: "why this score" contributors on risk
+            # incidents (None for other incidents), scoped.
+            risk_detail=risk.incident_risk_detail(
+                c, _scope(c), incident),
+            enrichment=enrich.incident_enrichment(c, incident,
+                                                  timeline),
             explanation=llm_guardrails.explain(
                 incident, [e['evidence'] for e in timeline], lang),
             lang=lang)
@@ -1459,18 +2598,15 @@ def create_app(config=None):
                                'FALSE_POSITIVE'):
             abort(400, 'bad disposition')
         c = conn()
-        if c.execute('SELECT id FROM incidents WHERE id=?',
-                     (incident_id,)).fetchone() is None:
+        row = c.execute('SELECT * FROM incidents WHERE id=?',
+                        (incident_id,)).fetchone()
+        if row is None or not scopemod.can_see(_scope(c),
+                                               row['target_id']):
             abort(404)
-        c.execute('UPDATE incidents SET disposition=? WHERE id=?',
-                  (disposition, incident_id))
-        c.execute(
-            'INSERT INTO triage_history(incident_id,analyst,disposition,notes,'
-            'created_at) VALUES(?,?,?,?,?)',
-            (incident_id, g.user['username'], disposition,
-             redact_text(notes), dbmod.now_iso()))
-        dbmod.audit(c, g.user['username'], 'triage',
-                    f'incident {incident_id} -> {disposition}')
+        # Phase 7: stamps acked/contained/resolved, counts
+        # reopens, writes triage history + audit (same as before).
+        cases.apply_disposition(c, row, disposition,
+                                g.user['username'], notes=notes)
         c.commit()
         flash('Triage decision saved. CONTAINED documents a human action; '
               'the system blocked nothing.')
@@ -1480,7 +2616,12 @@ def create_app(config=None):
     @role_required('Admin', 'Analyst')
     def export_csv():
         c = conn()
-        rows = c.execute('SELECT * FROM incidents ORDER BY id').fetchall()
+        clause, params = scopemod.clause('target_id', _scope(c))
+        clause += (' AND COALESCE(target_id,-1) NOT IN '
+                   '(SELECT id FROM targets WHERE is_selftest=1)')
+        rows = c.execute(
+            f'SELECT * FROM incidents WHERE {clause} ORDER BY id',
+            params).fetchall()
         out = io.StringIO()
         writer = csv.writer(out)
         writer.writerow(['id', 'title', 'severity', 'risk_score', 'username',
@@ -1506,12 +2647,237 @@ def create_app(config=None):
     @role_required('Admin', 'Analyst')
     def export_pdf():
         c = conn()
-        rows = c.execute('SELECT * FROM incidents ORDER BY id').fetchall()
+        clause, params = scopemod.clause('target_id', _scope(c))
+        clause += (' AND COALESCE(target_id,-1) NOT IN '
+                   '(SELECT id FROM targets WHERE is_selftest=1)')
+        rows = c.execute(
+            f'SELECT * FROM incidents WHERE {clause} ORDER BY id',
+            params).fetchall()
         dbmod.audit(c, g.user['username'], 'export_incidents_pdf')
         c.commit()
         return Response(incidents_pdf(rows), mimetype='application/pdf',
                         headers={'Content-Disposition':
                                  'attachment; filename=incidents.pdf'})
+
+    # ------------------------------------------- cases + assets
+    # Phase 7: notes/assignment/priority/links/exports on the
+    # incident (scoped, Admin/Analyst writes, Viewer read-only),
+    # plus the assets page (scoped read, Admin confirm/edit and
+    # maintenance windows). Out-of-scope ids are 404, never 403.
+    def _scoped_incident(c, incident_id):
+        row = c.execute('SELECT * FROM incidents WHERE id=?',
+                        (incident_id,)).fetchone()
+        if row is None or not scopemod.can_see(_scope(c),
+                                               row['target_id']):
+            abort(404)
+        return row
+
+    @app.route('/incidents/<int:incident_id>/notes',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def incident_note_create(incident_id):
+        c = conn()
+        _scoped_incident(c, incident_id)
+        try:
+            cases.add_note(c, incident_id, g.user,
+                           request.form.get('body', ''))
+            c.commit()
+            flash('Note added. Notes are append-only; correct a '
+                  'mistake with a new note. / أُضيفت الملاحظة؛ '
+                  'الملاحظات لا تُعدَّل، صحّح بملاحظة جديدة.')
+        except cases.CaseError as exc:
+            c.rollback()
+            flash(str(exc))
+        return redirect(url_for('incident_detail',
+                                incident_id=incident_id))
+
+    @app.route('/incidents/<int:incident_id>/assign',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def incident_assign(incident_id):
+        c = conn()
+        incident = _scoped_incident(c, incident_id)
+        try:
+            cases.assign_incident(
+                c, incident, request.form.get('assignee_id', ''),
+                g.user['username'])
+            c.commit()
+            flash('Assignee updated. / حُدّث المسؤول عن الحالة.')
+        except cases.CaseError as exc:
+            c.rollback()
+            flash(str(exc))
+        return redirect(url_for('incident_detail',
+                                incident_id=incident_id))
+
+    @app.route('/incidents/<int:incident_id>/priority',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def incident_priority(incident_id):
+        c = conn()
+        incident = _scoped_incident(c, incident_id)
+        try:
+            cases.set_priority(c, incident,
+                               request.form.get('priority', ''),
+                               g.user['username'])
+            c.commit()
+            flash('Priority updated. / حُدّثت الأولوية.')
+        except cases.CaseError as exc:
+            c.rollback()
+            flash(str(exc))
+        return redirect(url_for('incident_detail',
+                                incident_id=incident_id))
+
+    @app.route('/incidents/<int:incident_id>/links',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def incident_link_create(incident_id):
+        c = conn()
+        incident = _scoped_incident(c, incident_id)
+        try:
+            cases.link_incidents(
+                c, incident, request.form.get('other_id', ''),
+                g.user['username'], _scope(c))
+            c.commit()
+            flash('Incidents linked. / رُبطت الحادثتان.')
+        except cases.CaseError as exc:
+            c.rollback()
+            flash(str(exc))
+        return redirect(url_for('incident_detail',
+                                incident_id=incident_id))
+
+    @app.route('/incidents/<int:incident_id>/links/'
+               '<int:other_id>/delete', methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def incident_link_delete(incident_id, other_id):
+        c = conn()
+        incident = _scoped_incident(c, incident_id)
+        cases.unlink_incidents(c, incident, other_id,
+                               g.user['username'])
+        c.commit()
+        flash('Link removed. / أُزيل الربط.')
+        return redirect(url_for('incident_detail',
+                                incident_id=incident_id))
+
+    @app.route('/incidents/<int:incident_id>/export.json')
+    @role_required('Admin', 'Analyst')
+    def incident_export_json(incident_id):
+        c = conn()
+        incident = _scoped_incident(c, incident_id)
+        payload = cases.case_export(c, incident, _scope(c))
+        dbmod.audit(c, g.user['username'], 'case_export_json',
+                    f'incident={incident_id}')
+        c.commit()
+        return Response(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            mimetype='application/json', headers={
+                'Content-Disposition':
+                f'attachment; filename=case-{incident_id}.json'})
+
+    @app.route('/incidents/<int:incident_id>/export.pdf')
+    @role_required('Admin', 'Analyst')
+    def incident_export_pdf(incident_id):
+        c = conn()
+        incident = _scoped_incident(c, incident_id)
+        payload = cases.case_export(c, incident, _scope(c))
+        dbmod.audit(c, g.user['username'], 'case_export_pdf',
+                    f'incident={incident_id}')
+        c.commit()
+        return Response(case_pdf(payload),
+                        mimetype='application/pdf', headers={
+                            'Content-Disposition':
+                            'attachment; '
+                            f'filename=case-{incident_id}.pdf'})
+
+    @app.route('/assets')
+    @login_required
+    def assets_page():
+        c = conn()
+        scope = _scope(c)
+        t_clause, t_params = scopemod.clause('id', scope)
+        targets = c.execute(
+            f'SELECT id,name FROM targets WHERE {t_clause} '
+            'AND COALESCE(is_selftest,0)=0 ORDER BY name',
+            t_params).fetchall()
+        return render_template(
+            'assets.html', assets=cases.list_assets(c, scope),
+            maintenance=cases.list_maintenance_windows(c, scope),
+            targets=targets,
+            usage_budget=phase10.usage_vs_budget(c, scope),
+            unconfirmed=cases.unconfirmed_asset_count(c, scope))
+
+    @app.route('/assets/<int:asset_id>', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def asset_update(asset_id):
+        c = conn()
+        try:
+            cases.update_asset(
+                c, asset_id,
+                criticality=request.form.get('criticality', ''),
+                data_class=request.form.get('data_class', ''),
+                expected_heartbeat_seconds=request.form.get(
+                    'expected_heartbeat_seconds', ''),
+                owner=request.form.get('owner', ''),
+                confirmed=request.form.get('confirmed') == 'yes',
+                actor=g.user['username'],
+                daily_budget_cost=request.form.get(
+                    'daily_budget_cost', ''))
+            c.commit()
+            flash('Asset saved. Only confirmed assets affect '
+                  'risk points, severity floors and silence '
+                  'detection. / حُفظ الأصل؛ الأصول المؤكدة فقط '
+                  'تؤثر في النقاط وكشف الصمت.')
+        except cases.CaseError as exc:
+            c.rollback()
+            flash(str(exc))
+        return redirect(url_for('assets_page'))
+
+    @app.route('/assets/maintenance', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def maintenance_create():
+        c = conn()
+        target_id = request.form.get('target_id', '')
+        if not target_id.isdigit() or c.execute(
+                'SELECT 1 FROM targets WHERE id=?',
+                (int(target_id),)).fetchone() is None:
+            abort(404)
+        try:
+            cases.create_maintenance_window(
+                c, target_id=int(target_id),
+                service=request.form.get('service', ''),
+                starts_at=request.form.get('starts_at', ''),
+                ends_at=request.form.get('ends_at', ''),
+                reason=request.form.get('reason', ''),
+                actor=g.user['username'])
+            c.commit()
+            flash('Maintenance window saved; silence detection '
+                  'is suppressed inside it. / حُفظت نافذة '
+                  'الصيانة؛ كشف الصمت متوقف داخلها.')
+        except cases.CaseError as exc:
+            c.rollback()
+            flash(str(exc))
+        return redirect(url_for('assets_page'))
+
+    @app.route('/assets/maintenance/<int:window_id>/delete',
+               methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def maintenance_delete(window_id):
+        c = conn()
+        cases.delete_maintenance_window(c, window_id,
+                                        g.user['username'])
+        c.commit()
+        flash('Maintenance window deleted. / حُذفت نافذة الصيانة.')
+        return redirect(url_for('assets_page'))
 
     # ------------------------------------------------------------- targets
     def _new_key(c, target_id):
@@ -1524,14 +2890,26 @@ def create_app(config=None):
         return f'{key_id}.{secret}'
 
     @app.route('/targets')
-    @role_required('Admin')
+    @login_required
     def targets():
-        rows = conn().execute('SELECT * FROM targets ORDER BY name').fetchall()
+        # Admin: every target + key management. Analyst/Viewer: only
+        # assigned targets, and key columns are not even selected,
+        # so no key material can render for them (Phase 2).
+        c = conn()
+        if scopemod.is_admin(g.user):
+            rows = c.execute(
+                'SELECT * FROM targets ORDER BY name').fetchall()
+        else:
+            clause, params = scopemod.clause('id', _scope(c))
+            rows = c.execute(
+                'SELECT id,name,url,revoked,last_used_at FROM targets '
+                f'WHERE {clause} ORDER BY name', params).fetchall()
         return render_template('targets.html', rows=rows, new_key=None)
 
     @app.route('/targets', methods=['POST'])
     @role_required('Admin')
     @csrf_protect
+    @stepup_required
     def create_target():
         name = request.form.get('name', '').strip()[:128]
         url = request.form.get('url', '').strip()[:512]
@@ -1553,6 +2931,7 @@ def create_app(config=None):
     @app.route('/targets/<int:target_id>/rotate', methods=['POST'])
     @role_required('Admin')
     @csrf_protect
+    @stepup_required
     def rotate_target(target_id):
         c = conn()
         row = c.execute('SELECT * FROM targets WHERE id=?',
@@ -1569,6 +2948,7 @@ def create_app(config=None):
     @app.route('/targets/<int:target_id>/revoke', methods=['POST'])
     @role_required('Admin')
     @csrf_protect
+    @stepup_required
     def revoke_target(target_id):
         c = conn()
         row = c.execute('SELECT * FROM targets WHERE id=?',
@@ -1583,17 +2963,77 @@ def create_app(config=None):
     @app.route('/audit-log')
     @role_required('Admin')
     def audit_log():
-        rows = conn().execute(
-            'SELECT * FROM audit_log ORDER BY id DESC LIMIT 200').fetchall()
-        return render_template('audit_log.html', rows=rows)
+        c = conn()
+        rows = c.execute(
+            'SELECT * FROM audit_log ORDER BY id DESC LIMIT 200'
+        ).fetchall()
+        checkpoints = []
+        try:
+            checkpoints = c.execute(
+                'SELECT * FROM audit_checkpoints ORDER BY day DESC '
+                'LIMIT 14').fetchall()
+        except Exception:
+            checkpoints = []
+        return render_template(
+            'audit_log.html', rows=rows,
+            chain=phase10.verify_audit_chain(c),
+            checkpoints=checkpoints)
+
+    # ------------------------------------------------- status (Phase 9)
+    def _ops_status():
+        cfg = ops.resolve_config(
+            {key: app.config.get(key) for key in ops.CONFIG_KEYS})
+        worker = app.extensions.get('notify_worker')
+        sched = app.extensions.get('ops_scheduler')
+        return ops.collect_status(
+            conn(), cfg, worker_states={
+                'notification_worker': {
+                    'running': bool(worker and worker._thread
+                                    .is_alive())},
+                'ops_scheduler': {
+                    'running': bool(sched and sched.alive),
+                    'holds_lease': bool(sched
+                                        and sched.holds_lease)},
+            })
+
+    @app.route('/status')
+    @role_required('Admin')
+    def status_page():
+        status = _ops_status()
+        c = conn()
+        dbmod.audit(c, g.user['username'], 'ops_status_viewed',
+                    'page')
+        c.commit()
+        return render_template('status.html', status=status)
+
+    @app.route('/api/v2/status')
+    @role_required('Admin')
+    def api_status():
+        status = _ops_status()
+        c = conn()
+        dbmod.audit(c, g.user['username'], 'ops_status_viewed',
+                    'api')
+        c.commit()
+        return status
 
     # ------------------------------------------------------------- api / sse
     @app.route('/api/health/detail')
     @login_required
     def health_detail():
         c = conn()
-        return {'counters': dbmod.counters(c),
-                'targets': [dict(h) for h in _target_health(c)],
+        scope = _scope(c)
+        return {'counters': (dbmod.counters(c) if scope is None
+                             else None),
+                'counters_note': (None if scope is None else
+                                  'global ingest counters are '
+                                  'Admin-only; they cannot be split '
+                                  'per target'),
+                'targets': [dict(h) for h in _target_health(c, scope)],
+                'enrichment': (enrich.status(c) if scope is None
+                               else {
+                                   'available': enrich.status(
+                                       c)['available'],
+                                   'stale': enrich.status(c)['stale']}),
                 'lab_mode': app.config['LAB_MODE']}
 
     @app.route('/api/stream')
@@ -1602,22 +3042,36 @@ def create_app(config=None):
         """Authenticated SSE: snapshot, then new events/incidents as they
         land, with heartbeats. ?once=1 returns one snapshot (tests)."""
         once = bool(request.args.get('once'))
+        stream_user = {'id': g.user['id'], 'role': g.user['role']}
+
+        def _stream_scope(c):
+            # Re-read assignments on every poll so an unassignment
+            # takes effect on a live stream, not just next login.
+            return scopemod.visible_target_ids(c, stream_user)
 
         def snapshot(c):
+            clause, params = scopemod.clause('target_id',
+                                             _stream_scope(c))
+            clause += (' AND COALESCE(target_id,-1) NOT IN '
+                       '(SELECT id FROM targets '
+                       'WHERE is_selftest=1)')
             return {
                 'events': c.execute(
-                    'SELECT COUNT(*) n FROM events').fetchone()['n'],
+                    f'SELECT COUNT(*) n FROM events WHERE {clause}',
+                    params).fetchone()['n'],
                 'incidents': c.execute(
-                    'SELECT COUNT(*) n FROM incidents').fetchone()['n'],
+                    f'SELECT COUNT(*) n FROM incidents WHERE {clause}',
+                    params).fetchone()['n'],
                 'open_incidents': c.execute(
-                    "SELECT COUNT(*) n FROM incidents "
-                    "WHERE disposition='OPEN'").fetchone()['n'],
+                    'SELECT COUNT(*) n FROM incidents '
+                    f"WHERE disposition='OPEN' AND {clause}",
+                    params).fetchone()['n'],
                 'last_event_id': c.execute(
-                    'SELECT COALESCE(MAX(id),0) n FROM events'
-                ).fetchone()['n'],
+                    'SELECT COALESCE(MAX(id),0) n FROM events '
+                    f'WHERE {clause}', params).fetchone()['n'],
                 'last_incident_id': c.execute(
-                    'SELECT COALESCE(MAX(id),0) n FROM incidents'
-                ).fetchone()['n'],
+                    'SELECT COALESCE(MAX(id),0) n FROM incidents '
+                    f'WHERE {clause}', params).fetchone()['n'],
                 'generated_at': dbmod.now_iso(),
             }
 
@@ -1633,14 +3087,34 @@ def create_app(config=None):
                 idle = 0
                 while True:
                     time.sleep(2)
+                    clause, params = scopemod.clause(
+                        'target_id', _stream_scope(c))
+                    clause += (' AND COALESCE(target_id,-1) '
+                               'NOT IN (SELECT id FROM targets '
+                               'WHERE is_selftest=1)')
                     new_events = c.execute(
                         'SELECT id,event_type,username,source_ip,'
                         'received_at,synthetic FROM events WHERE id>? '
-                        'ORDER BY id LIMIT 50', (last_event,)).fetchall()
+                        f'AND {clause} '
+                        'ORDER BY id LIMIT 50',
+                        [last_event] + params).fetchall()
                     new_incidents = c.execute(
                         'SELECT id,title,severity,risk_score,method,'
                         'synthetic FROM incidents WHERE id>? '
-                        'ORDER BY id LIMIT 50', (last_incident,)).fetchall()
+                        f'AND {clause} '
+                        'ORDER BY id LIMIT 50',
+                        [last_incident] + params).fetchall()
+                    # Advance cursors past out-of-scope rows too, so
+                    # they are not rescanned forever; their ids alone
+                    # reveal nothing (snapshot counts stay scoped).
+                    if len(new_events) < 50:
+                        last_event = max(last_event, c.execute(
+                            'SELECT COALESCE(MAX(id),0) n FROM events'
+                        ).fetchone()['n'])
+                    if len(new_incidents) < 50:
+                        last_incident = max(last_incident, c.execute(
+                            'SELECT COALESCE(MAX(id),0) n FROM incidents'
+                        ).fetchone()['n'])
                     if new_events or new_incidents:
                         idle = 0
                         last_event = max(
@@ -1663,6 +3137,575 @@ def create_app(config=None):
 
         return Response(gen(), mimetype='text/event-stream', headers={
             'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+
+    # ------------------------------------------- training + rule modes
+    # Production (not lab): Admin-only, CSRF on every state change,
+    # every action audited inside training.py / detection.py.
+    @app.route('/training')
+    @role_required('Admin')
+    def training_page():
+        c = conn()
+        ai_info, ai_error = training.ai_status(
+            app.config['AI_MODEL_PATH'])
+        stat_info, stat_error = training.statistical_status(
+            app.config['MODEL_PATH'])
+        return render_template(
+            'training.html', ai_model=ai_info, ai_error=ai_error,
+            stat_model=stat_info, stat_error=stat_error,
+            sklearn_available=ai_anomaly.sklearn_available(),
+            targets=c.execute(
+                'SELECT id,name FROM targets WHERE '
+                + scopemod.clause('id', _scope(c))[0]
+                + ' AND COALESCE(is_selftest,0)=0 ORDER BY name',
+                scopemod.clause('id', _scope(c))[1]).fetchall(),
+            runs=training.recent_runs(c),
+            default_window=training.DEFAULT_WINDOW_DAYS,
+            min_events=app.config['TRAIN_MIN_EVENTS'],
+            min_span_days=app.config['TRAIN_MIN_SPAN_DAYS'])
+
+    def _training_form():
+        try:
+            window_days = int(request.form.get(
+                'window_days', training.DEFAULT_WINDOW_DAYS))
+        except ValueError:
+            window_days = -1  # training guardrail refuses with message
+        raw_target = request.form.get('target_id', '').strip()
+        try:
+            target_id = int(raw_target) if raw_target else None
+        except ValueError:
+            target_id = -1
+        return {
+            'window_days': window_days, 'target_id': target_id,
+            'confirmed': request.form.get(
+                'confirm_poison_warning') == 'yes',
+            'min_count': app.config['TRAIN_MIN_EVENTS'],
+            'min_span': app.config['TRAIN_MIN_SPAN_DAYS'],
+        }
+
+    @app.route('/training/ai', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    def training_ai():
+        try:
+            result = training.train_ai(
+                conn(), actor=g.user['username'],
+                model_path=app.config['AI_MODEL_PATH'],
+                **_training_form())
+            flash(f"AI model (Isolation Forest) trained on "
+                  f"{result['events_used']} live events "
+                  f"({result['events_excluded']} excluded as tied to "
+                  f"open/contained incidents). It now scores new "
+                  f"events in production; nothing is blocked.")
+        except training.TrainingRefused as exc:
+            flash(f'Training refused: {exc}')
+        return redirect(url_for('training_page'))
+
+    @app.route('/training/statistical', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    def training_statistical():
+        try:
+            result = training.train_statistical(
+                conn(), actor=g.user['username'],
+                model_path=app.config['MODEL_PATH'],
+                **_training_form())
+            flash(f"Statistical baseline trained on "
+                  f"{result['events_used']} live events "
+                  f"({result['events_excluded']} excluded as tied to "
+                  f"open/contained incidents). Its rule starts in "
+                  f"monitor mode; promote it on the Rules page when "
+                  f"its shadow hits look right.")
+        except training.TrainingRefused as exc:
+            flash(f'Training refused: {exc}')
+        return redirect(url_for('training_page'))
+
+    @app.route('/rules')
+    @role_required('Admin')
+    def rules_page():
+        c = conn()
+        quality = (phase10.rule_quality(c, scope=_scope(c))
+                   if phase10.config()['rule_stats_enabled']
+                   else [])
+        return render_template(
+            'rules.html', rules=detection.list_rules(c, scope=_scope(c)),
+            hits=detection.recent_rule_hits(c, scope=_scope(c)),
+            quality=quality,
+            monitor_days=app.config['RULE_MONITOR_DAYS'])
+
+    @app.route('/rules/<rule_id>/promote', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def rule_promote(rule_id):
+        c = conn()
+        try:
+            detection.promote_rule(
+                c, rule_id, g.user['username'],
+                days=app.config['RULE_MONITOR_DAYS'])
+            c.commit()
+            flash(f'Rule {rule_id} promoted to enforce: it now '
+                  'creates incidents. Recorded in the audit log.')
+        except ValueError as exc:
+            c.rollback()
+            dbmod.audit(c, g.user['username'],
+                        'rule_promotion_refused', str(exc))
+            c.commit()
+            flash(f'Promotion refused: {exc}')
+        return redirect(url_for('rules_page'))
+
+    @app.route('/rules/<rule_id>/demote', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def rule_demote(rule_id):
+        c = conn()
+        try:
+            detection.demote_rule(c, rule_id, g.user['username'])
+            c.commit()
+            flash(f'Rule {rule_id} moved to monitor mode: it records '
+                  'shadow hits only, no incidents. Recorded in the '
+                  'audit log.')
+        except ValueError as exc:
+            c.rollback()
+            flash(f'Demotion refused: {exc}')
+        return redirect(url_for('rules_page'))
+
+    # ------------------------------------------------- notifications
+    # Phase 3: channel management + delivery log. Scoped like every
+    # other data page: global channels are Admin-only, target
+    # channels need the target assigned; managing (test/toggle/
+    # delete) additionally requires creator-or-Admin. Secrets are
+    # encrypted at rest and only ever shown masked.
+    def _notify_cfg():
+        return notify.resolve_config(
+            {key: app.config.get(key) for key in notify.CONFIG_KEYS})
+
+    def _manageable_channel(c, channel_id):
+        channel = notify.get_channel(c, channel_id)
+        if channel is None or not notify.channel_visible(
+                channel, _scope(c)):
+            abort(404)
+        if not scopemod.is_admin(g.user) \
+                and channel['created_by'] != g.user['username']:
+            abort(403)
+        return channel
+
+    @app.route('/notifications')
+    @login_required
+    def notifications_page():
+        c = conn()
+        scope = _scope(c)
+        clause, params = scopemod.clause('id', scope)
+        return render_template(
+            'notifications.html',
+            channels=notify.list_channels(c, scope, cfg=_notify_cfg()),
+            log=notify.recent_log(c, scope),
+            targets=c.execute(
+                f'SELECT id,name FROM targets WHERE {clause} '
+                'AND COALESCE(is_selftest,0)=0 ORDER BY name',
+                params).fetchall(),
+            encryption_ready=notify.encryption_configured(
+                _notify_cfg()),
+            is_admin=scopemod.is_admin(g.user))
+
+    @app.route('/notifications/channels', methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    @stepup_required
+    def notification_channel_create():
+        c = conn()
+        raw_target = request.form.get('target_id', '').strip()
+        if raw_target:
+            try:
+                target_id = int(raw_target)
+            except ValueError:
+                abort(400, 'bad target')
+            if not scopemod.can_see(_scope(c), target_id):
+                abort(404)
+        else:
+            if not scopemod.is_admin(g.user):
+                abort(403, 'only an Admin manages global channels')
+            target_id = None
+        kind = request.form.get('kind', '')
+        config = {'name': request.form.get('name', '')}
+        if kind == 'telegram':
+            config.update(
+                bot_token=request.form.get('bot_token', ''),
+                chat_id=request.form.get('chat_id', ''))
+        elif kind == 'webhook':
+            config.update(
+                url=request.form.get('webhook_url', ''),
+                signing_secret=request.form.get('signing_secret', ''))
+        elif kind == 'email':
+            config.update(
+                smtp_host=request.form.get('smtp_host', ''),
+                smtp_port=request.form.get('smtp_port', '587'),
+                smtp_username=request.form.get('smtp_username', ''),
+                smtp_password=request.form.get('smtp_password', ''),
+                from_addr=request.form.get('from_addr', ''),
+                to_addrs=request.form.get('to_addrs', ''),
+                use_tls=request.form.get('use_tls') == 'yes',
+                use_ssl=request.form.get('use_ssl') == 'yes')
+        try:
+            notify.create_channel(
+                c, target_id=target_id, kind=kind, config=config,
+                min_severity=request.form.get('min_severity', 'high'),
+                quiet_hours=request.form.get('quiet_hours', ''),
+                secondary=request.form.get('secondary') == 'yes',
+                created_by=g.user['username'], cfg=_notify_cfg())
+            c.commit()
+            flash('Notification channel saved. Its secret is stored '
+                  'encrypted and shown masked only.')
+        except notify.NotifyError as exc:
+            c.rollback()
+            flash(f'Channel not saved: {exc}')
+        return redirect(url_for('notifications_page'))
+
+    @app.route('/notifications/channels/<int:channel_id>/test',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    @stepup_required
+    def notification_channel_test(channel_id):
+        c = conn()
+        _manageable_channel(c, channel_id)
+        try:
+            outbox_id = notify.enqueue_test(
+                c, channel_id, g.user['username'], cfg=_notify_cfg())
+            c.commit()
+        except notify.NotifyError as exc:
+            c.rollback()
+            flash(f'Test not queued: {exc}')
+            return redirect(url_for('notifications_page'))
+        # Deliver now if the lease is free; if the worker holds it,
+        # the row is queued and the worker sends it within seconds.
+        notify.process_outbox_once(app.config['DB_PATH'],
+                                   cfg=_notify_cfg())
+        row = conn().execute(
+            'SELECT status,last_error FROM notification_outbox '
+            'WHERE id=?', (outbox_id,)).fetchone()
+        if row and row['status'] == 'sent':
+            flash('Test notification delivered.')
+        elif row and row['status'] == 'pending' and row['last_error']:
+            flash(f"Test delivery failed (will retry): "
+                  f"{row['last_error']}")
+        else:
+            flash('Test notification queued; the delivery worker '
+                  'will send it shortly. See the delivery log below.')
+        return redirect(url_for('notifications_page'))
+
+    @app.route('/notifications/channels/<int:channel_id>/toggle',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def notification_channel_toggle(channel_id):
+        c = conn()
+        channel = _manageable_channel(c, channel_id)
+        notify.set_channel_enabled(c, channel_id,
+                                   not channel['enabled'],
+                                   g.user['username'])
+        c.commit()
+        flash('Channel ' + ('disabled.' if channel['enabled']
+                            else 'enabled.'))
+        return redirect(url_for('notifications_page'))
+
+    @app.route('/notifications/channels/<int:channel_id>/delete',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    @stepup_required
+    def notification_channel_delete(channel_id):
+        c = conn()
+        _manageable_channel(c, channel_id)
+        notify.delete_channel(c, channel_id, g.user['username'])
+        c.commit()
+        flash('Channel deleted. Its delivery history stays in the '
+              'log below.')
+        return redirect(url_for('notifications_page'))
+
+
+    # --------------------------- Phase 10 differentiators
+    @app.route('/notifications/channels/<int:channel_id>/selftest',
+               methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    def notification_channel_selftest(channel_id):
+        c = conn()
+        channel = notify.get_channel(c, channel_id)
+        if channel is None or channel['is_selftest']:
+            abort(404)
+        notify.set_channel_selftest_enabled(
+            c, channel_id, not channel['selftest_enabled'],
+            g.user['username'])
+        c.commit()
+        flash('Channel ' + (
+            'will no longer receive a real self-test message.'
+            if channel['selftest_enabled'] else
+            'marked: it will receive one real test message on '
+            'each pipeline self-test run.'))
+        return redirect(url_for('notifications_page'))
+
+    @app.route('/honeytokens')
+    @role_required('Admin')
+    def honeytokens_page():
+        c = conn()
+        targets = c.execute(
+            'SELECT id,name FROM targets '
+            'WHERE COALESCE(is_selftest,0)=0 ORDER BY name'
+        ).fetchall()
+        return render_template(
+            'honeytokens.html',
+            honeytokens=phase10.list_honeytokens(c),
+            targets=targets,
+            enabled=phase10.config()['honeytokens_enabled'])
+
+    @app.route('/honeytokens', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def honeytoken_create():
+        c = conn()
+        target_raw = request.form.get('target_id', '')
+        if not target_raw.isdigit():
+            abort(404)
+        target = c.execute(
+            'SELECT id,is_selftest FROM targets WHERE id=?',
+            (int(target_raw),)).fetchone()
+        if target is None or target['is_selftest']:
+            abort(404)
+        try:
+            phase10.create_honeytoken(
+                c, target_id=int(target_raw),
+                kind=request.form.get('kind', ''),
+                label=request.form.get('label', ''),
+                path=request.form.get('path', ''),
+                key=request.form.get('key', ''),
+                actor=g.user['username'])
+            c.commit()
+            flash('Honeytoken saved. A match raises an immediate '
+                  'critical (P1) incident; nothing is blocked '
+                  'automatically. / حُفظ الطُعم؛ لمسه يرفع حادثة '
+                  'حرجة فورية P1.')
+        except phase10.Phase10Error as exc:
+            c.rollback()
+            flash(str(exc))
+        return redirect(url_for('honeytokens_page'))
+
+    @app.route('/honeytokens/<int:honeytoken_id>/toggle',
+               methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    def honeytoken_toggle(honeytoken_id):
+        c = conn()
+        row = c.execute(
+            'SELECT enabled FROM honeytokens WHERE id=?',
+            (honeytoken_id,)).fetchone()
+        if row is None:
+            abort(404)
+        phase10.set_honeytoken_enabled(
+            c, honeytoken_id, not row['enabled'],
+            g.user['username'])
+        c.commit()
+        flash('Honeytoken ' + ('disabled.' if row['enabled']
+                               else 'enabled.'))
+        return redirect(url_for('honeytokens_page'))
+
+    @app.route('/honeytokens/<int:honeytoken_id>/delete',
+               methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def honeytoken_delete(honeytoken_id):
+        c = conn()
+        if not phase10.delete_honeytoken(
+                c, honeytoken_id, g.user['username']):
+            abort(404)
+        c.commit()
+        flash('Honeytoken deleted.')
+        return redirect(url_for('honeytokens_page'))
+
+    @app.route('/selftest')
+    @role_required('Admin')
+    def selftest_page():
+        c = conn()
+        channels = notify.list_channels(c, None, cfg=_notify_cfg())
+        return render_template(
+            'selftest.html',
+            history=phase10.selftest_history(c),
+            channels=channels,
+            cfg=phase10.config())
+
+    @app.route('/selftest/run', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def selftest_run():
+        try:
+            result = phase10.run_selftest(
+                app, actor=g.user['username'])
+        except phase10.Phase10Error as exc:
+            flash(str(exc))
+            return redirect(url_for('selftest_page'))
+        if result['status'] == 'passed':
+            flash('Pipeline self-test passed: signed synthetic '
+                  'event ingested, incident created, notification '
+                  'outbox row written. / نجح اختبار خط الأنابيب.')
+        else:
+            flash('Pipeline self-test FAILED: '
+                  f"{result['checks']} {result['error']} "
+                  'An ops notification was enqueued.')
+        return redirect(url_for('selftest_page'))
+
+    @app.route('/digest')
+    @login_required
+    def digest_page():
+        c = conn()
+        digest = phase10.build_digest(c, g.user)
+        return render_template(
+            'digest.html', digest=digest,
+            text=phase10.digest_text(
+                digest, include_entity_keys=True),
+            channels=len(phase10.user_channels(c, g.user)),
+            cfg=phase10.config())
+
+    @app.route('/digest.pdf')
+    @login_required
+    def digest_pdf():
+        c = conn()
+        digest = phase10.build_digest(c, g.user)
+        dbmod.audit(c, g.user['username'], 'weekly_digest_pdf',
+                    f"week={digest['week']}")
+        c.commit()
+        return Response(
+            text_pdf(phase10.digest_pdf_lines(digest),
+                     title='Weekly security digest '
+                           f"{digest['week']}"),
+            mimetype='application/pdf', headers={
+                'Content-Disposition':
+                'attachment; filename=weekly-digest.pdf'})
+
+    @app.route('/digest/send', methods=['POST'])
+    @login_required
+    @csrf_protect
+    def digest_send():
+        c = conn()
+        try:
+            result = phase10.send_digest(
+                c, g.user, actor=g.user['username'])
+            c.commit()
+        except phase10.Phase10Error as exc:
+            c.rollback()
+            flash(str(exc))
+            return redirect(url_for('digest_page'))
+        if result['already_sent']:
+            flash('This week’s digest was already sent to '
+                  'your channels; it is not sent twice.')
+        elif result['channels']:
+            flash(f"Digest queued to {result['channels']} of "
+                  'your channel(s). / أُرسل الملخص إلى قنواتك.')
+        else:
+            flash('You have no enabled notification channel of '
+                  'your own yet, so nothing was queued. The PDF '
+                  'download above still works.')
+        return redirect(url_for('digest_page'))
+
+    # --------------------------------------- enrichment (v3 Phase 4)
+    @app.route('/enrichment')
+    @role_required('Admin')
+    def enrichment_page():
+        c = conn()
+        # Viewing status also re-checks database age (deduped ops
+        # notification when stale); fail-open.
+        try:
+            enrich.check_geoip_age(c)
+            c.commit()
+        except Exception:
+            c.rollback()
+        targets = c.execute(
+            'SELECT id, name FROM targets '
+            'WHERE COALESCE(is_selftest,0)=0 ORDER BY name'
+        ).fetchall()
+        return render_template(
+            'enrichment.html', status=enrich.status(c),
+            allowlist=enrich.list_allowlist(c), targets=targets,
+            geo_rules=enrich.GEO_RULE_IDS)
+
+    @app.route('/enrichment/allowlist', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    def enrichment_allowlist_create():
+        c = conn()
+        target_raw = request.form.get('target_id', '')
+        try:
+            target_id = int(target_raw) if target_raw else None
+        except ValueError:
+            abort(400, 'bad target')
+        if target_id is not None and c.execute(
+                'SELECT 1 FROM targets WHERE id=?',
+                (target_id,)).fetchone() is None:
+            abort(400, 'unknown target')
+        expires = request.form.get('expires_at', '')
+        if expires and 'T' not in expires:
+            expires += 'T23:59:59+00:00'
+        try:
+            enrich.add_allowlist(
+                c, kind=request.form.get('kind', ''),
+                value=request.form.get('value', ''),
+                rule_id=request.form.get('rule_id', ''),
+                target_id=target_id,
+                reason=request.form.get('reason', ''),
+                expires_at=expires, actor=g.user['username'])
+        except enrich.EnrichError as exc:
+            c.rollback()
+            flash(str(exc))
+            return redirect(url_for('enrichment_page'))
+        c.commit()
+        flash('Allowlist entry added. It suppresses only the '
+              'selected geo rule(s) until it expires.')
+        return redirect(url_for('enrichment_page'))
+
+    @app.route('/enrichment/allowlist/<int:entry_id>/delete',
+               methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    def enrichment_allowlist_delete(entry_id):
+        c = conn()
+        if enrich.delete_allowlist(c, entry_id, g.user['username']):
+            c.commit()
+            flash('Allowlist entry removed.')
+        else:
+            flash('Allowlist entry not found.')
+        return redirect(url_for('enrichment_page'))
+
+    @app.route('/incidents/<int:incident_id>/reputation',
+               methods=['POST'])
+    @role_required('Admin', 'Analyst')
+    @csrf_protect
+    def incident_reputation_refresh(incident_id):
+        c = conn()
+        row = c.execute('SELECT target_id, source_ip FROM incidents '
+                        'WHERE id=?', (incident_id,)).fetchone()
+        if row is None or not scopemod.can_see(_scope(c),
+                                               row['target_id']):
+            abort(404)
+        results = enrich.check_incident_reputation(
+            c, incident_id, force_external=True)
+        dbmod.audit(c, g.user['username'], 'reputation_refresh',
+                    f'incident={incident_id} '
+                    f'sources={len(results)}')
+        c.commit()
+        if results:
+            flash('Reputation updated from local lists'
+                  + (' and the external provider.'
+                     if any(r['source'] == 'external'
+                            for r in results) else '.'))
+        else:
+            flash('Reputation unavailable: no local list hit and '
+                  'the external provider is off, unconfigured, '
+                  'out of daily budget, or did not answer. '
+                  'Nothing was blocked.')
+        return redirect(url_for('incident_detail',
+                                incident_id=incident_id))
 
     # ------------------------------------------------------------- lab mode
     def lab_only(view):

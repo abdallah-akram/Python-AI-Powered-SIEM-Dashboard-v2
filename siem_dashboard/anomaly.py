@@ -129,13 +129,18 @@ def evaluate(model, events):
         score, reasons = score_event(model, event)
         if score > model.get('threshold', FLAG_THRESHOLD):
             flagged.append({
+                'event_pk': event.get('id'),
                 'event_id': event.get('event_id'),
+                'target_id': event.get('target_id'),
                 'event_type': event.get('event_type'),
                 'username': event.get('username') or '',
                 'source_ip': event.get('source_ip') or '',
+                'service': event.get('service') or '',
+                'ts': event.get('ts') or '',
                 'received_at': event.get('received_at') or '',
                 'synthetic': bool(event.get('synthetic')),
                 'score': score,
+                'threshold': model.get('threshold', FLAG_THRESHOLD),
                 'method': 'statistical',
                 'reasons': reasons or ['combined feature rarity above '
                                        'threshold'],
