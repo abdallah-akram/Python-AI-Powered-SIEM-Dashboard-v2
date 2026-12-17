@@ -10,7 +10,7 @@ if (-not (Test-Path $Python)) {
     throw "Virtual environment not found at $Python. Create it first (see docs/ALWAYS_ON.md)."
 }
 if (-not (Test-Path (Join-Path $ProjectRoot ".env"))) {
-    throw ".env not found in $ProjectRoot. Copy .env.example to .env and fill it first."
+    throw ".env not found in $ProjectRoot. Create .env manually (random SIEM_SECRET_KEY; SIEM_DOMAIN when ready; SIEM_COOKIE_SECURE=1 only with HTTPS) and fill it first."
 }
 
 # scripts\run_dashboard.py loads .env, then serves via waitress
