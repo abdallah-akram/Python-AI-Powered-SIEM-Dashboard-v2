@@ -1,0 +1,22 @@
+{
+  "comment": "Entity risk scoring weights (v3 Phase 5, docs/RISK_SCORING.md). points = round(incident risk_score * rule_weight * severity_multiplier * entity_factor * criticality). One high incident (risk ~80) at the default weight is ~32 points, so a single incident never crosses the default 100 threshold alone; accumulation does. Service entities get a reduced share because one service aggregates many actors. A rule weight of 0 disables that rule's points. Invalid or missing file: the dashboard logs a warning and uses these documented defaults; ingest never crashes. Edit + restart (or wait for the file mtime cache to refresh on next detection) to apply.",
+  "default_weight": 0.4,
+  "entity_factors": {
+    "ip": 1.0,
+    "service": 0.25,
+    "user": 1.0
+  },
+  "rule_weights": {
+    "ai_anomaly": 0.75,
+    "honeytoken_table_accessed": 0.8,
+    "login_to_data_attack_story": 1.25,
+    "statistical_baseline": 0.5
+  },
+  "severity_multipliers": {
+    "critical": 1.25,
+    "high": 1.0,
+    "low": 0.5,
+    "medium": 0.75
+  },
+  "version": 1
+}
