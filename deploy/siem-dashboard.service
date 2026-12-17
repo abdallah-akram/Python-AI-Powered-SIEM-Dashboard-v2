@@ -1,0 +1,31 @@
+[Unit]
+Description=Python AI-Powered SIEM dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=siem
+Group=siem
+WorkingDirectory=/opt/siem-dashboard
+EnvironmentFile=/opt/siem-dashboard/.env
+Environment=LAB_MODE=0
+Environment=SIEM_DB_PATH=/var/lib/siem-dashboard/siem_dashboard.db
+Environment=SIEM_MODEL_PATH=/var/lib/siem-dashboard/models/stat_baseline.json
+ExecStart=/opt/siem-dashboard/.venv/bin/gunicorn --bind 127.0.0.1:5000 --workers 2 --threads 4 --timeout 60 siem_dashboard.wsgi:app
+Restart=always
+RestartSec=5
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/siem-dashboard
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
