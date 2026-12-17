@@ -1,0 +1,11 @@
+# HTTPS reverse proxy example. Replace the domain via SIEM_DOMAIN in .env
+# and enable with: docker compose --profile https up -d
+# Caddy obtains a Let's Encrypt certificate automatically once DNS points
+# at this server and ports 80/443 are reachable. Until then, do not enable.
+{$SIEM_DOMAIN:siem.example.com} {
+	encode zstd gzip
+	reverse_proxy dashboard:5000
+	header {
+		-Server
+	}
+}

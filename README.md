@@ -142,6 +142,12 @@ SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_services_sender.py
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
+To keep the dashboard running always (Docker on a small VPS/EC2,
+Windows Scheduled Task, or systemd — gunicorn/waitress, never the Flask
+dev server, port 5000 never public), see `docs/ALWAYS_ON.md`.
+
+For API access from the monitored website/connector (target key,
+signed ingest, `scripts/api_client.py`), see `docs/API_ACCESS.md`.
 See `docs/PARTB_INTEGRATION.md` for the Part B service adapters,
 per-service owner enablement and hardening checklists,
 `docs/OWASP_COVERAGE.md` for the OWASP Top 10 mapping and exact

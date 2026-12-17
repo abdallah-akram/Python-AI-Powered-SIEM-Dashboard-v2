@@ -1,0 +1,68 @@
+# Always-on dashboard. Safe default: the dashboard port is bound to
+# 127.0.0.1 only. Public access goes through the optional Caddy HTTPS
+# profile (see docs/ALWAYS_ON.md) — never publish 5000 directly.
+services:
+  dashboard:
+    build: .
+    container_name: siem-dashboard
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      LAB_MODE: "0"
+      SIEM_DB_PATH: /data/siem_dashboard.db
+      SIEM_MODEL_PATH: /data/models/stat_baseline.json
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - siem-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Optional HTTPS reverse proxy. Enable ONLY when a real domain's DNS
+  # points at this server:  docker compose --profile https up -d
+  # Set SIEM_DOMAIN in .env first (see Caddyfile).
+  caddy:
+    image: caddy:2-alpine
+    container_name: siem-caddy
+    restart: unless-stopped
+    profiles: ["https"]
+    depends_on:
+      - dashboard
+    env_file:
+      - .env
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  siem-data:
+  caddy-data:
+  caddy-config:
