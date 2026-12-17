@@ -10,9 +10,11 @@ services:
       - .env
     environment:
       LAB_MODE: "0"
-      SIEM_DB_PATH: /data/siem_dashboard.db
-      SIEM_MODEL_PATH: /data/models/stat_baseline.json
-      SIEM_AI_MODEL_PATH: /data/models/ai_isolation_forest.json
+      # Single persistent data directory (database, models,
+      # backups). The named volume below is what makes redeploys
+      # keep the admin account, targets, API keys and events.
+      # `docker compose down` keeps it; `down -v` DELETES it.
+      SIEM_DATA_DIR: /data
     ports:
       - "127.0.0.1:5000:5000"
     volumes:

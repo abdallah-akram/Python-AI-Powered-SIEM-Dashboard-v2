@@ -2,3 +2,6 @@ flask>=3.0
 gunicorn>=22.0; sys_platform != "win32"
 waitress>=3.0; sys_platform == "win32"
 scikit-learn>=1.5,<1.8
+cryptography>=44,<52
+maxminddb==3.3.0
+pyotp==2.9.0
