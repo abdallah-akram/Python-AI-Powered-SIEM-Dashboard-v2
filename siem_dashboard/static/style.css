@@ -375,3 +375,6 @@ body{font-variant-numeric:tabular-nums}
 .wave-line{fill:none;stroke:#c4b5fd;stroke-width:2.4;stroke-linecap:round;
   filter:drop-shadow(0 0 5px rgba(167,139,250,.55))}
 .bar-rect{fill:#4f8ef7;filter:drop-shadow(0 0 7px rgba(96,165,250,.5))}
+
+.stackform{display:flex;flex-direction:column;gap:16px;margin:16px 0 24px}
+.stackform button{align-self:flex-start}
