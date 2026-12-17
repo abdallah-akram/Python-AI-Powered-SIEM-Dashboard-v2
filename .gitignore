@@ -12,6 +12,10 @@ models/*.json
 backups/
 *.bak
 exports/
+*.jsonl
+connector-spool/
+
+
 
 
 
