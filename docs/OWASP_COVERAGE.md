@@ -83,8 +83,8 @@ timeline are the analyst's evidence.
 ## Try it (synthetic only)
 
 ```bash
-SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_owasp_sender.py
-SIEM_API_KEY='keyid.secret' .venv/bin/python scripts/mock_owasp_sender.py --flood 320
+SIEM_API_KEY=<from-secret-manager> .venv/bin/python scripts/mock_owasp_sender.py
+SIEM_API_KEY=<from-secret-manager> .venv/bin/python scripts/mock_owasp_sender.py --flood 320
 ```
 
 Tests: `tests/test_owasp_ddos.py` (classifier per category + benign

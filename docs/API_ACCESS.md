@@ -44,7 +44,7 @@
 
 ```bash
 export SIEM_BASE_URL="https://siem.example.com"
-export SIEM_API_KEY="keyid.secret"
+export SIEM_API_KEY="<from-secret-manager>"
 python scripts/api_client.py
 ```
 
@@ -90,3 +90,14 @@ curl -X POST "$SIEM_BASE_URL/api/v2/ingest" \
 - المفتاح في مدير أسرار أو متغيرات بيئة، وممنوع في الشات أو Git.
 - ممنوع إرسال كلمات سر أو مفاتيح أو متغيرات GraphQL أو SQL خام أو بيانات كروت أو محتوى صوت.
 - تدوير المفتاح دورياً، وإلغاؤه فوراً لو اتشك فيه.
+
+
+## موصّل الموقع الحقيقي
+
+استخدم `scripts/website_connector.py` كنموذج في باك إند الموقع أو
+بجانبه: طابور دائم على القرص، `event_id` ثابت لإعادة إرسال آمنة،
+retry بتراجع تدريجي، dead-letter لأخطاء 4xx الدائمة، ونبضات
+`connector_heartbeat` عشان حالة الهدف توري Connected/LOST بصدق.
+اضبط `SIEM_BASE_URL` و`SIEM_API_KEY` و`SIEM_CONNECTOR_SPOOL` في
+البيئة/مدير الأسرار فقط. اختبار مرة واحدة:
+`python scripts/website_connector.py` ولازم يطبع queued=0.

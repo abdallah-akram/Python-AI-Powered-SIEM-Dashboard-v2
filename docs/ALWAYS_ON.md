@@ -15,13 +15,13 @@
   python -c "import secrets; print(secrets.token_hex(32))"
   ```
 
-- أول حساب Admin بيتنشأ مرة واحدة بأمر، ومفيش كلمة سر افتراضية:
-
-  ```bash
-  # Docker:
-  docker compose exec dashboard python -m siem_dashboard.cli create-user --username admin --role Admin
-  # (الأمر بيقرأ كلمة السر من متغير SIEM_NEW_USER_PASSWORD في البيئة)
-  ```
+- أول حساب Admin بتعمله بنفسك من صفحة `/setup` أول ما تفتح
+  الداشبورد ومفيش أي مستخدم. مفيش حساب أو كلمة سر افتراضية، والصفحة
+  بتتعطل نهائياً بعد أول حساب. كملها فوراً عبر HTTPS أو نفق SSH.
+  بديل CLI: `docker compose exec dashboard python -m siem_dashboard.cli create-user --username <name> --role Admin`
+  مع كلمة السر في متغير `SIEM_NEW_USER_PASSWORD` في بيئة الأمر فقط.
+  تغيير اليوزر والباسورد بعد كده من Account settings، وإدارة
+  المستخدمين من Users للأدمن.
 
 ## الطريقة أ — الموصى بها: سيرفر صغير + Docker
 
