@@ -1,8 +1,8 @@
 """Synthetic OWASP + flood fixtures through the real signed ingest.
 
 Usage:
-  SIEM_API_KEY='keyid.secret' python scripts/mock_owasp_sender.py [base_url]
-  SIEM_API_KEY='keyid.secret' python scripts/mock_owasp_sender.py --flood 320
+  SIEM_API_KEY=<from-secret-manager> python scripts/mock_owasp_sender.py [base_url]
+  SIEM_API_KEY=<from-secret-manager> python scripts/mock_owasp_sender.py --flood 320
 
 Every event is labelled synthetic. This sends log-shaped fixtures to
 OUR dashboard ingest only; it does not scan or attack any website.

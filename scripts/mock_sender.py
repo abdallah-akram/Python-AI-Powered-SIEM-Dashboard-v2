@@ -1,6 +1,6 @@
 """Mock ingest sender (synthetic fixtures only).
 
-Usage: SIEM_API_KEY='keyid.secret' python scripts/mock_sender.py [base_url]
+Usage: SIEM_API_KEY=<from-secret-manager> python scripts/mock_sender.py [base_url]
 Sends a synthetic login-story + honeytoken fixture to /api/v2/ingest.
 This is NOT a real-website connector (Part B, deferred).
 """

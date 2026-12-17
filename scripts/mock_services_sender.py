@@ -1,7 +1,7 @@
 """Synthetic Part B service fixtures through the real signed ingest.
 
 Usage:
-  SIEM_API_KEY='keyid.secret' python scripts/mock_services_sender.py [base]
+  SIEM_API_KEY=<from-secret-manager> python scripts/mock_services_sender.py [base]
 
 Sends labelled synthetic log-shaped events for Next.js, Hasura,
 PostgreSQL, AWS S3, Paymob, ElevenLabs and RunPod to OUR dashboard

@@ -8,7 +8,7 @@ Usage as a library:
     send_event({"event_id": "evt-1", "event_type": "login_failed"})
 
 Usage as a CLI (sends one synthetic demo event):
-    SIEM_BASE_URL=https://siem.example.com SIEM_API_KEY=keyid.secret \
+    SIEM_BASE_URL=https://siem.example.com SIEM_API_KEY=<from-secret-manager> \
         python scripts/api_client.py
 """
 import hashlib
