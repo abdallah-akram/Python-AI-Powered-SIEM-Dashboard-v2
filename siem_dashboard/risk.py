@@ -46,8 +46,10 @@ RISK_RULE_ID = 'risk_threshold'
 RISK_TITLE = ('Risk threshold crossed — many warning signs for one '
               'entity (Risk-Based Alerting)')
 ENTITY_TYPES = ('user', 'ip', 'service')
-# Dispositions that close a risk incident; a later crossing then
-# opens a new one instead of updating the closed story.
+# Legacy dispositions that close a risk incident; a later
+# crossing then opens a new one instead of updating the closed
+# story. The lifecycle status (RESOLVED/CLOSED) is authoritative
+# since v4 Phase 3; this stays for unmigrated rows.
 CLOSED_DISPOSITIONS = ('CONTAINED', 'FALSE_POSITIVE')
 SEVERITY_RANK = notify.SEVERITY_RANK
 
@@ -60,9 +62,16 @@ CONFIG_KEYS = (
 # Documented defaults; rules/risk_weights.json ships the same values
 # so operators can tune per-rule weights without code changes.
 # default_weight 0.4 means one high incident (risk ~80) is worth
-# ~32 points: a single incident never crosses the default 100
-# threshold on its own, accumulation does. Service entities get a
-# reduced share because one service aggregates many actors.
+# ~32 points. A single story is additionally CAPPED (v4 Phase 4):
+# without the cap the login story (risk 92 x weight 1.25 x
+# critical multiplier 1.25, more with asset criticality) crossed
+# the default 100 threshold alone, contradicting the documented
+# accumulation model. MAX_SINGLE_STORY_POINTS applies per entity
+# per story, including severity-escalation deltas and shadow
+# repeats, so one incident can never cross the default threshold
+# by itself; accumulation across stories does. Service entities
+# get a reduced share because one service aggregates many actors.
+MAX_SINGLE_STORY_POINTS = 99
 DEFAULT_WEIGHTS = {
     'version': 1,
     'default_weight': 0.4,
@@ -249,7 +258,7 @@ def points_for(rule_id: str, severity: str, risk_score,
     raw = risk * rule_weight * severity_mult * entity_factor * crit
     if raw <= 0:
         return 0
-    return max(1, int(round(raw)))
+    return min(MAX_SINGLE_STORY_POINTS, max(1, int(round(raw))))
 
 
 def criticality_multiplier(conn, target_id, entity_type: str,
@@ -377,6 +386,14 @@ def _summarise(rows: list, now: datetime, cfg: dict) -> dict:
             explanation = json.loads(row['explanation_json'] or '{}')
         except (TypeError, ValueError):
             explanation = {}
+        # Historical rows stored bilingual explanation text; the
+        # stored JSON is untouched, presentation is English-only.
+        explanation.pop('ar', None)
+        legacy_text = explanation.pop('en', None)
+        if legacy_text and 'text' not in explanation:
+            explanation['text'] = (
+                legacy_text[4:] if str(legacy_text).startswith('EN: ')
+                else legacy_text)
         item = {
             'id': row['id'], 'target_id': row['target_id'],
             'target_name': row.get('target_name') or '',
@@ -492,7 +509,6 @@ def _explanation(title, entity_type, entity_key, points, shadow,
                  severity_mult, entity_factor, criticality,
                  synthetic) -> dict:
     kind_en = 'shadow (monitor-mode) ' if shadow else ''
-    kind_ar = 'ظلّية (وضع المراقبة) ' if shadow else ''
     return {
         'title': title, 'award': award, 'severity': severity,
         'risk_score': risk_score, 'rule_weight': rule_weight,
@@ -500,14 +516,10 @@ def _explanation(title, entity_type, entity_key, points, shadow,
         'entity_factor': entity_factor,
         'criticality_multiplier': criticality,
         'synthetic': bool(synthetic),
-        'en': (f'EN: "{title}" added {points} {kind_en}risk '
+        'text': (f'"{title}" added {points} {kind_en}risk '
                f'points to {entity_type} {entity_key}. Points '
                'decay with a half-life, so recent warning signs '
                'count most; nothing was blocked.'),
-        'ar': (f'AR: أضافت «{title}» {points} نقطة مخاطرة '
-               f'{kind_ar}إلى {entity_type} {entity_key}. '
-               'تتناقص النقاط مع الوقت بحيث تهمّ العلامات '
-               'الأحدث أكثر؛ لم يتم حظر أي شيء.'),
     }
 
 
@@ -554,6 +566,20 @@ def award(conn, *, rule_id: str, title: str, severity: str,
                 previous.get('risk_score', risk_score), entity_type,
                 weights, crit)
             points = max(1, base - prev_points)
+            if incident_id is not None:
+                # Single-story cap across creation + escalation:
+                # the story total for this entity stays below
+                # the default threshold.
+                already = conn.execute(
+                    'SELECT COALESCE(SUM(points),0) total FROM '
+                    'risk_events WHERE incident_id=? AND '
+                    'entity_type=? AND entity_key=? AND shadow=0',
+                    (incident_id, entity_type,
+                     entity_key)).fetchone()['total']
+                points = min(points, max(
+                    0, MAX_SINGLE_STORY_POINTS - int(already or 0)))
+                if points <= 0:
+                    continue
         elif mode == 'monitor_repeat':
             row = conn.execute(
                 'SELECT COALESCE(SUM(points),0) total FROM '
@@ -569,7 +595,7 @@ def award(conn, *, rule_id: str, title: str, severity: str,
                 (dedup_key, entity_type, entity_key,
                  target_id)).fetchone()
             already = row['total'] if row else 0
-            cap = 2 * base
+            cap = min(2 * base, MAX_SINGLE_STORY_POINTS)
             if already >= cap:
                 continue
             points = min(max(1, int(round(base * 0.25))),
@@ -642,7 +668,7 @@ def _maybe_open_risk_incident(conn, target_id, entity_type,
     risk_value = max(1, min(100, int(round(score))))
     contributors = summary['contributors'][:5]
     lines = [
-        f"EN: Risk-Based Alerting: {entity_type} {entity_key} "
+        f"Risk-Based Alerting: {entity_type} {entity_key} "
         f"accumulated {score:g} decayed risk points "
         f"(threshold {cfg['threshold']:g}, half-life "
         f"{cfg['half_life_hours']:g}h, window "
@@ -653,13 +679,6 @@ def _maybe_open_risk_incident(conn, target_id, entity_type,
           'slow attack that no single rule would catch. Shadow '
           '(monitor-mode) points never count toward this. '
           'Nothing was blocked; an analyst decides.',
-        f"AR: تنبيه بالمخاطرة المتراكمة: جمع {entity_type} "
-        f"{entity_key} ‏{score:g} نقطة مخاطرة متناقصة مع الوقت "
-        f"(الحد {cfg['threshold']:g}) مع {len(techniques)} "
-        'تقنية MITRE مختلفة خلال 24 ساعة. علامات تحذير صغيرة '
-        'كثيرة لنفس الكيان قد تعني هجوماً بطيئاً لا تلتقطه قاعدة '
-        'واحدة. نقاط المراقبة الظلّية لا تُحسب أبداً. لم يتم '
-        'حظر أي شيء؛ القرار للمحلل.',
     ]
     for item in contributors:
         lines.append(
@@ -683,7 +702,8 @@ def _maybe_open_risk_incident(conn, target_id, entity_type,
     existing = conn.execute(
         f"SELECT * FROM incidents WHERE method=? AND {target_clause} "
         'AND username=? AND source_ip=? AND service=? AND '
-        "disposition NOT IN ('CONTAINED','FALSE_POSITIVE') "
+        f"{cases.status_sql()} IN "
+        "('NEW','ACKNOWLEDGED','INVESTIGATING') "
         'ORDER BY id DESC LIMIT 1',
         [RISK_RULE_ID] + target_params
         + [username, source_ip, service]).fetchone()
@@ -725,15 +745,20 @@ def _maybe_open_risk_incident(conn, target_id, entity_type,
         'risk_score,reasons,mitre,method,username,source_ip,'
         'first_seen,last_seen,synthetic,category,service,priority,'
         'first_evidence_at,detected_at,sla_ack_due,'
-        'sla_resolve_due,evidence_snapshot,rule_id) '
-        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'sla_resolve_due,evidence_snapshot,rule_id,status,'
+        'grouping_explanation,owasp_state) '
+        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (dedup_key, target_id, RISK_TITLE, severity, risk_value,
          json.dumps(lines), mitre, RISK_RULE_ID, username, source_ip,
          ts, ts, 1 if all_synthetic else 0, '', service,
          case_fields['priority'], case_fields['first_evidence_at'],
          case_fields['detected_at'], case_fields['sla_ack_due'],
          case_fields['sla_resolve_due'],
-         case_fields['evidence_snapshot'], RISK_RULE_ID))
+         case_fields['evidence_snapshot'], RISK_RULE_ID, 'NEW',
+         'Grouped by entity + target: one open risk incident '
+         'per entity; repeats update it while it is active, '
+         'and a crossing after closure opens a fresh '
+         'generation.', 'suspicious'))
     incident_id = cur.lastrowid
     if event_pk:
         conn.execute('INSERT OR IGNORE INTO incident_events '

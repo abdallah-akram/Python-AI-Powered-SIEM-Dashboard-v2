@@ -213,8 +213,20 @@ class Phase7Test(unittest.TestCase):
         self.assertEqual(bad['sla']['high']['ack_minutes'], 60)
 
     def test_disposition_stamps_and_reopen_counting(self):
+        # Phase 3 lifecycle through the legacy disposition shim:
+        # INVESTIGATING -> Investigating, CONTAINED -> Resolved
+        # (confirmed), OPEN from resolved -> reopen to
+        # Investigating (never back to unacknowledged New),
+        # FALSE_POSITIVE -> Resolved (false positive).
         incident_id = self.seed_incident()
         client = self.client_for('analyst_a')
+        expect = {
+            'INVESTIGATING': ('INVESTIGATING', ''),
+            'CONTAINED': ('RESOLVED',
+                          'confirmed_security_incident'),
+            'OPEN': ('INVESTIGATING', ''),
+            'FALSE_POSITIVE': ('RESOLVED', 'false_positive'),
+        }
         for disposition in ('INVESTIGATING', 'CONTAINED', 'OPEN',
                             'FALSE_POSITIVE'):
             resp = client.post(
@@ -223,12 +235,18 @@ class Phase7Test(unittest.TestCase):
                     'csrf_token': self.csrf(client)})
             self.assertEqual(resp.status_code, 302)
             row = self.incident(incident_id)
+            status, classification = expect[disposition]
+            self.assertEqual(row['status'], status)
+            self.assertEqual(row['resolution_classification'],
+                             classification)
             if disposition == 'INVESTIGATING':
                 self.assertTrue(row['acked_at'])
                 self.assertIsNone(row['resolved_at'])
             elif disposition == 'CONTAINED':
                 self.assertTrue(row['contained_at'])
                 self.assertTrue(row['resolved_at'])
+                self.assertEqual(row['resolution_explanation'],
+                                 'step')
             elif disposition == 'OPEN':
                 self.assertEqual(row['reopened_count'], 1)
                 self.assertIsNone(row['resolved_at'])
@@ -239,12 +257,20 @@ class Phase7Test(unittest.TestCase):
                 self.assertEqual(row['reopened_count'], 1)
         c = self.conn()
         history = c.execute(
-            'SELECT disposition FROM triage_history '
-            'WHERE incident_id=? ORDER BY id',
+            'SELECT disposition, status, classification '
+            'FROM triage_history WHERE incident_id=? ORDER BY id',
             (incident_id,)).fetchall()
+        self.assertEqual([h['status'] for h in history],
+                         ['INVESTIGATING', 'RESOLVED',
+                          'INVESTIGATING', 'RESOLVED'])
+        self.assertEqual(
+            [h['classification'] for h in history],
+            ['', 'confirmed_security_incident', '',
+             'false_positive'])
+        # legacy mirror still written for old filters/exports
         self.assertEqual([h['disposition'] for h in history],
-                         ['INVESTIGATING', 'CONTAINED', 'OPEN',
-                          'FALSE_POSITIVE'])
+                         ['INVESTIGATING', 'CONTAINED',
+                          'INVESTIGATING', 'FALSE_POSITIVE'])
         c.close()
 
     def test_priority_derivation_and_edit(self):
@@ -700,8 +726,9 @@ class Phase7Test(unittest.TestCase):
         self.assertEqual(incident['severity'], 'high')
         self.assertEqual(incident['category'], 'A09')
         self.assertIn('Source silent', incident['title'])
-        self.assertIn('مصدر صامت',
-                      ' '.join(json.loads(incident['reasons'])))
+        reasons = json.loads(incident['reasons'])
+        self.assertIn('Source silent', ' '.join(reasons))
+        self.assertFalse(any(r.startswith(('EN:', 'AR:')) for r in reasons))
         # Notification enqueued through the normal choke point.
         self.assertGreaterEqual(c.execute(
             "SELECT COUNT(*) n FROM notification_outbox WHERE "

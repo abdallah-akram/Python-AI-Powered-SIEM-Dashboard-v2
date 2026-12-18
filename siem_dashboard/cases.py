@@ -4,11 +4,20 @@
 An incident is also a case: it has an assignee, a priority
 (P1-P4, derived from severity at creation and editable after),
 lifecycle timestamps (first evidence, detected, acknowledged,
-contained, resolved), SLA due times per severity, append-only
-analyst notes, manual links to related incidents and an evidence
-snapshot captured at creation. Disposition transitions
-(OPEN / INVESTIGATING / CONTAINED / FALSE_POSITIVE) keep working
-exactly as before; this module only stamps the extra fields.
+contained, resolved, closed), SLA due times per severity,
+append-only analyst notes, manual links to related incidents and
+an evidence snapshot captured at creation.
+
+Lifecycle (v4 Phase 3): NEW -> ACKNOWLEDGED -> INVESTIGATING ->
+RESOLVED -> CLOSED, with guarded transitions, a resolution
+classification (false positive / benign true positive / confirmed
+security incident) plus a required explanation on resolve/close,
+and reopening back to INVESTIGATING. ``status`` is authoritative;
+the legacy ``disposition`` column is kept in sync as a mirror for
+old filters/exports (NEW/ACKNOWLEDGED=OPEN, INVESTIGATING=
+INVESTIGATING, RESOLVED/CLOSED confirmed-or-benign=CONTAINED,
+false-positive=FALSE_POSITIVE). Acknowledgement is its own state
+*and* a first-ack timestamp, so MTTA measures first touch.
 
 Assets are the generic services seen per target
 (frontend/graphql/database/storage/payment/tts/stt). Ingest
@@ -46,6 +55,33 @@ SEVERITIES = ('low', 'medium', 'high', 'critical')
 SEVERITY_RANK = {name: i for i, name in enumerate(SEVERITIES)}
 CLOSED_DISPOSITIONS = ('CONTAINED', 'FALSE_POSITIVE')
 OPEN_DISPOSITIONS = ('OPEN', 'INVESTIGATING')
+# v4 Phase 3 lifecycle. ACTIVE = still needs work; a RESOLVED
+# incident that matches again reopens, a CLOSED one stays closed
+# and the repeat opens a fresh generation (detection.py).
+STATUSES = ('NEW', 'ACKNOWLEDGED', 'INVESTIGATING', 'RESOLVED',
+            'CLOSED')
+STATUS_LABELS = {'NEW': 'New', 'ACKNOWLEDGED': 'Acknowledged',
+                 'INVESTIGATING': 'Investigating',
+                 'RESOLVED': 'Resolved', 'CLOSED': 'Closed'}
+ACTIVE_STATUSES = ('NEW', 'ACKNOWLEDGED', 'INVESTIGATING')
+CLASSIFICATIONS = ('false_positive', 'benign_true_positive',
+                   'confirmed_security_incident')
+CLASSIFICATION_LABELS = {
+    'false_positive': 'False Positive',
+    'benign_true_positive': 'Benign True Positive',
+    'confirmed_security_incident': 'Confirmed Security Incident',
+}
+# Guarded transitions. Resolving directly from NEW/ACKNOWLEDGED
+# is allowed (a fast false-positive verdict should not need
+# theatre), but classification + explanation are always required.
+# CLOSED is terminal except for an explicit reopen.
+TRANSITIONS = {
+    'NEW': ('ACKNOWLEDGED', 'INVESTIGATING', 'RESOLVED'),
+    'ACKNOWLEDGED': ('INVESTIGATING', 'RESOLVED'),
+    'INVESTIGATING': ('RESOLVED',),
+    'RESOLVED': ('CLOSED', 'INVESTIGATING'),
+    'CLOSED': ('INVESTIGATING',),
+}
 DATA_CLASSES = ('payment', 'pii', 'public', 'internal')
 SILENCE_RULE_ID = 'source_silent'
 SILENCE_TITLE = ('Source silent — a monitored service stopped '
@@ -159,6 +195,62 @@ def priority_for_severity(severity: str) -> str:
     return PRIORITY_BY_SEVERITY.get(severity, 'P3')
 
 
+def incident_status(incident) -> str:
+    """Authoritative lifecycle status, deriving it from the
+    legacy disposition for rows that predate the status column
+    (or were inserted directly in tests)."""
+    keys = incident.keys() if hasattr(incident, 'keys') else incident
+    status = incident['status'] if 'status' in keys else ''
+    disposition = incident['disposition'] \
+        if 'disposition' in keys else 'OPEN'
+    # A legacy/directly-inserted row can carry the fresh-schema
+    # default status NEW beside a non-OPEN disposition; the
+    # disposition is the truth for those rows. Rows written by
+    # apply_transition always keep both in sync.
+    if status in ('', 'NEW') and disposition == 'INVESTIGATING':
+        return 'INVESTIGATING'
+    if status in ('', 'NEW') \
+            and disposition in CLOSED_DISPOSITIONS:
+        return 'CLOSED'
+    if status in STATUSES:
+        return status
+    if disposition == 'INVESTIGATING':
+        return 'INVESTIGATING'
+    if disposition in CLOSED_DISPOSITIONS:
+        return 'CLOSED'
+    acked = incident['acked_at'] if 'acked_at' in keys else None
+    return 'ACKNOWLEDGED' if acked else 'NEW'
+
+
+def status_sql(prefix: str = '') -> str:
+    """SQL expression for the effective lifecycle status.
+
+    Mirrors incident_status(): the status column, except legacy
+    rows whose default NEW sits beside a non-OPEN disposition.
+    ``prefix`` is a trusted table alias like 'i.' from our code.
+    """
+    return (
+        f"(CASE WHEN COALESCE({prefix}status,'') IN ('','NEW') "
+        f"AND {prefix}disposition='INVESTIGATING' "
+        f"THEN 'INVESTIGATING' "
+        f"WHEN COALESCE({prefix}status,'') IN ('','NEW') "
+        f"AND {prefix}disposition IN "
+        f"('CONTAINED','FALSE_POSITIVE') THEN 'CLOSED' "
+        f"WHEN COALESCE({prefix}status,'')='' THEN 'NEW' "
+        f"ELSE {prefix}status END)")
+
+
+def legacy_disposition(status: str, classification: str = '') -> str:
+    """Mirror value for the legacy disposition column."""
+    if status in ('NEW', 'ACKNOWLEDGED'):
+        return 'OPEN'
+    if status == 'INVESTIGATING':
+        return 'INVESTIGATING'
+    if classification == 'false_positive':
+        return 'FALSE_POSITIVE'
+    return 'CONTAINED'
+
+
 def sla_due_times(severity: str, detected_at: datetime,
                   cfg: Optional[dict] = None) -> tuple:
     """(ack_due_iso, resolve_due_iso) for one severity."""
@@ -256,7 +348,8 @@ def backfill_incidents(conn, cfg: Optional[dict] = None) -> dict:
     Also discovers assets from services already seen in events.
     Caller commits. Returns counts for logging/tests."""
     cfg = cfg or resolve_config()
-    result = {'incidents': 0, 'assets_discovered': 0}
+    result = {'incidents': 0, 'assets_discovered': 0,
+              'statuses_mapped': 0}
     try:
         rows = conn.execute('SELECT * FROM incidents').fetchall()
     except sqlite3.OperationalError:
@@ -264,11 +357,39 @@ def backfill_incidents(conn, cfg: Optional[dict] = None) -> dict:
     if rows and 'priority' not in rows[0].keys():
         return result  # columns not migrated yet
     for row in rows:
+        keys = row.keys()
+        status_done = 'status' not in keys or bool(row['status'])
         if row['priority'] and row['detected_at'] \
                 and row['first_evidence_at'] \
-                and row['sla_ack_due'] and row['sla_resolve_due']:
+                and row['sla_ack_due'] and row['sla_resolve_due'] \
+                and status_done:
             continue  # already backfilled; skip history scan
         updates = {}
+        # v4 Phase 3 lifecycle mapping (documented in
+        # DECISIONS): OPEN -> NEW (ACKNOWLEDGED when an ack time
+        # proves first touch), INVESTIGATING -> INVESTIGATING,
+        # CONTAINED -> CLOSED + confirmed, FALSE_POSITIVE ->
+        # CLOSED + false positive. Legacy terminal dispositions
+        # were closed in every old query, so they map to CLOSED,
+        # with closed_at = resolved_at when known. No resolution
+        # explanation is fabricated for legacy rows.
+        if 'status' in keys and not row['status']:
+            disposition = row['disposition']
+            if disposition == 'INVESTIGATING':
+                updates['status'] = 'INVESTIGATING'
+            elif disposition == 'CONTAINED':
+                updates['status'] = 'CLOSED'
+                updates['resolution_classification'] = \
+                    'confirmed_security_incident'
+            elif disposition == 'FALSE_POSITIVE':
+                updates['status'] = 'CLOSED'
+                updates['resolution_classification'] = \
+                    'false_positive'
+            elif row['acked_at']:
+                updates['status'] = 'ACKNOWLEDGED'
+            else:
+                updates['status'] = 'NEW'
+            result['statuses_mapped'] += 1
         detected = parse_ts(row['detected_at']) or parse_ts(
             row['first_seen'])
         if not row['detected_at'] and detected:
@@ -326,6 +447,11 @@ def backfill_incidents(conn, cfg: Optional[dict] = None) -> dict:
             updates['resolved_at'] = resolved
         if reopened > (row['reopened_count'] or 0):
             updates['reopened_count'] = reopened
+        if 'closed_at' in keys and not row['closed_at'] \
+                and updates.get('status') == 'CLOSED':
+            closed = updates.get('resolved_at') or row['resolved_at']
+            if closed:
+                updates['closed_at'] = closed
         if detected and (not row['sla_ack_due']
                          or not row['sla_resolve_due']):
             ack_due, resolve_due = sla_due_times(
@@ -349,56 +475,218 @@ def backfill_incidents(conn, cfg: Optional[dict] = None) -> dict:
 # Disposition transitions, assignment, priority, notes, links
 # ---------------------------------------------------------------------
 
-def apply_disposition(conn, incident, disposition: str, actor: str,
-                      notes: str = '',
-                      now: Optional[datetime] = None,
-                      cfg: Optional[dict] = None) -> dict:
-    """Move one incident to ``disposition``, stamping case fields.
+def apply_transition(conn, incident, status: str, actor: str,
+                     classification: str = '',
+                     explanation: str = '', notes: str = '',
+                     now: Optional[datetime] = None,
+                     cfg: Optional[dict] = None) -> dict:
+    """Move one incident through the guarded lifecycle.
 
-    Leaving OPEN stamps acked_at (first time only); entering
-    CONTAINED stamps contained_at; entering CONTAINED /
-    FALSE_POSITIVE stamps resolved_at; leaving a closed state
-    increments reopened_count, clears resolved_at and restarts
-    the resolve SLA clock from the reopen moment. Writes the
-    triage_history row and audit entry, exactly like the old
-    triage route. Caller commits."""
-    if disposition not in OPEN_DISPOSITIONS + CLOSED_DISPOSITIONS:
-        raise CaseError('bad disposition')
+    NEW -> ACKNOWLEDGED -> INVESTIGATING -> RESOLVED -> CLOSED
+    (resolving directly from NEW/ACKNOWLEDGED is allowed).
+    Resolving or closing requires a classification (false
+    positive / benign true positive / confirmed security
+    incident) and a written explanation; closing reuses the
+    stored verdict when none is supplied. Reopening
+    (RESOLVED/CLOSED -> INVESTIGATING) requires a reason,
+    increments reopened_count, clears resolved/closed stamps
+    and restarts the resolve SLA clock. First acknowledgement
+    stamps acked_at once (MTTA = first touch, preserved across
+    reopens). The legacy disposition mirror, triage_history and
+    audit log are written in the caller's transaction.
+    """
+    status = str(status or '').strip().upper()
+    if status not in STATUSES:
+        raise CaseError('Status must be one of '
+                        + ', '.join(STATUSES) + '.')
+    # Optimistic locking (pre-push audit): the caller's snapshot
+    # may be stale (another analyst/system transition committed
+    # after it was read). Re-read the row; if its effective status
+    # no longer matches the snapshot, refuse instead of silently
+    # overwriting classification/explanation/resolved_at. The
+    # UPDATE below is additionally conditional on the snapshot's
+    # raw status+disposition, closing the race between this
+    # re-read and the write.
+    snapshot_previous = incident_status(incident)
+    fresh = None
+    try:
+        fresh = conn.execute(
+            'SELECT * FROM incidents WHERE id=?',
+            (incident['id'],)).fetchone()
+    except Exception:
+        fresh = None
+    if fresh is not None:
+        if incident_status(fresh) != snapshot_previous:
+            raise CaseError(
+                'Conflict: this incident was changed by someone '
+                f'else (it is now '
+                f'{STATUS_LABELS[incident_status(fresh)]}). '
+                'Reload the incident and repeat the action; '
+                'nothing was overwritten.')
+        incident = fresh
+    previous = incident_status(incident)
+    if status == previous:
+        raise CaseError(
+            f'Incident is already {STATUS_LABELS[status]}.')
+    if status not in TRANSITIONS.get(previous, ()):
+        raise CaseError(
+            f'Cannot move {STATUS_LABELS[previous]} -> '
+            f'{STATUS_LABELS[status]}. Allowed: '
+            + ', '.join(STATUS_LABELS[t]
+                        for t in TRANSITIONS.get(previous, ()))
+            + '.')
+    keys = incident.keys()
+    stored_class = (incident['resolution_classification']
+                    if 'resolution_classification' in keys else '')
+    stored_expl = (incident['resolution_explanation']
+                   if 'resolution_explanation' in keys else '')
+    classification = str(classification or '').strip()
+    explanation = redact_text(str(explanation or '').strip())[:2000]
+    reopened = previous in ('RESOLVED', 'CLOSED') \
+        and status == 'INVESTIGATING'
+    if status in ('RESOLVED', 'CLOSED'):
+        classification = classification or stored_class
+        explanation = explanation or stored_expl
+        if classification not in CLASSIFICATIONS:
+            raise CaseError(
+                'Choose a resolution classification: False '
+                'Positive, Benign True Positive or Confirmed '
+                'Security Incident.')
+        if not explanation:
+            raise CaseError(
+                'Write a resolution explanation: what was '
+                'checked and why this verdict is right.')
+    if reopened and not (explanation or str(notes or '').strip()):
+        raise CaseError('Write why this incident is reopening.')
     now = now or datetime.now(timezone.utc)
     stamp = _iso(now)
-    previous = incident['disposition']
-    updates = {'disposition': disposition}
-    keys = incident.keys()
-    if disposition != 'OPEN' and not (
-            'acked_at' in keys and incident['acked_at']):
+    updates = {'status': status}
+    acked = incident['acked_at'] if 'acked_at' in keys else None
+    if status != 'NEW' and not acked:
         updates['acked_at'] = stamp
-    if disposition == 'CONTAINED':
-        updates['contained_at'] = stamp
-    if disposition in CLOSED_DISPOSITIONS:
+    if status == 'RESOLVED':
         updates['resolved_at'] = stamp
-    reopened = previous in CLOSED_DISPOSITIONS \
-        and disposition in OPEN_DISPOSITIONS
-    if reopened:
+        updates['closed_at'] = None
+        updates['resolution_classification'] = classification
+        updates['resolution_explanation'] = explanation
+        if classification == 'confirmed_security_incident':
+            updates['contained_at'] = stamp
+    elif status == 'CLOSED':
+        updates['closed_at'] = stamp
+        if not (incident['resolved_at']
+                if 'resolved_at' in keys else None):
+            updates['resolved_at'] = stamp
+        updates['resolution_classification'] = classification
+        updates['resolution_explanation'] = explanation
+    elif reopened:
         updates['reopened_count'] = (
             (incident['reopened_count'] or 0) + 1
             if 'reopened_count' in keys else 1)
         updates['resolved_at'] = None
+        updates['closed_at'] = None
         updates['contained_at'] = None
+        updates['resolution_classification'] = ''
+        updates['resolution_explanation'] = ''
         _ack, resolve_due = sla_due_times(
             incident['severity'], now, cfg)
         updates['sla_resolve_due'] = resolve_due
-    assignments = ', '.join(f'{name}=?' for name in updates)
-    conn.execute(f'UPDATE incidents SET {assignments} WHERE id=?',
-                 list(updates.values()) + [incident['id']])
-    conn.execute(
-        'INSERT INTO triage_history(incident_id,analyst,'
-        'disposition,notes,created_at) VALUES(?,?,?,?,?)',
-        (incident['id'], actor, disposition,
-         redact_text(notes or '')[:2000], stamp))
-    audit(conn, actor, 'triage',
-          f'incident {incident["id"]} -> {disposition}')
-    return {'previous': previous, 'disposition': disposition,
+    effective_class = updates.get('resolution_classification',
+                                  stored_class)
+    updates['disposition'] = legacy_disposition(
+        status, effective_class if status in ('RESOLVED',
+                                              'CLOSED') else '')
+    # Only write columns that exist (unmigrated DBs called
+    # directly keep working with the legacy subset).
+    writable = {k: v for k, v in updates.items() if k in keys}
+    assignments = ', '.join(f'{name}=?' for name in writable)
+    # Conditional update on the expected current raw
+    # status+disposition (optimistic lock): zero rows updated
+    # means a concurrent transition won; report a conflict and
+    # write no history/audit for the losing transition.
+    guard_sql, guard_params = '', []
+    if 'status' in keys and 'disposition' in keys:
+        guard_sql = (' AND COALESCE(status,\'\')=?'
+                     ' AND COALESCE(disposition,\'\')=?')
+        guard_params = [incident['status'] or '',
+                        incident['disposition'] or '']
+    cursor = conn.execute(
+        f'UPDATE incidents SET {assignments} WHERE id=?{guard_sql}',
+        list(writable.values()) + [incident['id']] + guard_params)
+    if guard_sql and cursor.rowcount != 1:
+        raise CaseError(
+            'Conflict: this incident was changed by someone else '
+            'while this action was being saved. Reload the '
+            'incident and repeat the action; nothing was '
+            'overwritten.')
+    history_notes = redact_text(
+        str(notes or explanation or ''))[:2000]
+    try:
+        conn.execute(
+            'INSERT INTO triage_history(incident_id,analyst,'
+            'disposition,notes,created_at,status,classification) '
+            'VALUES(?,?,?,?,?,?,?)',
+            (incident['id'], actor, updates['disposition'],
+             history_notes, stamp, status,
+             effective_class if status in ('RESOLVED', 'CLOSED')
+             else ''))
+    except sqlite3.OperationalError:
+        conn.execute(
+            'INSERT INTO triage_history(incident_id,analyst,'
+            'disposition,notes,created_at) VALUES(?,?,?,?,?)',
+            (incident['id'], actor, updates['disposition'],
+             history_notes, stamp))
+    audit(conn, actor, 'incident_status_changed',
+          f'incident={incident["id"]} {previous}->{status}'
+          + (f' classification={effective_class}'
+             if status in ('RESOLVED', 'CLOSED') else '')
+          + (' reopened' if reopened else ''))
+    return {'previous': previous, 'status': status,
+            'disposition': updates['disposition'],
             'reopened': reopened, **updates}
+
+
+def apply_disposition(conn, incident, disposition: str, actor: str,
+                      notes: str = '',
+                      now: Optional[datetime] = None,
+                      cfg: Optional[dict] = None) -> dict:
+    """Legacy disposition entry point, mapped onto the lifecycle.
+
+    INVESTIGATING -> INVESTIGATING; CONTAINED -> RESOLVED as a
+    confirmed security incident; FALSE_POSITIVE -> RESOLVED as a
+    false positive (notes become the required explanation);
+    OPEN -> reopen to INVESTIGATING from RESOLVED/CLOSED, or
+    acknowledge from NEW. Guards still apply: an invalid legacy
+    move raises CaseError instead of silently succeeding.
+    """
+    if disposition not in OPEN_DISPOSITIONS + CLOSED_DISPOSITIONS:
+        raise CaseError('bad disposition')
+    current = incident_status(incident)
+    if disposition == 'INVESTIGATING':
+        return apply_transition(conn, incident, 'INVESTIGATING',
+                                actor, notes=notes, now=now,
+                                cfg=cfg)
+    if disposition == 'CONTAINED':
+        return apply_transition(
+            conn, incident, 'RESOLVED', actor,
+            classification='confirmed_security_incident',
+            explanation=notes, notes=notes, now=now, cfg=cfg)
+    if disposition == 'FALSE_POSITIVE':
+        return apply_transition(
+            conn, incident, 'RESOLVED', actor,
+            classification='false_positive',
+            explanation=notes, notes=notes, now=now, cfg=cfg)
+    # OPEN
+    if current in ('RESOLVED', 'CLOSED'):
+        return apply_transition(conn, incident, 'INVESTIGATING',
+                                actor, explanation=notes,
+                                notes=notes, now=now, cfg=cfg)
+    if current == 'NEW':
+        return apply_transition(conn, incident, 'ACKNOWLEDGED',
+                                actor, notes=notes, now=now,
+                                cfg=cfg)
+    raise CaseError(
+        f'Incident is already active ({STATUS_LABELS[current]}); '
+        'OPEN is not a lifecycle state any more.')
 
 
 def assignable_users(conn, target_id) -> list:
@@ -437,25 +725,52 @@ def assign_incident(conn, incident, assignee_id, actor: str):
     try:
         assignee_id = int(assignee_id)
     except (TypeError, ValueError):
-        raise CaseError('That assignee is not valid. / '
-                        'المسؤول المختار غير صالح.')
+        raise CaseError('That assignee is not valid.')
     if assignee_id not in allowed:
         raise CaseError(
-            'That user cannot see this incident\'s target, so the '
-            'case cannot be assigned to them. / هذا المستخدم لا '
-            'يرى هدف الحادثة، فلا يمكن إسنادها إليه.')
+            "That user cannot see this incident's target, so the case cannot be assigned to them.")
     conn.execute('UPDATE incidents SET assignee_id=? WHERE id=?',
                  (assignee_id, incident['id']))
     audit(conn, actor, 'incident_assigned',
           f'incident={incident["id"]} assignee='
           f'{allowed[assignee_id]["username"]}')
+    # Notify through the existing outbox in the same transaction.
+    # Channels are target/global (there is no per-user channel),
+    # so the message routes like other incident notifications
+    # and names the assignee; a broken channel never fails the
+    # assignment itself.
+    try:
+        notify.enqueue(
+            conn, 'incident_assigned',
+            target_id=incident['target_id'],
+            severity=incident['severity'],
+            title=incident['title'],
+            text=(f"[{incident['severity'].upper()}] "
+                  f"INC-{incident['id']} assigned to "
+                  f"{allowed[assignee_id]['username']} by "
+                  f"{actor}: {incident['title']}\n"
+                  f"{notify.incident_link(incident['id'], notify.resolve_config())}"),
+            link=notify.incident_link(
+                incident['id'], notify.resolve_config()),
+            dedup_base=(f"incident:{incident['id']}:assigned:"
+                        f"{assignee_id}:{now_iso()}"),
+            incident_id=incident['id'],
+            risk=incident['risk_score'],
+            mitre=incident['mitre'] or '',
+            synthetic=bool(incident['synthetic']))
+    except Exception as exc:
+        try:
+            audit(conn, 'system', 'notification_enqueue_failed',
+                  f'incident={incident["id"]} '
+                  f'error={type(exc).__name__}')
+        except Exception:
+            pass
     return allowed[assignee_id]
 
 
 def set_priority(conn, incident, priority: str, actor: str) -> str:
     if priority not in PRIORITIES:
-        raise CaseError('Priority must be P1, P2, P3 or P4. / '
-                        'الأولوية يجب أن تكون P1 إلى P4.')
+        raise CaseError('Priority must be P1, P2, P3 or P4.')
     conn.execute('UPDATE incidents SET priority=? WHERE id=?',
                  (priority, incident['id']))
     audit(conn, actor, 'incident_priority',
@@ -470,7 +785,7 @@ def add_note(conn, incident_id: int, author, body: str,
     ``author`` is a user row/dict or a plain name ('system')."""
     text = redact_text(str(body or '').strip())[:4000]
     if not text:
-        raise CaseError('Write the note first. / اكتب الملاحظة أولاً.')
+        raise CaseError('Write the note first.')
     if isinstance(author, (dict, sqlite3.Row)):
         author_id, author_name = author['id'], author['username']
     else:
@@ -492,7 +807,14 @@ def list_notes(conn, incident_id: int) -> list:
             'ORDER BY created_at, id', (incident_id,)).fetchall()
     except sqlite3.OperationalError:
         return []
-    return [dict(r) for r in rows]
+    out = [dict(r) for r in rows]
+    # Historical system notes were bilingual; present English
+    # only. Analyst-written notes are shown exactly as written.
+    from .detection import present_text  # lazy: cycle
+    for note in out:
+        if note.get('author') == 'system':
+            note['body'] = present_text(note.get('body'))
+    return out
 
 
 def _canonical_pair(a: int, b: int) -> tuple:
@@ -507,17 +829,14 @@ def link_incidents(conn, incident, other_id, actor: str,
     try:
         other_id = int(other_id)
     except (TypeError, ValueError):
-        raise CaseError('Give the other incident id. / '
-                        'أدخل رقم الحادثة الأخرى.')
+        raise CaseError('Give the other incident id.')
     if other_id == incident['id']:
-        raise CaseError('An incident cannot link to itself. / '
-                        'لا يمكن ربط الحادثة بنفسها.')
+        raise CaseError('An incident cannot link to itself.')
     other = conn.execute('SELECT * FROM incidents WHERE id=?',
                          (other_id,)).fetchone()
     if other is None or not scopemod.can_see(
             scope, other['target_id']):
-        raise CaseError('That incident is not available in your '
-                        'scope. / هذه الحادثة غير متاحة في نطاقك.')
+        raise CaseError('That incident is not available in your scope.')
     first, second = _canonical_pair(incident['id'], other_id)
     cur = conn.execute(
         'INSERT OR IGNORE INTO incident_links(incident_id,'
@@ -581,6 +900,7 @@ def link_suggestions(conn, incident, scope, limit: int = 5) -> list:
                                                   scope)
     rows = conn.execute(
         'SELECT i.id, i.title, i.severity, i.disposition, '
+        'i.status, '
         'i.target_id, t.name AS target_name FROM incidents i '
         'LEFT JOIN targets t ON t.id=i.target_id '
         f'WHERE {scope_clause} AND i.id<>? '
@@ -604,28 +924,75 @@ def incident_timeline(conn, incident_id: int) -> list:
             'SELECT e.* FROM events e JOIN incident_events ie '
             'ON ie.event_id=e.id WHERE ie.incident_id=?',
             (incident_id,)):
+        keys = row.keys()
         items.append({
             'kind': 'event', 'ts': row['received_at'] or row['ts'],
             'event_id': row['id'], 'event_type': row['event_type'],
             'username': row['username'],
             'source_ip': row['source_ip'],
             'service': row['service'],
+            'http_method': row['http_method']
+            if 'http_method' in keys else '',
+            'path_template': row['path_template']
+            if 'path_template' in keys else '',
+            'http_status': row['http_status']
+            if 'http_status' in keys else None,
+            'web_category': row['web_category']
+            if 'web_category' in keys else '',
+            'web_pattern': row['web_pattern']
+            if 'web_pattern' in keys else '',
+            'web_confidence': row['web_confidence']
+            if 'web_confidence' in keys else '',
+            'request_id': row['request_id']
+            if 'request_id' in keys else '',
+            'session_id_hash': row['session_id_hash']
+            if 'session_id_hash' in keys else '',
             'evidence': redact_text(str(row['evidence'] or '')),
         })
     for note in list_notes(conn, incident_id):
         items.append({'kind': 'note', 'ts': note['created_at'],
                       'author': note['author'],
                       'body': note['body']})
+    from .detection import present_text  # lazy: cycle
     for row in conn.execute(
             'SELECT * FROM triage_history WHERE incident_id=?',
             (incident_id,)):
+        tkeys = row.keys()
         items.append({
             'kind': 'triage', 'ts': row['created_at'],
             'author': row['analyst'],
             'disposition': row['disposition'],
-            'body': row['notes']})
+            'status': row['status'] if 'status' in tkeys else '',
+            'classification': row['classification']
+            if 'classification' in tkeys else '',
+            'body': (present_text(row['notes'])
+                     if row['analyst'] == 'system'
+                     else row['notes'])})
     items.sort(key=lambda item: (item['ts'] or '', item['kind']))
     return items
+
+
+def incident_audit(conn, incident_id: int, limit: int = 100) -> list:
+    """Audit-log rows that mention this incident, newest first.
+
+    Detail strings are written as ``incident=<id> ...`` or the
+    legacy ``incident <id> -> ...``; matching uses exact ids with
+    delimiters so INC-1 never matches INC-12. Linked-incident
+    rows (``linked=<id>``) are included too.
+    """
+    ident = str(int(incident_id))
+    try:
+        rows = conn.execute(
+            'SELECT * FROM audit_log WHERE detail=? OR detail=? '
+            'OR detail LIKE ? OR detail LIKE ? OR detail LIKE ? '
+            'OR detail LIKE ? ORDER BY id DESC LIMIT ?',
+            (f'incident={ident}', f'incident {ident}',
+             f'incident={ident} %', f'incident {ident} %',
+             f'% linked={ident}', f'% linked={ident} %',
+             limit)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(r) for r in rows]
 
 
 def evidence_view(conn, incident) -> dict:
@@ -671,13 +1038,18 @@ def sla_state(incident, now: Optional[datetime] = None) -> dict:
         get('sla_resolve_due'))
     acked, resolved = parse_ts(get('acked_at')), parse_ts(
         get('resolved_at'))
-    disposition = get('disposition') or 'OPEN'
+    status = get('status')
+    if status not in STATUSES:
+        disposition = get('disposition') or 'OPEN'
+        status = ('INVESTIGATING' if disposition == 'INVESTIGATING'
+                  else 'CLOSED' if disposition in CLOSED_DISPOSITIONS
+                  else 'ACKNOWLEDGED' if acked else 'NEW')
     ack_breach = bool(ack_due and (
         (acked and acked > ack_due)
-        or (not acked and disposition == 'OPEN' and now > ack_due)))
+        or (not acked and status == 'NEW' and now > ack_due)))
     resolve_breach = bool(resolve_due and (
         (resolved and resolved > resolve_due)
-        or (not resolved and disposition in OPEN_DISPOSITIONS
+        or (not resolved and status in ACTIVE_STATUSES
             and now > resolve_due)))
     return {'ack_breach': ack_breach,
             'resolve_breach': resolve_breach,
@@ -698,8 +1070,9 @@ def check_sla_breaches(conn, cfg: Optional[dict] = None,
               'notifications': 0}
     try:
         rows = conn.execute(
-            'SELECT * FROM incidents WHERE disposition IN '
-            "('OPEN','INVESTIGATING')").fetchall()
+            'SELECT * FROM incidents WHERE '
+            "(CASE WHEN COALESCE(status,'') IN ('','NEW') AND disposition='INVESTIGATING' THEN 'INVESTIGATING' WHEN COALESCE(status,'') IN ('','NEW') AND disposition IN ('CONTAINED','FALSE_POSITIVE') THEN 'CLOSED' WHEN COALESCE(status,'')='' THEN 'NEW' ELSE status END) IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING')").fetchall()
     except sqlite3.OperationalError:
         return result
     for row in rows:
@@ -707,7 +1080,7 @@ def check_sla_breaches(conn, cfg: Optional[dict] = None,
             continue
         state = sla_state(row, now)
         checks = []
-        if row['disposition'] == 'OPEN' and state['ack_breach'] \
+        if incident_status(row) == 'NEW' and state['ack_breach'] \
                 and not row['acked_at']:
             checks.append(('ack', row['sla_ack_due']))
         if state['resolve_breach'] and not row['resolved_at']:
@@ -722,84 +1095,108 @@ def check_sla_breaches(conn, cfg: Optional[dict] = None,
     return result
 
 
-def _mean_hours(pairs) -> tuple:
-    values = []
-    for start, end in pairs:
-        start_dt, end_dt = parse_ts(start), parse_ts(end)
-        if start_dt and end_dt and end_dt >= start_dt:
-            values.append(
-                (end_dt - start_dt).total_seconds() / 3600.0)
-    if not values:
-        return None, 0
-    return round(sum(values) / len(values), 2), len(values)
-
-
 def metrics(conn, scope, now: Optional[datetime] = None) -> dict:
-    """Scoped case metrics for the Overview.
+    """Scoped case metrics for the Overview, aggregated in SQL
+    (v4 Phase 2: no full incident-table load on every refresh).
 
-    MTTA = mean(acked_at - detected_at) over acknowledged
+    MTTA = mean(acked_at - detected_at) over acknowledged (first touch; ack is its own lifecycle state)
     incidents; MTTR = mean(resolved_at - detected_at) over
     resolved incidents; breach count = incidents that breached
-    either SLA clock (late or currently overdue); open by age =
-    OPEN/INVESTIGATING incidents bucketed by detected age.
-    ``None`` means honestly not enough data yet."""
+    either SLA clock (late or currently overdue, same definition
+    as sla_state); open by age = active (NEW/ACKNOWLEDGED/INVESTIGATING) incidents
+    bucketed by detected age. ``None`` means honestly not enough
+    data yet. Unparseable timestamps are excluded by julianday()
+    returning NULL, exactly as the old Python filter excluded
+    them."""
     now = now or datetime.now(timezone.utc)
     clause, params = scopemod.clause('target_id', scope)
+    # Phase 10: self-test incidents are pipeline checks, not
+    # case metrics.
+    where = (f'{clause} AND COALESCE(target_id,-1) NOT IN '
+             '(SELECT id FROM targets WHERE is_selftest=1)')
+    empty = {
+        'mtta_hours': None, 'mtta_n': 0,
+        'mttr_hours': None, 'mttr_n': 0,
+        'sla_breach_count': 0, 'open_n': 0,
+        'open_by_age': [{'label': label, 'n': 0} for label in
+                        ('< 1h', '1h–24h', '1d–7d', '> 7d')],
+        'open_by_priority': {p: 0 for p in PRIORITIES},
+        'unassigned_open': 0, 'reopened_total': 0,
+    }
+    start_expr = 'COALESCE(detected_at, first_seen)'
     try:
-        # Phase 10: self-test incidents are pipeline checks, not
-        # case metrics.
-        rows = [dict(r) for r in conn.execute(
-            f'SELECT * FROM incidents WHERE {clause} '
-            'AND COALESCE(target_id,-1) NOT IN '
-            '(SELECT id FROM targets WHERE is_selftest=1)',
-            params)]
+        row = conn.execute(
+            'SELECT '
+            f'AVG(CASE WHEN julianday(acked_at) >= '
+            f'julianday({start_expr}) THEN '
+            f'(julianday(acked_at) - julianday({start_expr})) '
+            '* 24 END) mtta, '
+            f'SUM(julianday(acked_at) >= julianday({start_expr})) '
+            'mtta_n, '
+            f'AVG(CASE WHEN julianday(resolved_at) >= '
+            f'julianday({start_expr}) THEN '
+            f'(julianday(resolved_at) - julianday({start_expr})) '
+            '* 24 END) mttr, '
+            f'SUM(julianday(resolved_at) >= '
+            f'julianday({start_expr})) mttr_n, '
+            'SUM('
+            '(sla_ack_due IS NOT NULL AND ('
+            '(acked_at IS NOT NULL AND '
+            'julianday(acked_at) > julianday(sla_ack_due)) OR '
+            "(acked_at IS NULL AND (CASE WHEN COALESCE(status,'') IN ('','NEW') AND disposition='INVESTIGATING' THEN 'INVESTIGATING' WHEN COALESCE(status,'') IN ('','NEW') AND disposition IN ('CONTAINED','FALSE_POSITIVE') THEN 'CLOSED' WHEN COALESCE(status,'')='' THEN 'NEW' ELSE status END)='NEW' AND "
+            'julianday(?) > julianday(sla_ack_due)))) OR '
+            '(sla_resolve_due IS NOT NULL AND ('
+            '(resolved_at IS NOT NULL AND '
+            'julianday(resolved_at) > julianday(sla_resolve_due)) OR '
+            "(resolved_at IS NULL AND (CASE WHEN COALESCE(status,'') IN ('','NEW') AND disposition='INVESTIGATING' THEN 'INVESTIGATING' WHEN COALESCE(status,'') IN ('','NEW') AND disposition IN ('CONTAINED','FALSE_POSITIVE') THEN 'CLOSED' WHEN COALESCE(status,'')='' THEN 'NEW' ELSE status END) IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING') AND "
+            'julianday(?) > julianday(sla_resolve_due))))) '
+            'breaches, '
+            "SUM((CASE WHEN COALESCE(status,'') IN ('','NEW') AND disposition='INVESTIGATING' THEN 'INVESTIGATING' WHEN COALESCE(status,'') IN ('','NEW') AND disposition IN ('CONTAINED','FALSE_POSITIVE') THEN 'CLOSED' WHEN COALESCE(status,'')='' THEN 'NEW' ELSE status END) IN ('NEW','ACKNOWLEDGED','INVESTIGATING')) open_n, "
+            "SUM((CASE WHEN COALESCE(status,'') IN ('','NEW') AND disposition='INVESTIGATING' THEN 'INVESTIGATING' WHEN COALESCE(status,'') IN ('','NEW') AND disposition IN ('CONTAINED','FALSE_POSITIVE') THEN 'CLOSED' WHEN COALESCE(status,'')='' THEN 'NEW' ELSE status END) IN ('NEW','ACKNOWLEDGED','INVESTIGATING') AND "
+            'assignee_id IS NULL) unassigned_open, '
+            'SUM(COALESCE(reopened_count,0)) reopened_total '
+            f'FROM incidents WHERE {where}',
+            [_iso(now), _iso(now)] + params).fetchone()
+        age = conn.execute(
+            'SELECT '
+            'SUM(age>=0 AND age<3600) a0, '
+            'SUM(age>=3600 AND age<86400) a1, '
+            'SUM(age>=86400 AND age<604800) a2, '
+            'SUM(age>=604800) a3 FROM ('
+            f'SELECT (julianday(?) - julianday({start_expr})) '
+            '* 86400 age '
+            f'FROM incidents WHERE {where} '
+            "AND (CASE WHEN COALESCE(status,'') IN ('','NEW') AND disposition='INVESTIGATING' THEN 'INVESTIGATING' WHEN COALESCE(status,'') IN ('','NEW') AND disposition IN ('CONTAINED','FALSE_POSITIVE') THEN 'CLOSED' WHEN COALESCE(status,'')='' THEN 'NEW' ELSE status END) IN ('NEW','ACKNOWLEDGED','INVESTIGATING'))",
+            [_iso(now)] + params).fetchone()
+        by_priority = {p: 0 for p in PRIORITIES}
+        for r in conn.execute(
+                'SELECT priority, COUNT(*) n FROM incidents '
+                f'WHERE {where} '
+                "AND (CASE WHEN COALESCE(status,'') IN ('','NEW') AND disposition='INVESTIGATING' THEN 'INVESTIGATING' WHEN COALESCE(status,'') IN ('','NEW') AND disposition IN ('CONTAINED','FALSE_POSITIVE') THEN 'CLOSED' WHEN COALESCE(status,'')='' THEN 'NEW' ELSE status END) IN ('NEW','ACKNOWLEDGED','INVESTIGATING') "
+                'GROUP BY priority', params):
+            if r['priority'] in by_priority:
+                by_priority[r['priority']] = r['n']
     except sqlite3.OperationalError:
-        rows = []
-    mtta, mtta_n = _mean_hours(
-        [(r.get('detected_at') or r.get('first_seen'),
-          r.get('acked_at')) for r in rows])
-    mttr, mttr_n = _mean_hours(
-        [(r.get('detected_at') or r.get('first_seen'),
-          r.get('resolved_at')) for r in rows])
-    breaches = sum(1 for r in rows if sla_state(r, now)['breached'])
-    buckets = [('< 1h', 3600), ('1h–24h', 86400),
-               ('1d–7d', 7 * 86400), ('> 7d', None)]
-    open_rows = [r for r in rows
-                 if r['disposition'] in OPEN_DISPOSITIONS]
-    age_rows = []
-    lower = 0
-    for label, upper in buckets:
-        count = 0
-        for row in open_rows:
-            detected = parse_ts(row.get('detected_at')
-                                or row.get('first_seen'))
-            if not detected:
-                continue
-            age = (now - detected).total_seconds()
-            if age >= lower and (upper is None or age < upper):
-                count += 1
-        age_rows.append({'label': label, 'n': count})
-        lower = upper or lower
-    by_priority = {p: sum(1 for r in open_rows
-                          if (r.get('priority') or '') == p)
-                   for p in PRIORITIES}
+        return empty
     return {
-        'mtta_hours': mtta, 'mtta_n': mtta_n,
-        'mttr_hours': mttr, 'mttr_n': mttr_n,
-        'sla_breach_count': breaches,
-        'open_n': len(open_rows),
-        'open_by_age': age_rows,
+        'mtta_hours': (round(row['mtta'], 2)
+                       if row['mtta'] is not None else None),
+        'mtta_n': row['mtta_n'] or 0,
+        'mttr_hours': (round(row['mttr'], 2)
+                       if row['mttr'] is not None else None),
+        'mttr_n': row['mttr_n'] or 0,
+        'sla_breach_count': row['breaches'] or 0,
+        'open_n': row['open_n'] or 0,
+        'open_by_age': [
+            {'label': label, 'n': age[key] or 0}
+            for label, key in (('< 1h', 'a0'), ('1h–24h', 'a1'),
+                               ('1d–7d', 'a2'), ('> 7d', 'a3'))],
         'open_by_priority': by_priority,
-        'unassigned_open': sum(
-            1 for r in open_rows if not r.get('assignee_id')),
-        'reopened_total': sum(r.get('reopened_count') or 0
-                              for r in rows),
+        'unassigned_open': row['unassigned_open'] or 0,
+        'reopened_total': row['reopened_total'] or 0,
     }
 
-
-# ---------------------------------------------------------------------
-# Assets: discovery, confirmation, criticality, severity floor
-# ---------------------------------------------------------------------
 
 def discover_asset(conn, target_id, service: str,
                    now: Optional[datetime] = None,
@@ -908,11 +1305,9 @@ def update_asset(conn, asset_id: int, *, criticality, data_class,
         criticality = int(criticality)
         heartbeat = int(expected_heartbeat_seconds)
     except (TypeError, ValueError):
-        raise CaseError('Criticality and heartbeat must be '
-                        'numbers. / الأهمية وفاصل النبض أرقام.')
+        raise CaseError('Criticality and heartbeat must be numbers.')
     if not 1 <= criticality <= 5:
-        raise CaseError('Criticality must be 1-5. / '
-                        'الأهمية من 1 إلى 5.')
+        raise CaseError('Criticality must be 1-5.')
     if data_class not in DATA_CLASSES:
         raise CaseError('Data class must be payment, pii, public '
                         'or internal.')
@@ -928,12 +1323,10 @@ def update_asset(conn, asset_id: int, *, criticality, data_class,
             budget = float(daily_budget_cost)
         except (TypeError, ValueError):
             raise CaseError(
-                'Daily budget must be a number. / الميزانية '
-                'اليومية يجب أن تكون رقماً.')
+                'Daily budget must be a number.')
         if budget <= 0:
             raise CaseError(
-                'Daily budget must be positive, or blank for no '
-                'budget. / الميزانية اليومية موجبة أو فارغة.')
+                'Daily budget must be positive, or blank for no budget.')
     stamp = _iso(now or datetime.now(timezone.utc))
     confirmed = 1 if confirmed else 0
     try:
@@ -1018,12 +1411,9 @@ def create_maintenance_window(conn, *, target_id, service: str,
         raise CaseError('unknown service')
     start, end = parse_ts(starts_at), parse_ts(ends_at)
     if start is None or end is None or end <= start:
-        raise CaseError('Maintenance window needs a start before '
-                        'its end (ISO times, UTC). / نافذة الصيانة '
-                        'تحتاج بداية قبل النهاية.')
+        raise CaseError('Maintenance window needs a start before its end (ISO times, UTC).')
     if not str(reason or '').strip():
-        raise CaseError('Give a maintenance reason. / '
-                        'اكتب سبب الصيانة.')
+        raise CaseError('Give a maintenance reason.')
     cur = conn.execute(
         'INSERT INTO maintenance_windows(target_id,service,'
         'starts_at,ends_at,reason,created_by,created_at) '
@@ -1095,7 +1485,7 @@ def _open_silence_incident(conn, asset_id: int):
     try:
         return conn.execute(
             "SELECT * FROM incidents WHERE method=? AND asset_id=? "
-            "AND disposition IN ('OPEN','INVESTIGATING') "
+            "AND (CASE WHEN COALESCE(status,'') IN ('','NEW') AND disposition='INVESTIGATING' THEN 'INVESTIGATING' WHEN COALESCE(status,'') IN ('','NEW') AND disposition IN ('CONTAINED','FALSE_POSITIVE') THEN 'CLOSED' WHEN COALESCE(status,'')='' THEN 'NEW' ELSE status END) IN ('NEW','ACKNOWLEDGED','INVESTIGATING') "
             'ORDER BY id DESC LIMIT 1',
             (SILENCE_RULE_ID, asset_id)).fetchone()
     except sqlite3.OperationalError:
@@ -1106,8 +1496,9 @@ def resolve_silence_for_activity(conn, target_id, service: str,
                                  now: Optional[datetime] = None
                                  ) -> list:
     """Auto-resolve open silence incidents for one asset when
-    activity resumes: disposition CONTAINED (a human/system
-    record, nothing was blocked) plus an explanatory note."""
+    activity resumes: RESOLVED as a benign true positive (the
+    silence was real; activity returning is the resolution;
+    nothing was blocked) plus an explanatory note."""
     now = now or datetime.now(timezone.utc)
     asset = None
     try:
@@ -1121,15 +1512,14 @@ def resolve_silence_for_activity(conn, target_id, service: str,
     incident = _open_silence_incident(conn, asset['id'])
     if incident is None:
         return []
-    apply_disposition(
-        conn, incident, 'CONTAINED', 'system',
-        notes='Activity resumed for this service; silence '
-              'incident auto-resolved. / عاد نشاط هذه الخدمة؛ '
-              'أُغلقت حادثة الصمت تلقائياً.', now=now)
+    apply_transition(
+        conn, incident, 'RESOLVED', 'system',
+        classification='benign_true_positive',
+        explanation='Activity resumed for this service; '
+                    'silence incident auto-resolved.',
+        now=now)
     add_note(conn, incident['id'], 'system',
-             'Auto-resolved: events/heartbeat for this service '
-             'resumed. Nothing was blocked. / أُغلقت تلقائياً: '
-             'عادت أحداث/نبض هذه الخدمة. لم يُحظر شيء.', now=now)
+             'Auto-resolved: events/heartbeat for this service resumed. Nothing was blocked.', now=now)
     audit(conn, 'system', 'source_silent_resolved',
           f'incident={incident["id"]} asset={asset["id"]}')
     return [incident['id']]
@@ -1147,7 +1537,8 @@ def check_silence(conn, cfg: Optional[dict] = None,
     cfg = cfg or resolve_config()
     now = now or datetime.now(timezone.utc)
     result = {'checked': 0, 'opened': [], 'shadow_hits': 0,
-              'resolved': [], 'suppressed_maintenance': 0}
+              'resolved': [], 'suppressed_maintenance': 0,
+              'suppressed_closed': 0}
     try:
         assets = conn.execute(
             'SELECT * FROM assets WHERE confirmed=1').fetchall()
@@ -1179,7 +1570,7 @@ def check_silence(conn, cfg: Optional[dict] = None,
             continue
         severity = 'high' if asset['criticality'] >= 4 else 'medium'
         reasons = [
-            f'EN: Source silent: the {asset["service"]} service '
+            f'Source silent: the {asset["service"]} service '
             f'on this target sent no events or heartbeat for '
             f'{int(silent_for)}s (expected every '
             f'{asset["expected_heartbeat_seconds"]}s, alert after '
@@ -1188,17 +1579,23 @@ def check_silence(conn, cfg: Optional[dict] = None,
             'logging switched off during an attack (Security '
             'Logging and Monitoring Failures). Nothing was '
             'blocked; check the source, then decide.',
-            f'AR: مصدر صامت: خدمة {asset["service"]} على هذا '
-            f'الهدف لم ترسل أحداثاً أو نبضاً منذ '
-            f'{int(silent_for)} ثانية (المتوقع كل '
-            f'{asset["expected_heartbeat_seconds"]} ثانية). '
-            'الصمت قد يعني موصّلاً معطلاً أو خدمة متوقفة أو '
-            'إيقاف التسجيل أثناء هجوم. لم يتم حظر أي شيء؛ '
-            'تحقق من المصدر ثم قرر.',
         ]
         dedup_key = hashlib.sha256(
             f'silence|{asset["id"]}|{_iso(last)}'.encode()
         ).hexdigest()
+        # A manually resolved/closed silence incident for this
+        # exact silence period stays closed until activity
+        # resumes and stops again (new last-activity = new key);
+        # the generic closed-repeat fresh-generation rule must
+        # not resurrect it every check.
+        prior = conn.execute(
+            'SELECT status FROM incidents WHERE dedup_key=?',
+            (dedup_key,)).fetchone()
+        if prior is not None and prior['status'] in (
+                'RESOLVED', 'CLOSED'):
+            result['suppressed_closed'] = \
+                result.get('suppressed_closed', 0) + 1
+            continue
         incident_id = detection._upsert_incident(
             conn, dedup_key, asset['target_id'], SILENCE_TITLE,
             severity, 70 if severity == 'high' else 55, reasons,
@@ -1248,7 +1645,11 @@ def case_export(conn, incident, scope) -> dict:
     for name in ('id', 'title', 'severity', 'priority',
                  'risk_score', 'reasons', 'mitre', 'method',
                  'category', 'service', 'username', 'source_ip',
-                 'target_id', 'disposition', 'synthetic',
+                 'target_id', 'disposition', 'status',
+                 'resolution_classification',
+                 'resolution_explanation', 'closed_at',
+                 'grouping_explanation', 'owasp_state',
+                 'synthetic',
                  'assignee_id', 'first_seen', 'last_seen',
                  'first_evidence_at', 'detected_at', 'acked_at',
                  'contained_at', 'resolved_at', 'sla_ack_due',
@@ -1256,7 +1657,9 @@ def case_export(conn, incident, scope) -> dict:
         if name in keys:
             fields[name] = incident[name]
     try:
-        fields['reasons'] = json.loads(fields.get('reasons') or '[]')
+        from .detection import present_reasons  # lazy: cycle
+        fields['reasons'] = present_reasons(
+            json.loads(fields.get('reasons') or '[]'))
     except (ValueError, TypeError):
         fields['reasons'] = [str(fields.get('reasons') or '')]
     assignee = None
@@ -1281,13 +1684,12 @@ def case_export(conn, incident, scope) -> dict:
         'notes': list_notes(conn, incident['id']),
         'timeline': incident_timeline(conn, incident['id']),
         'linked_incidents': [
-            {name: row[name] for name in
-             ('id', 'title', 'severity', 'disposition',
+            {name: (row[name] if name in row.keys() else '')
+             for name in
+             ('id', 'title', 'severity', 'disposition', 'status',
               'target_id', 'target_name')}
             for row in linked_incidents(conn, incident['id'],
                                         scope)],
         'exported_at': now_iso(),
-        'note': ('Secrets redacted. Nothing was blocked '
-                 'automatically. / الأسرار محذوفة. لم يُحظر شيء '
-                 'تلقائياً.'),
+        'note': ('Secrets redacted. Nothing was blocked automatically.'),
     }

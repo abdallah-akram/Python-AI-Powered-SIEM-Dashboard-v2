@@ -159,7 +159,7 @@ test in Phase 10).
 
 ## Data leaving the system
 
-- **Notifications** (opt-in channels): short bilingual summary +
+- **Notifications** (opt-in channels): short English summary +
   deep link only — severity, target name, title, risk, MITRE.
   Never evidence, usernames, IPs, entity keys or secrets. Weekly
   digest text follows the same rule (entity keys only in the

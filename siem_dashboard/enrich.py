@@ -553,14 +553,10 @@ def check_geoip_age(conn, cfg: Optional[dict] = None,
         if not file_info['present'] or not file_info['stale']:
             continue
         text = (
-            f"EN: The {label} geo database is {file_info['age_days']} "
+            f"The {label} geo database is {file_info['age_days']} "
             f"days old (limit {cfg['max_age_days']}). Run the "
             'geoip-update CLI to refresh it; enrichment keeps '
-            'working with the old data meanwhile.\n'
-            f"AR: قاعدة بيانات الموقع ({label}) عمرها "
-            f"{file_info['age_days']} يوم (الحد "
-            f"{cfg['max_age_days']}). شغّل أمر geoip-update "
-            'لتحديثها؛ الإثراء يعمل بالبيانات القديمة مؤقتاً.')
+            'working with the old data meanwhile.')
         try:
             inserted += notify.enqueue(
                 conn, 'geoip_stale', severity='medium',

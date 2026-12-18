@@ -3,8 +3,7 @@
 Everything stateful lives under one data directory (`/data` in
 Docker): database, `models/`, `backups/`, `geoip/`, and optionally
 `archive/`. Attach a persistent volume there before redeploying —
-without it every redeploy starts empty. Arabic restore drill:
-`docs/OPERATIONS_AR.md`.
+without it every redeploy starts empty. Restore drill: see below.
 
 ## Scheduled backups
 
@@ -55,10 +54,11 @@ non-default endpoint, optional `SIEM_BACKUP_S3_REGION` /
 sidecar are uploaded after the local copy succeeds; an upload
 failure alerts but never undoes the local backup.
 
-- The client library is an **optional dependency**, imported only
-  when an upload runs and deliberately not in
-  `requirements.txt`: `pip install boto3` on deployments that use
-  it. Startup and local backups never require it.
+- The client library (`boto3`) is pinned in
+  `requirements.txt` and shipped in the image, imported only
+  when an upload runs. Startup and local backups never require
+  it, and a configured upload cannot fail for a missing
+  library.
 - Use a **separate least-privilege identity** for backups: write
   (put) access to the backup prefix of one bucket only — not the
   application's other credentials, no delete permission if the
@@ -69,6 +69,16 @@ failure alerts but never undoes the local backup.
 - Credentials live in the environment only; they are never stored
   in the database, logged, or shown on the Status page (only
   configured / not-configured).
+- **Fail-closed guards (pre-push audit):** a configured endpoint
+  must be `https://` — an `http://` endpoint is refused unless
+  `SIEM_BACKUP_ALLOW_HTTP=1` is set deliberately (for example a
+  loopback-only storage proxy). The backup must also be encrypted
+  (`SIEM_BACKUP_ENCRYPTION_KEY` set) — uploading a plaintext
+  database backup off-box is refused unless
+  `SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX=1` is set deliberately, in
+  which case the bucket holds the whole database in plaintext
+  and must be protected accordingly. A refused upload alerts
+  like any other off-box failure; the local backup still stands.
 
 ## Verify backups (restore drill)
 
@@ -99,12 +109,21 @@ files are decrypted automatically with the env key.
 - `GET /status` (page) and `GET /api/v2/status` (JSON) are
   **Admin-only** (global ops data) and audited: database
   path/writable/schema version (`PRAGMA user_version`, currently
-  9)/WAL size, disk usage % (warning `SIEM_DISK_WARN_PCT` 70,
+  14)/WAL size, disk usage % (warning `SIEM_DISK_WARN_PCT` 70,
   critical `SIEM_DISK_CRIT_PCT` 85 — crossing either sends a
   deduped daily ops notification), last backup age, last
   verified restore, outbox depth + oldest pending, geo database
   age, model state, scheduler/notification lease owners and
-  worker states, retention config. Do not poll the API every
+  worker states, retention config, and detection-queue depth
+  (`detection_queue` pending/failed/done + oldest pending; a
+  failed row degrades the status because that event was accepted
+  but never detected on). A lease-guarded background drain
+  retries pending detections every
+  `SIEM_DETECTION_DRAIN_SECONDS` (default 30) even when no new
+  events arrive. There is deliberately **no ingest
+  backpressure/429** when the queue grows: durably accepting and
+  queueing telemetry is safer than refusing it; watch the depth
+  here instead. Do not poll the API every
   minute: each view writes an audit row, and audit rows are
   never deleted.
 
@@ -122,7 +141,11 @@ the drain setting.
 
 ## Retention
 
-The scheduler runs retention daily (after the backup, so today's
+Retention defaults **off** (`SIEM_RETENTION_DAYS` unset = keep
+everything). That is deliberate: turning deletion on by default
+in an upgrade would silently destroy forensic history the
+operator never agreed to drop. Set a policy explicitly; when
+set, the scheduler runs retention daily (after the backup, so today's
 backup still contains what retention removes);
 `cli retention-run` runs it manually; the older
 `cli purge --retention-days N` keeps working unchanged.
@@ -158,6 +181,8 @@ backup still contains what retention removes);
 | `SIEM_BACKUP_DAILY_KEEP` / `_WEEKLY_KEEP` | `7` / `4` | Rotation |
 | `SIEM_BACKUP_ENCRYPTION_KEY` | unset | Fernet key for `.db.enc` backups |
 | `SIEM_BACKUP_S3_*` | unset | Off-box upload (see above) |
+| `SIEM_BACKUP_ALLOW_HTTP` / `SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX` | unset (refuse) | Explicit waivers for the off-box https/encryption guards |
+| `SIEM_DETECTION_DRAIN_SECONDS` | `30` | Background detection-queue drain interval |
 | `SIEM_BACKUP_VERIFY_MAX_AGE_DAYS` | `35` | Verify-drill reminder |
 | `SIEM_OPS_SCHEDULER` | `1` | Scheduler thread |
 | `SIEM_OPS_POLL_SECONDS` | `60` | Scheduler tick |

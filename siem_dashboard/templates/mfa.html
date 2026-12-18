@@ -1,6 +1,6 @@
 {% extends 'base.html' %}{% block title %}Account security — MFA{% endblock %}{% block content %}
 <section class="card reveal reveal-3">
-<div class="panelhead"><div><h1>Account security</h1><p class="sub muted">Two-factor authentication (TOTP) for {{ user.username }}. / التحقق بخطوتين لحسابك: رمز من تطبيق المصادقة بالإضافة إلى كلمة المرور.</p></div>
+<div class="panelhead"><div><h1>Account security</h1><p class="sub muted">Two-factor authentication (TOTP) for {{ user.username }}.</p></div>
 <span class="pill role"><span class="dot"></span>{{ 'MFA on' if mfa_state.enabled else 'MFA off' }}</span></div>
 {% if mfa_state.enabled %}
 <p>MFA is <b>enabled</b>{% if mfa_state.enrolled_at %} since {{ mfa_state.enrolled_at }}{% endif %}. Signing in needs your password plus a 6-digit authenticator code (or one recovery code). Sensitive actions — API-key rotate/revoke, user management, notification-channel secrets, rule promotion, asset confirmation — need a fresh code when the last proof is older than the step-up window.</p>
@@ -33,6 +33,7 @@
 <p class="muted">You will get a secret to add to any authenticator app, confirm with one code, then receive 10 single-use recovery codes to keep somewhere safe offline.</p>
 <form method="post" action="{{ url_for('mfa_enroll_start') }}" class="stackform">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Current password <input name="password" type="password" required autocomplete="current-password"></label>
 <button type="submit">Start MFA enrolment</button></form>
 {% endif %}
 {% endif %}

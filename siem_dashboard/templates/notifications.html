@@ -1,8 +1,8 @@
-{% extends 'base.html' %}{% block content %}
+{% extends 'base.html' %}{% block title %}Notifications{% endblock %}{% block content %}
 <section class="card reveal reveal-4">
 <div class="panelhead"><h1>Notifications</h1>
 <span class="tag">summary + link only</span></div>
-<p class="muted">Channels get a short bilingual summary and a link when an incident is created, its severity escalates, or a critical/high incident stays unacknowledged past its response target. Messages never contain evidence, usernames, addresses or secrets, and nothing is blocked automatically. Low-severity incidents arrive as an hourly digest; quiet hours hold everything below critical until the window ends.</p>
+<p class="muted">Channels get a short English summary and a link when an incident is created, its severity escalates, or a critical/high incident stays unacknowledged past its response target. Messages never contain evidence, usernames, addresses or secrets, and nothing is blocked automatically. Low-severity incidents arrive as an hourly digest; quiet hours hold everything below critical until the window ends.</p>
 {% if not encryption_ready %}<div class="flash">Channel secrets cannot be saved yet: <code>SIEM_ENCRYPTION_KEY</code> is not set (or is invalid) in the server environment. Generate one with <code>python -m siem_dashboard.cli notify-keygen</code>, set it, and restart. Existing channels stay listed below, masked.</div>{% endif %}
 
 <h2>Channels</h2>
@@ -39,11 +39,11 @@
 
 {% if user.role in ('Admin','Analyst') %}
 <h2>Add a channel</h2>
-<p class="panelnote">Fill only the fields for the kind you pick. Secrets are encrypted before storage and never shown again. A channel scoped to one target only receives that target; {% if is_admin %}a global channel receives every target.{% else %}global channels are managed by an Admin.{% endif %} An escalation-only (secondary) channel is contacted only when an incident stays unacknowledged past its response target.</p>
+<p class="panelnote">Only the fields for the kind you pick are shown; with JavaScript off, fill only that kind's section. Secrets are encrypted before storage and never shown again. A channel scoped to one target only receives that target; {% if is_admin %}a global channel receives every target.{% else %}global channels are managed by an Admin.{% endif %} An escalation-only (secondary) channel is contacted only when an incident stays unacknowledged past its response target.</p>
 <form method="post" action="{{ url_for('notification_channel_create') }}" class="stackform">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <label>Channel name <input name="name" required maxlength="80" placeholder="On-call alerts"></label>
-<label>Kind <select name="kind">
+<label>Kind <select name="kind" id="channel-kind">
 <option value="telegram">telegram</option>
 <option value="webhook">webhook</option>
 <option value="email">email (SMTP)</option>
@@ -60,13 +60,15 @@
 </select></label>
 <label>Quiet hours (optional, e.g. 22:00-07:00) <input name="quiet_hours" placeholder="22:00-07:00"></label>
 <label><input type="checkbox" name="secondary" value="yes"> Escalation only (secondary channel)</label>
-<h3>telegram</h3>
+<fieldset class="kind-fields" data-kind="telegram"><legend>telegram</legend>
 <label>Bot token <input name="bot_token" type="password" autocomplete="off" placeholder="123456789:secret"></label>
 <label>Chat id <input name="chat_id" placeholder="numeric chat id or @channelname"></label>
-<h3>webhook</h3>
+</fieldset>
+<fieldset class="kind-fields" data-kind="webhook"><legend>webhook</legend>
 <label>Webhook URL (https) <input name="webhook_url" placeholder="https://hooks.example.com/…"></label>
 <label>Signing secret (optional) <input name="signing_secret" type="password" autocomplete="off"></label>
-<h3>email (SMTP)</h3>
+</fieldset>
+<fieldset class="kind-fields" data-kind="email"><legend>email (SMTP)</legend>
 <label>SMTP host <input name="smtp_host" placeholder="mail.example.com"></label>
 <label>SMTP port <input name="smtp_port" value="587"></label>
 <label>SMTP username <input name="smtp_username" autocomplete="off"></label>
@@ -75,6 +77,8 @@
 <label>Recipients (comma separated) <input name="to_addrs" placeholder="oncall@example.com"></label>
 <label><input type="checkbox" name="use_tls" value="yes" checked> STARTTLS</label>
 <label><input type="checkbox" name="use_ssl" value="yes"> Implicit TLS (SSL port)</label>
+<p class="panelnote">TLS is required and the SMTP host must be a public address (SSRF guard). An internal relay works only if its exact host is named in SIEM_SMTP_ALLOWED_HOSTS.</p>
+</fieldset>
 <button type="submit">Save channel</button>
 </form>
 {% else %}<p class="empty">Your role is read-only here. An Analyst or Admin can add and test channels for targets assigned to you.</p>{% endif %}
@@ -97,3 +101,5 @@
 {% else %}<p class="empty">No deliveries yet. Nothing has been sent, and nothing has failed.</p>{% endif %}
 </section>
 {% endblock %}
+
+{% block scripts %}<script src="{{ url_for('static', filename='notifications.js') }}" defer></script>{% endblock %}

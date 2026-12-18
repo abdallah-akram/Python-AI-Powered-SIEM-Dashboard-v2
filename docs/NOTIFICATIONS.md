@@ -4,11 +4,10 @@ Channels send a **short summary + link** when an incident is created,
 its severity escalates, or a critical/high incident stays
 unacknowledged past its response target (ack SLA). Messages carry
 severity, target name, incident title, risk, MITRE label, a short
-Arabic + English line and a deep link — never evidence, usernames,
+English line and a deep link — never evidence, usernames,
 email addresses, IPs or secrets. Nothing is blocked automatically;
 a notification asks an analyst to look.
 
-Arabic version: [NOTIFICATIONS_AR.md](NOTIFICATIONS_AR.md).
 
 ## Channel kinds
 
@@ -16,7 +15,7 @@ Arabic version: [NOTIFICATIONS_AR.md](NOTIFICATIONS_AR.md).
 |---|---|---|
 | `telegram` | Bot token + chat id | Sent via the Bot API `sendMessage` to the fixed Bot API host only; text capped at 4096 chars; at most 1 message/second per chat. |
 | `webhook` | https URL + optional signing secret | Generic JSON POST with a `text` field (compatible with common chat webhook receivers) plus structured fields. With a signing secret, an `X-Signature-256: sha256=<hmac>` header signs the exact body. |
-| `email` | SMTP host/port, optional username/password, From, recipients | STARTTLS by default, or implicit TLS. An internal mail relay on a private address is allowed for SMTP (unlike webhooks). |
+| `email` | SMTP host/port, optional username/password, From, recipients | TLS required (STARTTLS or implicit). The host must be public: private/loopback/link-local/reserved addresses and internal hostnames are refused (SSRF guard, same as webhooks). A deliberate internal relay must be named exactly in `SIEM_SMTP_ALLOWED_HOSTS` (default empty); only an allowlisted host may resolve privately or use plaintext. |
 
 Each channel also has:
 
@@ -103,7 +102,7 @@ target can see the channel, masked). Viewers are read-only.
   and per-channel (`SIEM_NOTIFY_CHANNEL_PER_MIN`, default 20) caps
   defer sends instead of dropping them.
 
-## SSRF guard (webhook)
+## SSRF guard (webhook and SMTP)
 
 Webhook URLs must be https, carry no embedded credentials, and
 resolve only to public addresses. The check runs again at send
@@ -117,11 +116,29 @@ app runs with TESTING enabled, applies only to the configured
 endpoint (never to redirect targets), and cannot be enabled in
 production.
 
+SMTP destinations get the same treatment (v4 Phase 5, a
+deliberate change from the old private-relay allowance): the
+host must not be a private/loopback/link-local/reserved address,
+`localhost`, a single-label name or an internal suffix
+(`.local`, `.internal`, `.lan`, `.home`, `.corp`, `.intranet`);
+at send time every resolved IPv4/IPv6 address must be global
+and the validated address is dialled directly with TLS SNI/cert
+verification against the host name. TLS (STARTTLS or implicit)
+is required; a server not offering STARTTLS fails instead of
+falling back to plaintext. Channels saved before this guard are
+re-validated at send time. The one exception is a deliberate
+internal relay named exactly in `SIEM_SMTP_ALLOWED_HOSTS`
+(comma-separated, default empty): an allowlisted host may
+resolve privately and may use plaintext. Treat that list as an
+SSRF exception and keep it empty unless you operate the relay.
+
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `SIEM_ENCRYPTION_KEY` | — | Fernet key encrypting channel secrets. Required only when channels are used. |
+| `SIEM_ENCRYPTION_KEY_PREVIOUS` | — | Comma-separated retired keys, decrypt-only, for key rotation. |
+| `SIEM_SMTP_ALLOWED_HOSTS` | empty | Exact SMTP hosts allowed to be internal/plaintext (deliberate relay exception). |
 | `SIEM_PUBLIC_URL` | — | Public base URL for deep links. |
 | `SIEM_DOMAIN` | — | Public hostname; links use `https://$SIEM_DOMAIN` when `SIEM_PUBLIC_URL` is unset. |
 | `SIEM_NOTIFY_WORKER` | `1` | Run the delivery worker thread in the app process. |

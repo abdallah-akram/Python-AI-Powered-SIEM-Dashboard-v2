@@ -69,6 +69,12 @@ class Phase5Test(unittest.TestCase):
         self._seq = 0
 
     def tearDown(self):
+        # Synthetic rules registered by fire() must not leak into
+        # other suites (the Phase 3 catalog test asserts the real
+        # registry matches the catalog exactly).
+        for rid in [r for r in detection.RULE_REGISTRY
+                    if r.startswith(('phase5_', 'shadow_T'))]:
+            detection.RULE_REGISTRY.pop(rid, None)
         risk._weights_cache.clear()
         risk._weights_warned.clear()
         self.tmp.cleanup()
@@ -232,8 +238,10 @@ class Phase5Test(unittest.TestCase):
         self.assertEqual(incident['risk_score'], 100)
         self.assertIn('Risk-Based Alerting', incident['title'])
         reasons = json.loads(incident['reasons'])
-        self.assertTrue(any(r.startswith('EN:') for r in reasons))
-        self.assertTrue(any(r.startswith('AR:') for r in reasons))
+        self.assertTrue(any(
+            r.startswith('Risk-Based Alerting:') for r in reasons))
+        self.assertFalse(any(
+            r.startswith(('EN:', 'AR:')) for r in reasons))
         self.assertTrue(any('Contributor:' in r for r in reasons))
         # The IP entity crossed too; the service (4 x 8 = 32) did not.
         self.assertEqual(len(self.risk_incidents()), 2)

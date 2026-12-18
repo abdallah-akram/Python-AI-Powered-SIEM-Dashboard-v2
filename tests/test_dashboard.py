@@ -308,11 +308,15 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(len(data['mitre']), 14)
         exfil = [m for m in data['mitre']
                  if m['tactic'] == 'Exfiltration'][0]
-        self.assertEqual(exfil['n'], 1)
+        # Phase 3: synthetic incidents are separated, never
+        # merged into observed MITRE counts.
+        self.assertEqual(exfil['n'], 0)
+        self.assertEqual(exfil['synthetic_n'], 1)
         page = self.client.get('/?window=1h')
         self.assertEqual(page.status_code, 200)
         self.assertIn(b'MITRE ATT', page.data)
-        self.assertIn(b'Overall risk', page.data)
+        self.assertIn(b'Incident Risk', page.data)
+        self.assertIn(b'Overall Posture', page.data)
 
     def test_stats_window_filter_excludes_old_events(self):
         api_key = self.make_target()

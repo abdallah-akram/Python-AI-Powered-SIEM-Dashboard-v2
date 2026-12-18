@@ -1,8 +1,7 @@
 {% extends 'base.html' %}{% block content %}
 <section class="card reveal reveal-4">
 <div class="panelhead"><h1>Web honeytokens</h1><span class="tag">Admin only</span></div>
-<p class="muted">A honeytoken is a decoy path or decoy key with <b>no legitimate use</b>. Nothing real links to it and nobody real knows it, so a match is a certain sign of probing with leaked or guessed material: it raises an immediate <b>critical (P1)</b> incident and notification. Nothing is blocked automatically. The connector must send the request <code>path</code> on <code>http_request</code> events, or <code>honeytoken_key</code> when a decoy key is presented (only its hash is stored).<br>
-الطُعم مسار أو مفتاح مزيف <b>لا استخدام شرعياً له</b>؛ لمسه علامة مؤكدة على التجسس بمادة مسرّبة أو مخمّنة، ويرفع حادثة <b>حرجة فورية (P1)</b>. لا يتم حظر أي شيء تلقائياً.</p>
+<p class="muted">A honeytoken is a decoy path or decoy key with <b>no legitimate use</b>. Nothing real links to it and nobody real knows it, so a match is a certain sign of probing with leaked or guessed material: it raises an immediate <b>critical (P1)</b> incident and notification. Nothing is blocked automatically. The connector must send the request <code>path</code> on <code>http_request</code> events, or <code>honeytoken_key</code> when a decoy key is presented (only its hash is stored).</p>
 {% if not enabled %}<p class="error">Honeytoken matching is currently disabled by <code>SIEM_HONEYTOKENS_ENABLED=0</code>; decoys below will not fire.</p>{% endif %}
 {% if honeytokens %}<div class="tablewrap"><table>
 <thead><tr><th>Target</th><th>Kind</th><th>Label</th><th>Decoy path</th><th>State</th><th>Hits</th><th>Last hit</th><th>Created by</th><th></th></tr></thead>

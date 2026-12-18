@@ -38,7 +38,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from . import enrich, risk, scope as scopemod, services
+from . import cases, enrich, risk, scope as scopemod, services
 from .db import audit, now_iso
 
 ENTITY_TYPES = ('user', 'ip', 'service')
@@ -51,6 +51,9 @@ INCIDENT_CATEGORIES = ('A01', 'A02', 'A03', 'A04', 'A05', 'A06',
 WEB_CATEGORIES = ('sqli', 'xss', 'cmdi', 'xxe', 'traversal',
                   'ssrf', 'open_redirect', 'scanner')
 OPEN_DISPOSITIONS = ('OPEN', 'INVESTIGATING')
+STATUSES = ('NEW', 'ACKNOWLEDGED', 'INVESTIGATING', 'RESOLVED',
+            'CLOSED')
+ACTIVE_STATUSES = ('NEW', 'ACKNOWLEDGED', 'INVESTIGATING')
 KINDS = ('events', 'incidents')
 
 CONFIG_KEYS = (
@@ -113,7 +116,7 @@ FIELD_ALIASES = {
     'service': 'service',
     'target': 'target', 'target_id': 'target',
     'category': 'category',
-    'disposition': 'disposition',
+    'disposition': 'disposition', 'status': 'status',
     'after': 'after', 'since': 'after',
     'before': 'before', 'until': 'before',
     'text': 'text',
@@ -125,7 +128,8 @@ FIELDS_BY_KIND = {
     'events': {'user', 'ip', 'type', 'service', 'target',
                'category', 'after', 'before', 'text'},
     'incidents': {'user', 'ip', 'type', 'severity', 'service',
-                  'target', 'category', 'disposition', 'after',
+                  'target', 'category', 'disposition', 'status',
+                  'after',
                   'before', 'text'},
 }
 _CONTAINS_FIELDS = {'user', 'text'}
@@ -182,9 +186,7 @@ def _tokenize(text: str) -> list:
         i += 1
     if quote:
         raise QueryError(
-            'Unbalanced quote in the search query. '
-            'Close the quote or remove it. / '
-            'علامة اقتباس غير مغلقة في بحثك؛ أغلقها أو احذفها.')
+            'Unbalanced quote in the search query. Close the quote or remove it.')
     if buf:
         tokens.append(''.join(buf))
     return tokens
@@ -203,20 +205,14 @@ def parse_query(text: str, kind: str) -> list:
                          token, re.DOTALL)
         if not match:
             raise QueryError(
-                f'"{token}" is not a field filter. In query '
-                'syntax every term looks like field:value, for '
-                'example user:alice severity:>=high after:-24h. '
-                'Remove the field syntax to search plain text. / '
-                'كل جزء في صيغة البحث يكون field:value مثل '
-                'user:alice؛ احذف الصيغة للبحث النصي العادي.')
+                f'"{token}" is not a field filter. In query syntax every term looks like field:value, for example user:alice severity:>=high after:-24h. Remove the field syntax to search plain text.')
         raw_field, raw_value = match.group(1).lower(), match.group(2)
         field = FIELD_ALIASES.get(raw_field)
         if field is None:
             known = ', '.join(sorted(set(FIELD_ALIASES.values())))
             raise QueryError(
                 f'Unknown search field "{raw_field}". Known '
-                f'fields: {known}. / حقل بحث غير معروف: '
-                f'{raw_field}.')
+                f'fields: {known}.')
         op, value = 'eq', raw_value
         for prefix, name in (('>=', 'gte'), ('<=', 'lte'),
                              ('!=', 'ne'), ('>', 'gt'),
@@ -248,10 +244,7 @@ def _validate_time_value(field: str, value: str) -> str:
         parsed = datetime.fromisoformat(candidate)
     except ValueError:
         raise QueryError(
-            f'"{field}:{value}" is not a time I understand. Use '
-            'a relative window like after:-24h or after:-7d, or '
-            'an ISO date like after:2026-12-01. / وقت غير مفهوم؛ '
-            'استخدم after:-24h أو تاريخاً مثل after:2026-12-01.')
+            f'"{field}:{value}" is not a time I understand. Use a relative window like after:-24h or after:-7d, or an ISO date like after:2026-12-01.')
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.isoformat(timespec='seconds')
@@ -274,8 +267,7 @@ def validate_filters(filters, kind: str) -> list:
         if field is None or field not in FIELDS_BY_KIND[kind]:
             raise QueryError(
                 f'Field "{item.get("field")}" cannot be used on '
-                f'the {kind} view. / هذا الحقل لا يعمل في عرض '
-                f'{kind}.')
+                f'the {kind} view.')
         if op not in ('eq', 'ne', 'contains', 'gte', 'gt',
                       'lte', 'lt'):
             raise QueryError(f'Unknown operator "{op}" for field '
@@ -341,6 +333,12 @@ def validate_filters(filters, kind: str) -> list:
                 raise QueryError(
                     'Disposition must be one of '
                     + ', '.join(DISPOSITIONS) + '.')
+        elif field == 'status':
+            value = value.upper()
+            if value not in STATUSES:
+                raise QueryError(
+                    'Status must be one of '
+                    + ', '.join(STATUSES) + '.')
         elif field in ('after', 'before'):
             value = _validate_time_value(field, value)
         elif field == 'target':
@@ -408,6 +406,7 @@ def compile_filters(filters: list, kind: str,
         'category': ('e.web_category' if kind == 'events'
                      else 'i.category'),
         'disposition': 'i.disposition',
+        'status': 'i.status',
         'severity': 'i.severity',
     }
     time_column = ('e.received_at' if kind == 'events'
@@ -614,24 +613,26 @@ def entity_summary(conn, scope, entity_type: str, key: str) -> dict:
                                                      scope)
         match, match_params = _entity_clause(
             'i', 'incidents', entity_type, key)
-        marks = ','.join('?' for _ in OPEN_DISPOSITIONS)
+        marks = ','.join('?' for _ in ACTIVE_STATUSES)
+        active = f"{cases.status_sql('i.')} IN ({marks})"
         summary['open_incident_count'] = conn.execute(
             f'SELECT COUNT(*) n FROM incidents i '
             f'WHERE {scope_clause} AND {match} '
-            f'AND i.disposition IN ({marks})',
+            f'AND {active}',
             scope_params + match_params
-            + list(OPEN_DISPOSITIONS)).fetchone()['n']
+            + list(ACTIVE_STATUSES)).fetchone()['n']
         summary['open_incidents'] = [dict(r) for r in conn.execute(
             'SELECT i.id, i.title, i.severity, i.risk_score, '
-            'i.disposition, i.category, i.service, i.username, '
-            'i.source_ip, i.first_seen, i.last_seen, i.synthetic, '
+            'i.disposition, i.status, i.category, i.service, '
+            'i.username, i.source_ip, i.first_seen, '
+            'i.last_seen, i.synthetic, '
             't.name AS target_name FROM incidents i '
             'LEFT JOIN targets t ON t.id=i.target_id '
             f'WHERE {scope_clause} AND {match} '
-            f'AND i.disposition IN ({marks}) '
+            f'AND {active} '
             'ORDER BY i.last_seen DESC, i.id DESC LIMIT 10',
             scope_params + match_params
-            + list(OPEN_DISPOSITIONS))]
+            + list(ACTIVE_STATUSES))]
     if entity_type == 'ip' and summary['has_data']:
         # Geo/reputation only when scoped data exists: looking an
         # out-of-scope IP up would leak that it was seen at all.
@@ -725,9 +726,7 @@ def decode_cursor(cursor: str):
         return ts, int(rank), int(row_id)
     except Exception:
         raise QueryError(
-            'That timeline page link is not valid. Start again '
-            'from the entity page. / رابط صفحة الخط الزمني غير '
-            'صالح؛ ابدأ من صفحة الكيان من جديد.')
+            'That timeline page link is not valid. Start again from the entity page.')
 
 
 def _keyset_clause(ts_column: str, id_column: str, rank: int,
@@ -805,7 +804,8 @@ def timeline(conn, scope, entity_type: str, key: str,
         decoded)
     for row in conn.execute(
             'SELECT i.id, i.first_seen, i.last_seen, i.title, '
-            'i.severity, i.risk_score, i.disposition, i.category, '
+            'i.severity, i.risk_score, i.disposition, i.status, '
+            'i.category, '
             'i.method, i.username, i.source_ip, i.service, '
             'i.synthetic, i.target_id, t.name AS target_name '
             'FROM incidents i '
@@ -820,6 +820,8 @@ def timeline(conn, scope, entity_type: str, key: str,
             'title': row['title'], 'severity': row['severity'],
             'risk_score': row['risk_score'],
             'disposition': row['disposition'],
+            'status': row['status'] if 'status' in row.keys()
+            else '',
             'category': row['category'], 'method': row['method'],
             'username': row['username'],
             'source_ip': row['source_ip'],
@@ -887,11 +889,14 @@ def timeline(conn, scope, entity_type: str, key: str,
             + [fetch]).fetchall()
     except sqlite3.OperationalError:
         note_rows = []
+    from .detection import present_text  # lazy: cycle
     for row in note_rows:
+        body = (present_text(row['body'])
+                if row['author'] == 'system' else row['body'])
         items.append({
             'kind': 'note', 'id': row['id'],
             'ts': row['created_at'],
-            'title': row['body'][:200],
+            'title': body[:200],
             'author': row['author'],
             'incident_id': row['incident_id'],
             'incident_title': row['incident_title'],

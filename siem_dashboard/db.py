@@ -13,10 +13,11 @@ survives redeploys. Resolution order for the database location:
 
 In Docker the data directory is /data; the hosting platform must
 attach a persistent volume there or every redeploy starts empty.
-See docs/PERSISTENCE_AR.md.
+See docs/OPERATIONS.md.
 """
 import hashlib
 import os
+import time as _time
 import sqlite3
 from datetime import datetime, timezone
 
@@ -49,12 +50,16 @@ EXPECTED_TABLES = {
     # pipeline self-test history, weekly digest history.
     'audit_chain_state', 'audit_checkpoints', 'honeytokens',
     'selftest_runs', 'digest_runs',
+    # v4 Phase 4: per-reason ingest data-quality counters.
+    'ingest_quality_counters',
+    # v4 Phase 5: shared rate limits + durable detection queue.
+    'rate_limit_counters', 'detection_queue',
 }
 # Schema version stamped into PRAGMA user_version by init_db
 # (Phase 9). Existing databases carry 0 (never stamped); stamping
 # one is a migration and happens inside the pre-migration backup.
 # A database stamped higher (newer release) is never downgraded.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 14
 # Secondary indexes added by later phases. A database missing any
 # of these counts as needing migration, so index creation happens
 # inside the same pre-migration rotated backup as table/column
@@ -75,6 +80,26 @@ EXPECTED_INDEXES = {
     # v3 Phase 10 indexes.
     'idx_honeytokens_target', 'idx_selftest_runs_created',
     'idx_digest_runs_user',
+    # v4 Phase 2 overview aggregation indexes: time-window scans
+    # and disposition/severity counts must not full-scan.
+    'idx_events_received_at', 'idx_events_type_received',
+    'idx_incidents_first_seen',
+    'idx_incidents_disposition_severity',
+    # v4 Phase 3: lifecycle status counts + session/request
+    # correlation lookups.
+    'idx_incidents_status_severity', 'idx_events_session_received',
+    'idx_events_request_received',
+    # v4 Phase 4: data-quality counter lookups by kind/target.
+    'idx_ingest_quality_kind', 'idx_ingest_quality_target',
+    # v4 Phase 5: rate-limit pruning, detection queue, keyset
+    # pagination and remaining hot lookups.
+    'idx_rate_limit_window', 'idx_detection_queue_status',
+    'idx_events_received_id', 'idx_incidents_id_desc',
+    'idx_events_target_type_received',
+    'idx_events_target_ip_received',
+    'idx_events_target_user_received',
+    'idx_events_target_service_received',
+    'idx_audit_log_created',
 }
 AUTO_BACKUP_PREFIX = 'pre-migration-'
 AUTO_BACKUP_KEEP = 5
@@ -127,7 +152,8 @@ CREATE TABLE IF NOT EXISTS events(
   geo_asn_org TEXT DEFAULT '', geo_is_hosting INTEGER,
   geo_lat REAL, geo_lon REAL,
   usage_units REAL, usage_unit_kind TEXT DEFAULT '',
-  cost_estimate REAL, honeytoken_key_hash TEXT DEFAULT '');
+  cost_estimate REAL, honeytoken_key_hash TEXT DEFAULT '',
+  session_id_hash TEXT DEFAULT '', request_id TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS incidents(
   id INTEGER PRIMARY KEY, dedup_key TEXT UNIQUE NOT NULL,
   target_id INTEGER REFERENCES targets(id), title TEXT NOT NULL,
@@ -150,7 +176,18 @@ CREATE TABLE IF NOT EXISTS incidents(
   sla_ack_due TEXT, sla_resolve_due TEXT,
   reopened_count INTEGER NOT NULL DEFAULT 0,
   evidence_snapshot TEXT, asset_id INTEGER,
-  rule_id TEXT DEFAULT '');
+  rule_id TEXT DEFAULT '',
+  -- v4 Phase 3 lifecycle (additive). status is authoritative;
+  -- disposition above is a legacy mirror kept in sync for old
+  -- filters/exports. resolution_* record the analyst verdict;
+  -- closed_at is distinct from resolved_at.
+  status TEXT NOT NULL DEFAULT 'NEW'
+    CHECK(status IN ('NEW','ACKNOWLEDGED','INVESTIGATING',
+                     'RESOLVED','CLOSED')),
+  resolution_classification TEXT NOT NULL DEFAULT '',
+  resolution_explanation TEXT NOT NULL DEFAULT '',
+  closed_at TEXT, grouping_explanation TEXT NOT NULL DEFAULT '',
+  owasp_state TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS incident_events(
   incident_id INTEGER NOT NULL REFERENCES incidents(id),
   event_id INTEGER NOT NULL REFERENCES events(id),
@@ -158,7 +195,9 @@ CREATE TABLE IF NOT EXISTS incident_events(
 CREATE TABLE IF NOT EXISTS triage_history(
   id INTEGER PRIMARY KEY, incident_id INTEGER NOT NULL REFERENCES incidents(id),
   analyst TEXT NOT NULL, disposition TEXT NOT NULL, notes TEXT DEFAULT '',
-  created_at TEXT NOT NULL);
+  created_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT '',
+  classification TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS audit_log(
   id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
   detail TEXT DEFAULT '', created_at TEXT NOT NULL,
@@ -176,7 +215,9 @@ CREATE TABLE IF NOT EXISTS lab_runs(
 CREATE TABLE IF NOT EXISTS rule_modes(
   rule_id TEXT PRIMARY KEY,
   mode TEXT NOT NULL CHECK(mode IN ('enforce','monitor')),
-  since TEXT NOT NULL, promoted_by TEXT, promoted_at TEXT);
+  since TEXT NOT NULL, promoted_by TEXT, promoted_at TEXT,
+  disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)),
+  state_changed_by TEXT, state_changed_at TEXT);
 -- What a monitor-mode rule would have raised: one row per deduped
 -- story, hit_count/last_seen updated on repeats. No incident and no
 -- notification is created from these rows.
@@ -201,7 +242,9 @@ CREATE TABLE IF NOT EXISTS training_runs(
   events_excluded INTEGER NOT NULL,
   events_used INTEGER NOT NULL,
   features TEXT NOT NULL, threshold REAL,
-  model_version TEXT DEFAULT '', artifact_sha256 TEXT DEFAULT '');
+  model_version TEXT DEFAULT '', artifact_sha256 TEXT DEFAULT '',
+  origin TEXT NOT NULL DEFAULT 'production',
+  contamination REAL, validation_json TEXT NOT NULL DEFAULT '{}');
 -- v3 Phase 2 (additive): per-user target assignments. Admins see
 -- every target implicitly and need no rows here; Analyst/Viewer
 -- users see only assigned targets (none assigned = see nothing).
@@ -524,6 +567,47 @@ CREATE TABLE IF NOT EXISTS digest_runs(
   created_at TEXT NOT NULL, UNIQUE(user_id, week));
 CREATE INDEX IF NOT EXISTS idx_digest_runs_user
   ON digest_runs(user_id, created_at);
+-- v4 Phase 4 (additive): per-reason ingest data-quality counters.
+-- One row per (target, kind, detail); target_id 0 = unattributed
+-- (rejected before a target could be authenticated, Admin-only).
+-- Counters start at deployment; earlier history is not backfilled.
+CREATE TABLE IF NOT EXISTS ingest_quality_counters(
+  target_id INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+  count INTEGER NOT NULL DEFAULT 0,
+  first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+  PRIMARY KEY(target_id, kind, detail));
+CREATE INDEX IF NOT EXISTS idx_ingest_quality_kind
+  ON ingest_quality_counters(kind, target_id);
+CREATE INDEX IF NOT EXISTS idx_ingest_quality_target
+  ON ingest_quality_counters(target_id, kind);
+-- v4 Phase 5 (additive): shared fixed-window rate-limit counters.
+-- One row per (bucket, window); bucket keys are hashed where they
+-- would otherwise carry a username/IP. Consistent across gunicorn
+-- workers and restarts, unlike the old per-process deques. Rows
+-- older than an hour are pruned opportunistically (every window in
+-- use is <= 15 minutes), so growth is bounded.
+CREATE TABLE IF NOT EXISTS rate_limit_counters(
+  bucket TEXT NOT NULL, window_start INTEGER NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(bucket, window_start));
+CREATE INDEX IF NOT EXISTS idx_rate_limit_window
+  ON rate_limit_counters(window_start);
+-- v4 Phase 5 (additive): durable detection queue. The event row and
+-- this pending row commit together (durability before ack);
+-- detection then runs in its own transaction and marks the row
+-- done in that same transaction, so a crash between accept and
+-- detection is retried instead of silently losing incidents.
+CREATE TABLE IF NOT EXISTS detection_queue(
+  event_row_id INTEGER PRIMARY KEY REFERENCES events(id)
+    ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK(status IN ('pending','done','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, processed_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_detection_queue_status
+  ON detection_queue(status, event_row_id);
 -- Audit log is append-only evidence: block UPDATE/DELETE at the DB layer.
 CREATE TRIGGER IF NOT EXISTS audit_log_no_update
   BEFORE UPDATE ON audit_log
@@ -566,6 +650,41 @@ _ENTITY_INDEX_DDL = (
     # v3 Phase 10: no cost index — a (target, service, received)
     # index made the planner abandon idx_events_service_received
     # for entity pages; cost window sums ride the target index.
+    # v4 Phase 2: overview SQL aggregation (additive; created
+    # inside the same pre-migration backup as every index here).
+    'CREATE INDEX IF NOT EXISTS idx_events_received_at '
+    'ON events(received_at)',
+    'CREATE INDEX IF NOT EXISTS idx_events_type_received '
+    'ON events(event_type, received_at)',
+    'CREATE INDEX IF NOT EXISTS idx_incidents_first_seen '
+    'ON incidents(first_seen)',
+    'CREATE INDEX IF NOT EXISTS '
+    'idx_incidents_disposition_severity '
+    'ON incidents(disposition, severity)',
+    # v4 Phase 3 (additive).
+    'CREATE INDEX IF NOT EXISTS idx_incidents_status_severity '
+    'ON incidents(status, severity)',
+    'CREATE INDEX IF NOT EXISTS idx_events_session_received '
+    'ON events(session_id_hash, received_at)',
+    'CREATE INDEX IF NOT EXISTS idx_events_request_received '
+    'ON events(request_id, received_at)',
+    # v4 Phase 5: keyset pagination order + targeted detection
+    # window lookups (target + type/ip/user/service + time).
+    'CREATE INDEX IF NOT EXISTS idx_events_received_id '
+    'ON events(received_at, id)',
+    'CREATE INDEX IF NOT EXISTS idx_incidents_id_desc '
+    'ON incidents(id DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_events_target_type_received '
+    'ON events(target_id, event_type, received_at, id)',
+    'CREATE INDEX IF NOT EXISTS idx_events_target_ip_received '
+    'ON events(target_id, source_ip, received_at, id)',
+    'CREATE INDEX IF NOT EXISTS idx_events_target_user_received '
+    'ON events(target_id, username, received_at, id)',
+    'CREATE INDEX IF NOT EXISTS '
+    'idx_events_target_service_received '
+    'ON events(target_id, service, received_at, id)',
+    'CREATE INDEX IF NOT EXISTS idx_audit_log_created '
+    'ON audit_log(created_at, id)',
 )
 
 
@@ -622,9 +741,81 @@ def ensure_writable_dir(path):
 def connect(path):
     conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
+    # WAL + synchronous=NORMAL is the documented durability point:
+    # committed transactions survive an application crash; an OS
+    # crash/power loss may lose the last transactions but never
+    # corrupts the database. busy_timeout makes parallel workers
+    # wait for the single writer instead of failing fast; the
+    # page cache is capped (~16 MiB) per connection.
     conn.execute('PRAGMA journal_mode=WAL')
+    conn.execute('PRAGMA synchronous=NORMAL')
+    conn.execute('PRAGMA busy_timeout=30000')
+    conn.execute('PRAGMA cache_size=-16000')
+    conn.execute('PRAGMA temp_store=MEMORY')
     conn.execute('PRAGMA foreign_keys=ON')
     return conn
+
+
+# ------------------------------------------------- shared rate limits
+# Fixed-window counters with a weighted previous window (sliding-
+# window approximation): effective = current + previous * (fraction
+# of the previous window still inside the lookback). This is
+# consistent across processes/restarts and stores at most two rows
+# per bucket, unlike exact per-hit rows. Callers that must not race
+# (ingest) wrap check+record in BEGIN IMMEDIATE.
+import time as _time
+
+
+def _rate_window(window_seconds, now):
+    now = _time.time() if now is None else float(now)
+    start = int(now // window_seconds) * window_seconds
+    return now, start
+
+
+def rate_limit_count(conn, bucket, window_seconds, now=None):
+    """Weighted hits for ``bucket`` in the last window."""
+    now, start = _rate_window(window_seconds, now)
+    rows = {r[0]: r[1] for r in conn.execute(
+        'SELECT window_start, count FROM rate_limit_counters '
+        'WHERE bucket=? AND window_start IN (?,?)',
+        (bucket, start, start - window_seconds))}
+    fraction = 1.0 - (now - start) / window_seconds
+    return rows.get(start, 0) + rows.get(
+        start - window_seconds, 0) * fraction
+
+
+def rate_limit_record(conn, bucket, window_seconds, now=None):
+    """Record one hit; prune rows no window can still need.
+    Caller commits."""
+    now, start = _rate_window(window_seconds, now)
+    conn.execute(
+        'INSERT INTO rate_limit_counters(bucket,window_start,count) '
+        'VALUES(?,?,1) ON CONFLICT(bucket,window_start) '
+        'DO UPDATE SET count=count+1', (bucket, start))
+    # Every window in use is <= 15 minutes; rows older than an
+    # hour can never count again. Indexed delete keeps the table
+    # bounded even under username/IP spraying.
+    conn.execute(
+        'DELETE FROM rate_limit_counters WHERE window_start<?',
+        (int(now) - 3600,))
+
+
+def rate_limit_clear(conn, bucket):
+    conn.execute('DELETE FROM rate_limit_counters WHERE bucket=?',
+                 (bucket,))
+
+
+def rate_limit_hit(conn, bucket, limit, window_seconds, now=None):
+    """True (and recorded) when under ``limit``; False when the
+    limit is already reached (not recorded, so a flood cannot
+    extend its own lockout indefinitely). Caller commits; wrap in
+    BEGIN IMMEDIATE to serialize across workers."""
+    if limit <= 0:
+        return True
+    if rate_limit_count(conn, bucket, window_seconds, now) >= limit:
+        return False
+    rate_limit_record(conn, bucket, window_seconds, now)
+    return True
 
 
 # Columns added after the first release; applied to existing databases
@@ -648,11 +839,31 @@ _MIGRATIONS = {
     'assets': {
         'daily_budget_cost': 'REAL',
     },
+    # v4 Phase 4 (additive): model origin/contamination/dataset
+    # validation recorded per training run.
+    'training_runs': {
+        'origin': "TEXT NOT NULL DEFAULT 'production'",
+        'contamination': 'REAL',
+        'validation_json': "TEXT NOT NULL DEFAULT '{}'",
+    },
+    # v4 Phase 3 (additive): rule Disabled state + audit stamps.
+    # mode keeps its enforce/monitor CHECK on old databases, so
+    # Disabled is a flag beside it, never a third mode value.
+    'rule_modes': {
+        'disabled': 'INTEGER NOT NULL DEFAULT 0',
+        'state_changed_by': 'TEXT',
+        'state_changed_at': 'TEXT',
+    },
+    'triage_history': {
+        'status': "TEXT NOT NULL DEFAULT ''",
+        'classification': "TEXT NOT NULL DEFAULT ''",
+    },
     'events': {
         # Base columns a very old/minimal database may lack; the
         # Phase 6 entity indexes need them, so migration adds any
         # that are missing before creating those indexes.
         'target_id': 'INTEGER',
+        'event_type': "TEXT DEFAULT ''",
         'received_at': "TEXT DEFAULT ''",
         'username': "TEXT DEFAULT ''",
         'source_ip': "TEXT DEFAULT ''",
@@ -685,6 +896,11 @@ _MIGRATIONS = {
         'usage_unit_kind': "TEXT DEFAULT ''",
         'cost_estimate': 'REAL',
         'honeytoken_key_hash': "TEXT DEFAULT ''",
+        # v4 Phase 3 optional correlation ids (additive ingest
+        # fields). session_id is stored only as a SHA-256 hash:
+        # a raw session id is a credential.
+        'session_id_hash': "TEXT DEFAULT ''",
+        'request_id': "TEXT DEFAULT ''",
     },
     'incidents': {'target_id': 'INTEGER',
                   'username': "TEXT DEFAULT ''",
@@ -711,7 +927,20 @@ _MIGRATIONS = {
                   'evidence_snapshot': 'TEXT',
                   'asset_id': 'INTEGER',
                   # v3 Phase 10 rule-quality statistics.
-                  'rule_id': "TEXT DEFAULT ''"},
+                  'rule_id': "TEXT DEFAULT ''",
+                  # v4 Phase 3 lifecycle (additive). status
+                  # starts empty so the backfill can map the
+                  # legacy disposition; fresh databases get
+                  # DEFAULT 'NEW' + CHECK from SCHEMA instead.
+                  'status': "TEXT NOT NULL DEFAULT ''",
+                  'resolution_classification':
+                      "TEXT NOT NULL DEFAULT ''",
+                  'resolution_explanation':
+                      "TEXT NOT NULL DEFAULT ''",
+                  'closed_at': 'TEXT',
+                  'grouping_explanation':
+                      "TEXT NOT NULL DEFAULT ''",
+                  'owasp_state': "TEXT NOT NULL DEFAULT ''"},
 }
 
 
@@ -795,6 +1024,17 @@ def init_db(path):
             if tables else set()
         user_version = conn.execute(
             'PRAGMA user_version').fetchone()[0]
+        if user_version > SCHEMA_VERSION:
+            # Downgrade guard (pre-push audit): this build does
+            # not understand a newer schema. Refuse loudly instead
+            # of running against (and possibly corrupting) it;
+            # deploy the newer build or restore a backup taken
+            # before the upgrade.
+            raise RuntimeError(
+                f'database schema version {user_version} is newer '
+                f'than this build supports ({SCHEMA_VERSION}); '
+                'refusing to start. Deploy the newer build or '
+                'restore a backup from before the upgrade.')
         version_pending = bool(
             tables and user_version < SCHEMA_VERSION)
         if existed and tables and (pending or missing_tables

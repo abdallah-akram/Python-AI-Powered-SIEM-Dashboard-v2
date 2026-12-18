@@ -10,9 +10,13 @@ import hashlib
 import json
 import math
 import os
+import secrets
 from collections import Counter
 from datetime import datetime, timezone
 
+# Artifact FORMAT version; each run gets a unique ``version``
+# (format + timestamp + random suffix). Legacy artifacts whose
+# version is exactly the format string still load.
 MODEL_VERSION = 'stat-baseline-1'
 FEATURES = ('username', 'source_ip', 'event_type', 'hour_utc')
 # Fallback only: train() sets the real threshold from the baseline's own
@@ -44,7 +48,8 @@ def _features(event):
     }
 
 
-def train(events, window_label='all stored events'):
+def train(events, window_label='all stored events',
+          origin='production', validation=None):
     """Build a baseline from event dicts. Returns the model dict."""
     events = list(events)
     counts = {f: Counter() for f in FEATURES}
@@ -54,11 +59,21 @@ def train(events, window_label='all stored events'):
         for name in FEATURES:
             counts[name][feats[name]] += 1
         stamps.append(str(event.get('received_at') or event.get('ts') or ''))
+    trained_at = datetime.now(timezone.utc).isoformat(
+        timespec='seconds')
+    stamp = trained_at.replace('-', '').replace(':', '') \
+        .replace('+0000', 'Z')
     model = {
-        'version': MODEL_VERSION,
+        'version': f'{MODEL_VERSION}+{stamp}.'
+                   f'{secrets.token_hex(3)}',
+        'format_version': MODEL_VERSION,
+        'origin': origin if origin in ('production', 'lab')
+        else 'production',
         'method': 'statistical',
         'features': list(FEATURES),
-        'trained_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'trained_at': trained_at,
+        'validation': validation or {},
+        'baseline_shares': _baseline_shares(events),
         'training_window': window_label,
         'training_events': len(events),
         'window_start': min(stamps) if stamps else None,
@@ -73,6 +88,17 @@ def train(events, window_label='all stored events'):
         model['threshold_basis'] = '95th percentile of training scores'
     model['sha256'] = _hash(model)
     return model
+
+
+def _baseline_shares(events):
+    total = max(len(events), 1)
+    shares = {}
+    for field in ('event_type', 'service', 'outcome'):
+        counts = Counter(str(e.get(field) or '(none)')
+                         for e in events)
+        shares[field] = {k: round(v / total, 6)
+                         for k, v in counts.most_common(50)}
+    return shares
 
 
 def _hash(model):
@@ -99,7 +125,8 @@ def load_model(path):
     if not expected or expected != _hash(model):
         raise ModelIntegrityError(
             'model artifact hash mismatch; refusing to load')
-    if model.get('version') != MODEL_VERSION:
+    fmt = model.get('format_version') or model.get('version')
+    if fmt != MODEL_VERSION:
         raise ModelIntegrityError('unknown model version; refusing to load')
     return model
 
@@ -144,6 +171,39 @@ def evaluate(model, events):
                 'method': 'statistical',
                 'reasons': reasons or ['combined feature rarity above '
                                        'threshold'],
+                'explanation': {
+                    'kind': 'statistical_baseline',
+                    'heuristic': True,
+                    'label': 'Statistical rarity explanation '
+                             '(not a machine-learning model)',
+                    'entity': {
+                        'username': event.get('username') or '',
+                        'source_ip': event.get('source_ip') or '',
+                        'service': event.get('service') or '',
+                        'event_type':
+                            event.get('event_type') or ''},
+                    'score': score,
+                    'threshold': model.get('threshold',
+                                           FLAG_THRESHOLD),
+                    'deviation': round(
+                        score - model.get('threshold',
+                                          FLAG_THRESHOLD), 4),
+                    'baseline': {
+                        'training_events':
+                            model.get('training_events'),
+                        'window_start': model.get('window_start'),
+                        'window_end': model.get('window_end'),
+                        'model_version': model.get('version')},
+                    'contributing_features': [
+                        {'feature': name,
+                         'value': _features(event)[name],
+                         'baseline':
+                             f"{model['counts'].get(name, {}).get(_features(event)[name], 0)}"
+                             f"/{max(model.get('training_events') or 0, 1)}"
+                             ' baseline events',
+                         'deviation': 'rarity points in score'}
+                        for name in FEATURES],
+                },
             })
     flagged.sort(key=lambda r: -r['score'])
     return flagged

@@ -1,0 +1,40 @@
+{% extends 'base.html' %}{% block title %}Data Sources{% endblock %}{% block content %}
+<section class="card reveal reveal-3">
+<div class="panelhead"><h1>Data Sources</h1><span class="panelnote">connector and service telemetry in your scope, last 24 hours</span></div>
+{% if soc.visibility.state == 'insufficient' %}<div class="banner"><b>{{ soc.visibility.label }}.</b> {{ soc.visibility.detail }}</div>{% endif %}
+<div class="minigrid">
+<div class="ministat"><b>{{ soc.visibility.connected }} / {{ soc.visibility.targets }}</b><small>targets connected (event in last 2 minutes)</small></div>
+<div class="ministat"><b>{{ soc.ingest.events_per_min }}</b><small>events / minute (last minute)</small></div>
+<div class="ministat"><b>{{ soc.ingest.last_event_age }}</b><small>last event received</small></div>
+<div class="ministat"><b>{{ soc.services.connected }} / {{ soc.services.total }}</b><small>monitored services connected</small></div>
+</div>
+<p class="panelnote">Register targets and manage connector keys under <a href="{{ url_for('targets') }}">Targets</a>. Registering a target on its own sends no data; the site still needs its connector. NO_LOG_SOURCE means nothing has arrived yet, not that all is well.</p>
+</section>
+
+<section class="card reveal reveal-4">
+<div class="panelhead"><h2>Target connection health</h2><span class="panelnote">last event · key activity</span></div>
+{% if soc.health %}<div class="tablewrap"><table>
+<thead><tr><th>Target</th><th>State</th><th>Last event</th><th>Events last minute</th><th>Ingest lag</th><th>Key last used</th></tr></thead>
+<tbody>
+{% for h in soc.health %}<tr><td>{{ h.name }}</td>
+<td><span class="tag {% if h.state == 'Connected' %}state-connected{% elif h.state == 'LOST' %}state-lost{% else %}state-nolog{% endif %}">{{ h.state }}</span></td>
+<td>{{ h.last_event or 'never (no log source yet)' }}</td><td>{{ h.events_last_min }}</td>
+<td>{% if h.lag_s is not none %}{{ h.lag_s }}s{% if h.skew_warning %} <span class="tag warn">clock skew?</span>{% endif %}{% else %}—{% endif %}</td>
+<td>{{ h.last_used_at or 'never' }}</td></tr>{% endfor %}</tbody></table></div>
+{% elif no_targets_assigned %}<p class="empty">No targets are assigned to you yet, so there is nothing to show here. Ask an Admin to assign a target to your account.</p>
+{% else %}<p class="empty">No targets registered yet. An Admin can add one under Targets, then connect its connector.</p>{% endif %}
+</section>
+
+<section class="card reveal reveal-4">
+<div class="panelhead"><h2>Monitored services</h2><span class="panelnote">generic service types; synthetic fixtures until each production source is enabled</span></div>
+<div class="tablewrap"><table>
+<thead><tr><th>Service</th><th>State</th><th>Events (24h)</th><th>Incidents (24h)</th><th>Open</th><th>Last event</th></tr></thead>
+<tbody>
+{% for r in soc.services.rows %}<tr>
+<td><strong>{{ r.label }}</strong><span class="sub">{{ r.description }}</span></td>
+<td><span class="tag {% if r.state == 'Connected' %}state-connected{% elif r.state == 'LOST' %}state-lost{% else %}state-nolog{% endif %}">{{ r.state }}</span></td>
+<td>{{ r.events }}</td><td>{{ r.incidents }}</td><td>{{ r.open_incidents }}</td>
+<td>{{ r.last_event_age }}</td></tr>{% endfor %}
+</tbody></table></div>
+</section>
+{% endblock %}

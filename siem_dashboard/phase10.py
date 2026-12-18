@@ -281,13 +281,7 @@ def evaluate_cost(conn, event, upsert: Callable) -> list:
             f'service is {today_cost:.2f}, at or over the daily '
             f'budget of {float(budget):.2f} set for this asset '
             f'({today_n} usage events).',
-            'EN: Denial of Wallet — someone or something is '
-            'burning paid usage faster than the budget allows. '
-            'Check the top actors before raising the budget; '
-            'nothing was blocked automatically.',
-            'AR: استنزاف المحفظة — الاستهلاك المدفوع اليوم تجاوز '
-            'الميزانية اليومية لهذه الخدمة. راجع أكبر المستهلكين '
-            'قبل رفع الميزانية؛ لم يتم حظر أي شيء تلقائياً.',
+            'Denial of Wallet — someone or something is burning paid usage faster than the budget allows. Check the top actors before raising the budget; nothing was blocked automatically.',
         ], 'asset')
 
     if actor:
@@ -322,14 +316,7 @@ def evaluate_cost(conn, event, upsert: Callable) -> list:
                 f'{service or "service"} service '
                 f'({actor_n} usage events, {hour_n} in the last '
                 f'hour) against a baseline of {baseline_text}.',
-                'EN: Denial of Wallet — one account or address is '
-                'consuming far more paid usage than its own '
-                'history. It may be a stolen key/account or a '
-                'runaway job; nothing was blocked automatically.',
-                'AR: استنزاف المحفظة — حساب أو عنوان واحد يستهلك '
-                'أكثر بكثير من تاريخه المعتاد. قد يكون مفتاحاً '
-                'مسروقاً أو مهمة خارجة عن السيطرة؛ لم يتم حظر '
-                'أي شيء تلقائياً.',
+                'Denial of Wallet — one account or address is consuming far more paid usage than its own history. It may be a stolen key/account or a runaway job; nothing was blocked automatically.',
             ], actor)
         # Single-actor share of today's spend.
         if today_cost >= cfg['cost_actor_share_min_total'] \
@@ -341,12 +328,7 @@ def evaluate_cost(conn, event, upsert: Callable) -> list:
                     f'{share * 100:.0f}% of today\u2019s estimated '
                     f'{service or "service"} cost '
                     f'({actor_today:.2f} of {today_cost:.2f}).',
-                    'EN: Denial of Wallet — one actor dominates '
-                    'paid usage today. Confirm it is expected '
-                    'work, not a leaked key.',
-                    'AR: استنزاف المحفظة — فاعل واحد يهيمن على '
-                    'الاستهلاك المدفوع اليوم. تأكد أنه عمل متوقع '
-                    'وليس مفتاحاً مسرّباً.',
+                    'Denial of Wallet — one actor dominates paid usage today. Confirm it is expected work, not a leaked key.',
                 ], actor)
 
     # Sudden multiplier spike: last hour vs 14-day hourly average.
@@ -369,11 +351,7 @@ def evaluate_cost(conn, event, upsert: Callable) -> list:
         fire('cost_spike', 'high', 80, [
             f'Estimated {service or "service"} cost in the last '
             f'hour is {hour_cost:.2f} against {baseline_text}.',
-            'EN: Denial of Wallet — paid usage suddenly spiked. '
-            'A spike like this is how a leaked key or an abuse '
-            'bot shows up on the bill.',
-            'AR: استنزاف المحفظة — قفزة مفاجئة في الاستهلاك '
-            'المدفوع خلال الساعة الأخيرة مقارنة بمتوسط 14 يوماً.',
+            'Denial of Wallet — paid usage suddenly spiked. A spike like this is how a leaked key or an abuse bot shows up on the bill.',
         ], 'service')
 
     # Paid usage from a hosting/cloud network (Phase 4 geo flag).
@@ -384,12 +362,7 @@ def evaluate_cost(conn, event, upsert: Callable) -> list:
             f'a hosting/cloud network (ASN '
             f'{_col(event, "geo_asn", "?")}) for actor '
             f'{actor or "unknown"}.',
-            'EN: Denial of Wallet — real users rarely generate '
-            'paid usage from hosting networks; scripts and '
-            'abuse bots do.',
-            'AR: استنزاف المحفظة — استخدام مدفوع من شبكة '
-            'استضافة/سحابية، وهو نمط شائع للسكربتات وبوتات '
-            'الإساءة.',
+            'Denial of Wallet — real users rarely generate paid usage from hosting networks; scripts and abuse bots do.',
         ], actor or 'hosting')
     return touched
 
@@ -453,8 +426,7 @@ def normalize_decoy_path(value: str) -> str:
     raw = str(value or '').strip()
     if not raw:
         raise Phase10Error(
-            'Give the decoy path, e.g. /internal/backup-2026. / '
-            'اكتب مسار الطُعم.')
+            'Give the decoy path, e.g. /internal/backup-2026.')
     if '://' in raw:
         raw = urlsplit(raw).path or '/'
     raw = raw.split('?', 1)[0].split('#', 1)[0]
@@ -495,9 +467,7 @@ def create_honeytoken(conn, *, target_id: int, kind: str,
         key = str(key or '')
         if len(key) < 12:
             raise Phase10Error(
-                'Decoy key must be at least 12 characters (it is '
-                'stored only as a hash). / مفتاح الطُعم 12 حرفاً '
-                'على الأقل ويُخزن كبصمة فقط.')
+                'Decoy key must be at least 12 characters (it is stored only as a hash).')
         key_hash = decoy_key_hash(key)
         duplicate = conn.execute(
             'SELECT 1 FROM honeytokens WHERE target_id=? '
@@ -605,13 +575,7 @@ def evaluate_honeytoken(conn, event, upsert: Callable) -> list:
             f"({row['label'] or row['path'] or 'unlabelled'}) was "
             f'used by {actor}. Nothing legitimate knows this '
             'decoy exists.',
-            'EN: Broken Access Control — a honeytoken is a trap '
-            'with no real use; touching it means someone is '
-            'probing with leaked or guessed material. Treat as '
-            'P1 and check what else this actor touched.',
-            'AR: طُعم ويب — لا استخدام شرعياً لهذا المسار/المفتاح '
-            'المزيف؛ لمسه يعني أن شخصاً يجرّب مادة مسرّبة أو '
-            'مخمّنة. تعامل معه كأولوية قصوى P1.',
+            'Broken Access Control — a honeytoken is a trap with no real use; touching it means someone is probing with leaked or guessed material. Treat as P1 and check what else this actor touched.',
         ]
         touched.append(upsert(
             conn, key, event['target_id'], HONEYTOKEN_TITLE,
@@ -626,16 +590,28 @@ def evaluate_honeytoken(conn, event, upsert: Callable) -> list:
 # ------------------------------------------------------------------
 # 10c Rule-quality statistics
 
-def rule_quality(conn, scope=None) -> list:
-    """Per-rule quality from incidents + shadow hits + dispositions.
+FP_MIN_DECIDED = 5
 
-    Global statistics: the Rules page is Admin-only, so scope is
-    normally None (all targets); a scope still filters correctly.
-    Self-test incidents/hits are excluded so pipeline checks never
-    skew quality numbers. TP = disposition CONTAINED (analyst
-    confirmed and contained), FP = FALSE_POSITIVE; open/
-    investigating incidents are undecided and excluded from the
-    FP rate. Suggestions are advice only — nothing auto-tunes."""
+
+def rule_quality(conn, scope=None) -> list:
+    """Per-rule quality from incidents + shadow hits + verdicts.
+
+    Counting is consistent (v4 Phase 3): ``fires`` counts
+    deduped stories on both sides -- incidents plus shadow-hit
+    *stories* (rule_hits rows) -- while ``shadow_hits`` keeps
+    the raw repeat count separately. Mixing deduped incidents
+    with raw shadow repeats inflated monitor rules.
+
+    Verdicts come from the resolution classification: TP =
+    confirmed security incident, FP = false positive, benign
+    true positives counted separately (neither TP nor FP).
+    Legacy rows without a classification fall back to the
+    disposition mirror (CONTAINED=TP, FALSE_POSITIVE=FP). The
+    FP rate is shown only with at least FP_MIN_DECIDED decided
+    incidents; below that it is None with an honest note, never
+    a percentage from one verdict. Self-test data excluded.
+    Suggestions are advice only -- nothing auto-tunes.
+    """
     from . import detection  # lazy: detection imports this module
     clause, params = scopemod.clause('target_id', scope)
     stats = {}
@@ -643,26 +619,36 @@ def rule_quality(conn, scope=None) -> list:
     def entry(rule_id):
         return stats.setdefault(rule_id, {
             'rule_id': rule_id, 'incidents': 0, 'shadow_hits': 0,
-            'last_fired': None, 'true_positives': 0,
-            'false_positives': 0, 'undecided': 0})
+            'shadow_stories': 0, 'last_fired': None,
+            'true_positives': 0, 'false_positives': 0,
+            'benign_true_positives': 0, 'undecided': 0})
 
     try:
         rows = conn.execute(
-            'SELECT rule_id, disposition, COUNT(*) n, '
+            'SELECT rule_id, disposition, '
+            'resolution_classification, COUNT(*) n, '
             'MAX(first_seen) last_seen FROM incidents '
             f'WHERE {clause} '
             'AND COALESCE(target_id,-1) NOT IN '
             '(SELECT id FROM targets WHERE is_selftest=1) '
-            'GROUP BY rule_id, disposition', params).fetchall()
+            'GROUP BY rule_id, disposition, '
+            'resolution_classification', params).fetchall()
     except sqlite3.OperationalError:
         rows = []
     for row in rows:
         item = entry(row['rule_id'] or 'unnamed_rule')
         item['incidents'] += row['n']
-        if row['disposition'] == 'CONTAINED':
+        classification = row['resolution_classification'] or ''
+        if classification == 'confirmed_security_incident' or (
+                not classification
+                and row['disposition'] == 'CONTAINED'):
             item['true_positives'] += row['n']
-        elif row['disposition'] == 'FALSE_POSITIVE':
+        elif classification == 'false_positive' or (
+                not classification
+                and row['disposition'] == 'FALSE_POSITIVE'):
             item['false_positives'] += row['n']
+        elif classification == 'benign_true_positive':
+            item['benign_true_positives'] += row['n']
         else:
             item['undecided'] += row['n']
         if row['last_seen'] and (item['last_fired'] is None
@@ -672,8 +658,8 @@ def rule_quality(conn, scope=None) -> list:
     try:
         hits = conn.execute(
             'SELECT rule_id, SUM(hit_count) total, '
-            'MAX(last_seen) last_seen FROM rule_hits '
-            f'WHERE {clause} '
+            'COUNT(*) stories, MAX(last_seen) last_seen '
+            f'FROM rule_hits WHERE {clause} '
             'AND COALESCE(target_id,-1) NOT IN '
             '(SELECT id FROM targets WHERE is_selftest=1) '
             'GROUP BY rule_id', params).fetchall()
@@ -682,6 +668,7 @@ def rule_quality(conn, scope=None) -> list:
     for row in hits:
         item = entry(row['rule_id'])
         item['shadow_hits'] = int(row['total'] or 0)
+        item['shadow_stories'] = int(row['stories'] or 0)
         if row['last_seen'] and (item['last_fired'] is None
                                  or row['last_seen']
                                  > item['last_fired']):
@@ -695,11 +682,30 @@ def rule_quality(conn, scope=None) -> list:
         mode_info = modes.get(rule_id, {})
         item['title'] = mode_info.get('title') or rule_id
         item['mode'] = mode_info.get('mode', 'monitor')
-        item['fires'] = item['incidents'] + item['shadow_hits']
-        decided = item['true_positives'] + item['false_positives']
-        item['fp_rate'] = (round(
-            100.0 * item['false_positives'] / decided, 1)
-            if decided else None)
+        item['state_label'] = mode_info.get(
+            'state_label', item['mode'])
+        item['telemetry_state'] = mode_info.get(
+            'telemetry_state', 'insufficient')
+        # Deduped stories on both sides; raw repeats stay in
+        # shadow_hits for volume context.
+        item['fires'] = item['incidents'] + item['shadow_stories']
+        decided = (item['true_positives']
+                   + item['false_positives']
+                   + item['benign_true_positives'])
+        item['decided'] = decided
+        # FP rate denominator is TP+FP (benign is a correct
+        # detection of real-but-benign activity, not an error).
+        rate_base = (item['true_positives']
+                     + item['false_positives'])
+        if rate_base >= FP_MIN_DECIDED:
+            item['fp_rate'] = round(
+                100.0 * item['false_positives'] / rate_base, 1)
+            item['fp_rate_note'] = ''
+        else:
+            item['fp_rate'] = None
+            item['fp_rate_note'] = (
+                f'not enough decided incidents '
+                f'({rate_base}/{FP_MIN_DECIDED})')
         item['suggestion'] = _rule_suggestion(item)
         out.append(item)
     out.sort(key=lambda r: (-r['fires'], r['title'].lower()))
@@ -709,37 +715,20 @@ def rule_quality(conn, scope=None) -> list:
 def _rule_suggestion(item: dict) -> str:
     decided = item['true_positives'] + item['false_positives']
     if item['fires'] == 0:
-        return ('No fires yet — no evidence either way. '
-                '/ لا إطلاقات بعد؛ لا دليل بعد.')
+        return ('No fires yet — no evidence either way.')
     if item['mode'] == 'monitor':
         if item['shadow_hits'] >= 20 and decided == 0:
-            return ('Many shadow hits and no analyst verdicts: '
-                    'review the hits before promoting — volume '
-                    'alone is not quality. / إطلاقات ظلّية كثيرة '
-                    'بلا أحكام محلل؛ راجعها قبل الترقية.')
-        return ('Still in monitor mode: review shadow hits, '
-                'then promote only if they look real. / ما زالت '
-                'في وضع المراقبة؛ راجع الإطلاقات الظلّية أولاً.')
+            return ('Many shadow hits and no analyst verdicts: review the hits before promoting — volume alone is not quality.')
+        return ('Still in monitor mode: review shadow hits, then promote only if they look real.')
     if decided >= 5 and item['fp_rate'] is not None \
             and item['fp_rate'] >= 50:
-        return ('Most decided incidents were false positives: '
-                'consider demoting to monitor and tuning the '
-                'threshold. Advice only — nothing changes '
-                'automatically. / أغلب الحوادث المحسومة إنذارات '
-                'كاذبة؛ فكّر في إعادتها للمراقبة وضبط الحد.')
+        return ('Most decided incidents were false positives: consider demoting to monitor and tuning the threshold. Advice only — nothing changes automatically.')
     if decided >= 5 and item['fp_rate'] is not None \
             and item['fp_rate'] <= 10:
-        return ('Analysts confirm almost everything this rule '
-                'raises: it is earning its alerts. / المحللون '
-                'يؤكدون أغلب ما ترفعه؛ القاعدة تستحق تنبيهاتها.')
+        return ('Analysts confirm almost everything this rule raises: it is earning its alerts.')
     if decided == 0:
-        return ('Firing, but no analyst has dispositioned its '
-                'incidents yet: quality is unknown, not good. '
-                '/ تُطلق لكن بلا أحكام محلل بعد؛ الجودة غير '
-                'معروفة.')
-    return ('Mixed analyst verdicts: keep watching the FP rate '
-            'as more incidents are decided. / أحكام مختلطة؛ '
-            'تابع معدل الإنذارات الكاذبة.')
+        return ('Firing, but no analyst verdicts yet: quality is unknown, not good.')
+    return ('Mixed analyst verdicts: keep watching the FP rate as more incidents are decided.')
 
 
 # ------------------------------------------------------------------
@@ -806,11 +795,9 @@ def create_audit_checkpoint(conn, *, actor: str = 'system',
             notify.enqueue(
                 conn, 'audit_checkpoint', severity='medium',
                 title=f'Audit checkpoint {day}',
-                text=('EN: Daily tamper-evident audit checkpoint '
+                text=('Daily tamper-evident audit checkpoint '
                       f'stored for {day} '
-                      f'({"HMAC-signed" if signed else "UNSIGNED — set SIEM_AUDIT_CHECKPOINT_KEY"}).'
-                      '\nAR: حُفظت نقطة تحقق يومية لسجل التدقيق '
-                      f'ليوم {day}.'),
+                      f'({"HMAC-signed" if signed else "UNSIGNED — set SIEM_AUDIT_CHECKPOINT_KEY"}).'),
                 dedup_base=f'audit_checkpoint:{day}')
         except Exception:
             pass  # checkpoint stands even if notify is broken
@@ -1025,6 +1012,13 @@ def cleanup_selftest(conn, now: Optional[datetime] = None) -> dict:
         conn.execute(
             'DELETE FROM risk_events WHERE target_id=? AND ts<?',
             (target_id, cutoff))
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='detection_queue'").fetchone():
+            conn.execute(
+                'DELETE FROM detection_queue WHERE event_row_id IN '
+                '(SELECT id FROM events WHERE target_id=? '
+                'AND received_at<?)', (target_id, cutoff))
         cur = conn.execute(
             'DELETE FROM events WHERE target_id=? '
             'AND received_at<? AND id NOT IN '
@@ -1161,12 +1155,9 @@ def run_selftest(app, actor: str = 'system') -> dict:
                 notify.enqueue(
                     conn, 'selftest_failed', severity='high',
                     title='Pipeline self-test FAILED',
-                    text=('EN: The pipeline self-test failed: '
+                    text=('The pipeline self-test failed: '
                           f'{detail[:400]}. Ingest, detection or '
-                          'notification enqueue may be broken.\n'
-                          'AR: فشل اختبار خط الأنابيب الذاتي؛ قد '
-                          'يكون الاستقبال أو الكشف أو الإشعارات '
-                          'معطّلاً.'),
+                          'notification enqueue may be broken.'),
                     dedup_base=f'selftest_failed:{run_id}')
             except Exception:
                 pass
@@ -1201,7 +1192,7 @@ def selftest_history(conn, limit: int = 20) -> list:
 
 
 # ------------------------------------------------------------------
-# 10f Scoped weekly digest (Arabic + English)
+# 10f Scoped weekly digest (English)
 
 def _digest_scope(conn, user) -> scopemod.Scope:
     """User's target scope with the self-test target always
@@ -1289,8 +1280,14 @@ def build_digest(conn, user, now: Optional[datetime] = None) -> dict:
         'since': _iso(since), 'until': _iso(now),
         'incidents_total': len(rows),
         'by_severity': by_severity,
-        'open': sum(1 for r in rows if r['disposition'] in
-                    ('OPEN', 'INVESTIGATING')),
+        'open': sum(1 for r in rows
+                    if (r['status'] if 'status' in r.keys()
+                        else '') in ('NEW', 'ACKNOWLEDGED',
+                                     'INVESTIGATING')
+                    or ((not (r['status']
+                              if 'status' in r.keys() else ''))
+                        and r['disposition'] in
+                        ('OPEN', 'INVESTIGATING'))),
         'mtta_hours': metrics['mtta_hours'],
         'mttr_hours': metrics['mttr_hours'],
         'sla_breach_count': metrics['sla_breach_count'],
@@ -1302,7 +1299,7 @@ def build_digest(conn, user, now: Optional[datetime] = None) -> dict:
 
 def digest_text(digest: dict,
                 include_entity_keys: bool = False) -> str:
-    """Bilingual digest text. Notification payloads never carry
+    """English digest text. Notification payloads never carry
     usernames/IPs (Phase 3 rule), so entity keys are included
     only in the authenticated PDF download."""
     sev = digest['by_severity']
@@ -1310,21 +1307,21 @@ def digest_text(digest: dict,
         risky = '; '.join(
             f"{r['entity_type']} {r['entity_key']} "
             f"({r['score']} pts)" for r in digest['top_risky']) \
-            or 'none / لا شيء'
+            or 'none'
     else:
         risky = '; '.join(
             f"{r['entity_type']} entity ({r['score']} pts)"
-            for r in digest['top_risky']) or 'none / لا شيء'
+            for r in digest['top_risky']) or 'none'
     silent = '; '.join(
         f"{s['target_name'] or '?'}:{s['service']}"
-        for s in digest['silent_sources']) or 'none / لا شيء'
+        for s in digest['silent_sources']) or 'none'
     mtta = digest['mtta_hours']
     mttr = digest['mttr_hours']
     health = digest['health']
     lines = [
         f"Weekly security digest {digest['week']} "
         '(only your targets)',
-        f"EN: {digest['incidents_total']} incident(s) in the "
+        f"{digest['incidents_total']} incident(s) in the "
         f"last 7 days — critical {sev['critical']}, high "
         f"{sev['high']}, medium {sev['medium']}, low {sev['low']}; "
         f"{digest['open']} still open. "
@@ -1338,13 +1335,6 @@ def digest_text(digest: dict,
         f"{health.get('last_backup_verified_at') or 'never'}; "
         f"last model training: "
         f"{health.get('last_model_training') or 'never'}.",
-        f"AR: ملخص أسبوعي {digest['week']}: "
-        f"{digest['incidents_total']} حادثة في آخر 7 أيام "
-        f"(حرجة {sev['critical']}، عالية {sev['high']}، "
-        f"متوسطة {sev['medium']}، منخفضة {sev['low']})، "
-        f"وما زالت {digest['open']} مفتوحة. "
-        'هذا الملخص يشمل أهدافك فقط. لا يتم حظر أي شيء '
-        'تلقائياً؛ القرار للمحلل.',
     ]
     return '\n'.join(lines)
 

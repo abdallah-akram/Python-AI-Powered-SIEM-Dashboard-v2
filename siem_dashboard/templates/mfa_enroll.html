@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% block title %}Enrol in MFA{% endblock %}{% block content %}
 <div class="loginwrap"><section class="card logincard reveal reveal-3">
 <h1>Enrol in two-factor authentication</h1>
-<p class="sub">{% if forced %}Your role requires MFA, {{ username }}. Enrol now to finish signing in; until then only this page and logout are reachable. / دورك يتطلب التحقق بخطوتين؛ أكمل التسجيل لإنهاء تسجيل الدخول.{% else %}Add this account to your authenticator app, {{ username }}, then confirm with one code.{% endif %}</p>
+<p class="sub">{% if forced %}Your role requires MFA, {{ username }}. Enrol now to finish signing in; until then only this page and logout are reachable.{% else %}Add this account to your authenticator app, {{ username }}, then confirm with one code.{% endif %}</p>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 {% if secret %}
 <p class="panelnote">Shown once — it will not be shown again. In your authenticator app choose “enter a setup key” and type this secret, or paste the setup URI:</p>

@@ -7,7 +7,6 @@ files and reputation at its defaults, ingest and detection behave
 exactly as before, and pages honestly say "enrichment unavailable".
 Nothing is blocked automatically, ever.
 
-Arabic version: [ENRICHMENT_AR.md](ENRICHMENT_AR.md).
 
 ## Local geo databases (MMDB)
 
@@ -77,8 +76,7 @@ Treat it as a hint for the analyst, never as proof.
 All five are new rules, so they start in **monitor (shadow) mode**
 for `SIEM_RULE_MONITOR_DAYS` and need an explicit Admin promotion
 on the Rules page. They run on successful logins with enrichment
-data, per target + user, and explain themselves in Arabic and
-English with a MITRE T1078 (Valid Accounts) tag:
+data, per target + user, and explain themselves in plain English with a MITRE T1078 (Valid Accounts) tag:
 
 | Rule | Fires when |
 |---|---|

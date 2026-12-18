@@ -24,6 +24,17 @@ original host name), and redirects are re-validated hop by hop, so
 DNS rebinding cannot steer a send at a private address. The
 ``telegram`` kind talks only to its fixed Bot API host.
 
+Email (SMTP) destinations get the same SSRF treatment since v4
+Phase 5: the host must be a public name/address, every resolved
+address must be global, the validated address is dialled directly
+(pinned IP, TLS SNI/cert verification against the host name), and
+TLS (STARTTLS or implicit) is required. This deliberately ends the
+old "private SMTP relay is allowed" behaviour. A legitimate
+internal relay is still possible only by naming its exact host in
+``SIEM_SMTP_ALLOWED_HOSTS`` (comma-separated, default empty); an
+allowlisted host may resolve privately and may use plaintext, and
+that choice is the operator's explicit SSRF exception.
+
 Test-only override: ``SIEM_NOTIFY_ALLOW_PRIVATE=1`` (or the
 ``NOTIFY_ALLOW_PRIVATE`` config key) permits an http loopback
 webhook endpoint so tests can use a local fake server. It is
@@ -66,7 +77,9 @@ LEASE_SECONDS = 120
 # Values fall back to the SIEM_* environment variables named in
 # resolve_config(), then to the safe defaults there.
 CONFIG_KEYS = (
-    'SIEM_ENCRYPTION_KEY', 'SIEM_PUBLIC_URL', 'SIEM_DOMAIN',
+    'SIEM_ENCRYPTION_KEY', 'SIEM_ENCRYPTION_KEY_PREVIOUS',
+    'SIEM_SMTP_ALLOWED_HOSTS',
+    'SIEM_PUBLIC_URL', 'SIEM_DOMAIN',
     'NOTIFY_MAX_ATTEMPTS', 'NOTIFY_BACKOFF_BASE_SECONDS',
     'NOTIFY_BACKOFF_CAP_SECONDS', 'NOTIFY_GLOBAL_PER_MIN',
     'NOTIFY_CHANNEL_PER_MIN', 'NOTIFY_ACK_SLA_CRITICAL_MINUTES',
@@ -105,6 +118,16 @@ def _truthy(value) -> bool:
     return value is True or str(value).lower() in ('1', 'true', 'yes')
 
 
+def _parse_allowed_hosts(value) -> frozenset:
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = value
+    else:
+        items = str(value or '').split(',')
+    return frozenset(
+        str(h).strip().lower().rstrip('.')
+        for h in items if str(h).strip())
+
+
 def resolve_config(overrides: Optional[dict] = None) -> dict:
     """Effective notification config: explicit overrides, then the
     runtime config set by the app, then environment, then defaults.
@@ -133,6 +156,12 @@ def resolve_config(overrides: Optional[dict] = None) -> dict:
     return {
         'encryption_key': pick('SIEM_ENCRYPTION_KEY',
                                'SIEM_ENCRYPTION_KEY', ''),
+        'encryption_key_previous': pick(
+            'SIEM_ENCRYPTION_KEY_PREVIOUS',
+            'SIEM_ENCRYPTION_KEY_PREVIOUS', ''),
+        'smtp_allowed_hosts': _parse_allowed_hosts(pick(
+            'SIEM_SMTP_ALLOWED_HOSTS',
+            'SIEM_SMTP_ALLOWED_HOSTS', '')),
         'public_url': pick('SIEM_PUBLIC_URL', 'SIEM_PUBLIC_URL', ''),
         'domain': pick('SIEM_DOMAIN', 'SIEM_DOMAIN', ''),
         'max_attempts': max(1, pick_int(
@@ -203,25 +232,27 @@ def encryption_configured(cfg: Optional[dict] = None) -> bool:
     return secretbox.encryption_configured(cfg['encryption_key'])
 
 
-def encrypt_config(config: dict, key: str) -> str:
+def encrypt_config(config: dict, key: str, previous=None) -> str:
     try:
         return secretbox.encrypt_text(
             json.dumps(config, sort_keys=True), key,
-            'channel secrets')
+            'channel secrets', previous=previous)
     except secretbox.SecretBoxError as exc:
         raise NotifyError(str(exc)) from exc
 
 
-def decrypt_config(config_enc: str, key: str) -> dict:
+def decrypt_config(config_enc: str, key: str,
+                   previous=None) -> dict:
     try:
-        raw = secretbox.decrypt_text(config_enc, key, 'channel secret')
+        raw = secretbox.decrypt_text(
+            config_enc, key, 'channel secret', previous=previous)
         data = json.loads(raw)
     except secretbox.SecretBoxError as exc:
         raise NotifyError(str(exc)) from exc
     except Exception as exc:
         raise NotifyError(
-            'channel secret cannot be decrypted (wrong or rotated '
-            'SIEM_ENCRYPTION_KEY?)') from exc
+            'channel secret cannot be decrypted (wrong key, or '
+            'rotated without SIEM_ENCRYPTION_KEY_PREVIOUS?)') from exc
     if not isinstance(data, dict):
         raise NotifyError('channel secret is malformed')
     return data
@@ -292,8 +323,52 @@ def _is_loopback(host: str) -> bool:
     return bool(ip and ip.is_loopback)
 
 
+_INTERNAL_SUFFIXES = ('.local', '.internal', '.lan', '.home',
+                      '.corp', '.intranet', '.localdomain')
+
+
+def smtp_host_allowed(host: str, allowed_hosts) -> bool:
+    return (str(host or '').strip().lower().rstrip('.')
+            in _parse_allowed_hosts(allowed_hosts))
+
+
+def validate_smtp_host(host: str, allowed_hosts=()) -> str:
+    """Save-time SMTP destination check (v4 Phase 5).
+
+    Refuses loopback/private/link-local/reserved literal addresses,
+    localhost, single-label names and internal suffixes, unless the
+    exact host is in the operator allowlist. Name resolution is
+    re-checked at send time against the address actually dialled,
+    so DNS rebinding after saving is still refused."""
+    host = str(host or '').strip()
+    if not host or ' ' in host or len(host) > 253 \
+            or '/' in host or '@' in host:
+        raise NotifyError('SMTP host is required')
+    if smtp_host_allowed(host, allowed_hosts):
+        return host
+    literal = _literal_ip(host.strip('[]'))
+    if literal is not None:
+        if not literal.is_global:
+            raise NotifyError(
+                'SMTP host is a private/loopback/link-local/'
+                'reserved address; refusing (SSRF guard). Name '
+                'the exact host in SIEM_SMTP_ALLOWED_HOSTS only '
+                'for a deliberate internal relay.')
+        return host
+    lowered = host.lower().rstrip('.')
+    if (lowered == 'localhost' or '.' not in lowered
+            or lowered.endswith(_INTERNAL_SUFFIXES)):
+        raise NotifyError(
+            'SMTP host looks like an internal hostname; '
+            'refusing (SSRF guard). Name the exact host in '
+            'SIEM_SMTP_ALLOWED_HOSTS only for a deliberate '
+            'internal relay.')
+    return host
+
+
 def validate_channel(kind: str, config: dict,
-                     allow_private: bool = False) -> dict:
+                     allow_private: bool = False,
+                     smtp_allowed_hosts=()) -> dict:
     """Clean + validate one channel's config dict. Raises
     NotifyError with an operator-facing, secret-free message."""
     if kind not in KINDS:
@@ -320,9 +395,8 @@ def validate_channel(kind: str, config: dict,
         if signing:
             clean['signing_secret'] = signing
     else:  # email
-        host = str(config.get('smtp_host') or '').strip()
-        if not host or ' ' in host or len(host) > 253:
-            raise NotifyError('SMTP host is required')
+        host = validate_smtp_host(
+            config.get('smtp_host'), smtp_allowed_hosts)
         try:
             port = int(config.get('smtp_port') or 587)
         except (TypeError, ValueError):
@@ -346,12 +420,19 @@ def validate_channel(kind: str, config: dict,
         if username and not password:
             raise NotifyError(
                 'SMTP password is required when a username is set')
+        use_tls = _truthy(config.get('use_tls', True))
+        use_ssl = _truthy(config.get('use_ssl', False))
+        if not use_tls and not use_ssl and not smtp_host_allowed(
+                host, smtp_allowed_hosts):
+            raise NotifyError(
+                'SMTP TLS is required: enable STARTTLS or '
+                'implicit TLS (plaintext is allowed only for a '
+                'host named in SIEM_SMTP_ALLOWED_HOSTS)')
         clean.update(
             smtp_host=host, smtp_port=port, from_addr=from_addr,
             to_addrs=to_addrs, smtp_username=username,
             smtp_password=password,
-            use_tls=_truthy(config.get('use_tls', True)),
-            use_ssl=_truthy(config.get('use_ssl', False)))
+            use_tls=use_tls, use_ssl=use_ssl)
     return clean
 
 
@@ -389,9 +470,12 @@ def create_channel(conn, *, target_id, kind: str, config: dict,
     if min_severity not in SEVERITY_RANK:
         raise NotifyError('min severity must be low/medium/high/critical')
     quiet_hours = validate_quiet_hours(quiet_hours)
-    clean = validate_channel(kind, config,
-                             allow_private=cfg['allow_private'])
-    config_enc = encrypt_config(clean, cfg['encryption_key'])
+    clean = validate_channel(
+        kind, config, allow_private=cfg['allow_private'],
+        smtp_allowed_hosts=cfg.get('smtp_allowed_hosts', ()))
+    config_enc = encrypt_config(
+        clean, cfg['encryption_key'],
+        previous=cfg.get('encryption_key_previous'))
     scope = 'global' if target_id is None else 'target'
     if secondary:
         scope += ':secondary'
@@ -440,8 +524,9 @@ def list_channels(conn, scope, cfg: Optional[dict] = None) -> list:
         item = {k: row[k] for k in row.keys() if k != 'config_enc'}
         item['secondary'] = is_secondary(row)
         try:
-            config = decrypt_config(row['config_enc'],
-                                    cfg['encryption_key'])
+            config = decrypt_config(
+                row['config_enc'], cfg['encryption_key'],
+                previous=cfg.get('encryption_key_previous'))
             item['name'] = config.get('name') or f"channel {row['id']}"
             item['masked'] = masked_summary(row['kind'], config)
         except NotifyError:
@@ -517,48 +602,34 @@ def recent_log(conn, scope, limit: int = 50) -> list:
 
 
 # --------------------------------------------------------------- messages
-_AR_SEVERITY = {'critical': 'حرجة', 'high': 'عالية',
-                'medium': 'متوسطة', 'low': 'منخفضة'}
 _EVENT_PHRASE = {
-    'incident_created': (
-        'New incident needs analyst review.',
-        'حادثة جديدة تحتاج مراجعة المحلل.'),
-    'severity_escalated': (
+    'incident_created': 'New incident needs analyst review.',
+    'incident_assigned': 'Incident assigned; please review.',
+    'severity_escalated':
         'Incident severity escalated; review soon.',
-        'ارتفعت خطورة الحادثة؛ راجعها قريبًا.'),
-    'ack_sla_escalation': (
+    'ack_sla_escalation':
         'Still unacknowledged past the response target; '
         'please acknowledge.',
-        'ما زالت بدون إقرار بعد وقت الاستجابة المستهدف؛ '
-        'يرجى الإقرار بها.'),
-    'sla_breach': (
+    'sla_breach':
         'SLA breached: this incident passed its response or '
         'resolution target; please review.',
-        'تم تجاوز اتفاقية مستوى الخدمة: تجاوزت هذه الحادثة '
-        'وقت الاستجابة أو الحل المستهدف؛ يرجى المراجعة.'),
-    'test': ('Test notification; delivery works.',
-             'إشعار تجريبي؛ التوصيل يعمل.'),
-    'digest': ('Hourly digest of low-severity incidents.',
-               'ملخص ساعي للحوادث منخفضة الخطورة.'),
-    'weekly_digest': ('Weekly security digest for your targets.',
-                      'ملخص أمني أسبوعي لأهدافك.'),
-    'selftest_failed': (
+    'test': 'Test notification; delivery works.',
+    'digest': 'Hourly digest of low-severity incidents.',
+    'weekly_digest': 'Weekly security digest for your targets.',
+    'selftest_failed':
         'Pipeline self-test failed; ingest, detection or '
         'notification enqueue may be broken.',
-        'فشل اختبار خط الأنابيب الذاتي.'),
-    'audit_checkpoint': (
+    'audit_checkpoint':
         'Daily tamper-evident audit checkpoint stored.',
-        'حُفظت نقطة تحقق يومية لسجل التدقيق.'),
 }
 
 
 def build_text(*, severity: str, target_name: str, title: str,
                event_kind: str, risk=None, mitre: str = '',
                link: str = '', synthetic: bool = False) -> str:
-    """Short bilingual summary + link. Deliberately excludes
+    """Short English summary + link. Deliberately excludes
     evidence, usernames, IPs and reasons (which can name accounts)."""
-    en, ar = _EVENT_PHRASE.get(
-        event_kind, ('Security notification.', 'إشعار أمني.'))
+    phrase = _EVENT_PHRASE.get(event_kind, 'Security notification.')
     head = f"[{severity.upper()}] {target_name or 'global'} — {title}"
     if synthetic:
         head += ' (synthetic)'
@@ -570,8 +641,7 @@ def build_text(*, severity: str, target_name: str, title: str,
     lines = [head]
     if facts:
         lines.append(' · '.join(facts))
-    lines.append(f'EN: {en}')
-    lines.append(f'AR: حادثة {_AR_SEVERITY.get(severity, severity)} — {ar}')
+    lines.append(phrase)
     if link:
         lines.append(link)
     return '\n'.join(lines)
@@ -759,10 +829,11 @@ def enqueue_incident(conn, incident_id: int, event_kind: str,
 def check_escalations(conn, cfg: Optional[dict] = None,
                       now: Optional[datetime] = None) -> list:
     """Re-notify (primary + secondary channels) for critical/high
-    incidents still OPEN past their ack SLA. Acknowledgement is any
-    disposition leaving OPEN. Repeats once per SLA interval; the
-    dedup key carries the round so repeats are deliberate, and two
-    workers racing collapse onto the same rows. Caller commits."""
+    incidents still NEW (unacknowledged) past their ack SLA.
+    Acknowledgement is its own lifecycle state. Repeats once per
+    SLA interval; the dedup key carries the round so repeats are
+    deliberate, and two workers racing collapse onto the same
+    rows. Caller commits."""
     cfg = cfg or resolve_config()
     now = now or datetime.now(timezone.utc)
     sla = {'critical': cfg['ack_sla_critical_minutes'] * 60,
@@ -770,7 +841,8 @@ def check_escalations(conn, cfg: Optional[dict] = None,
     try:
         rows = conn.execute(
             "SELECT id, severity, first_seen FROM incidents "
-            "WHERE disposition='OPEN' "
+            "WHERE COALESCE(NULLIF(status,''),'NEW')='NEW' "
+            "AND disposition='OPEN' "
             "AND severity IN ('critical','high')").fetchall()
     except sqlite3.OperationalError:
         return []
@@ -833,7 +905,8 @@ def _default_resolver(host: str, port: int) -> list:
     return seen
 
 
-def _guarded_addresses(host: str, port: int, resolver=None) -> list:
+def _guarded_addresses(host: str, port: int, resolver=None,
+                       label: str = 'webhook') -> list:
     """Resolve ``host`` and require EVERY answer to be a public
     (global) address. The caller dials one of these exact addresses,
     so the name cannot rebind between check and connect."""
@@ -846,16 +919,17 @@ def _guarded_addresses(host: str, port: int, resolver=None) -> list:
             addresses = list(resolve(host, port))
         except Exception as exc:
             raise NotifyDeliveryError(
-                f'cannot resolve webhook host ({type(exc).__name__})'
+                f'cannot resolve {label} host ({type(exc).__name__})'
             ) from exc
     if not addresses:
-        raise NotifyDeliveryError('webhook host resolved to nothing')
+        raise NotifyDeliveryError(f'{label} host resolved to nothing')
     for addr in addresses:
         ip = _literal_ip(str(addr))
         if ip is None or not ip.is_global:
             raise NotifyDeliveryError(
-                'webhook host resolves to a private/loopback/'
-                'link-local address; refusing (SSRF guard)')
+                f'{label} host resolves to a private/loopback/'
+                'link-local/reserved address; refusing '
+                '(SSRF guard)')
     return [str(a) for a in addresses]
 
 
@@ -969,8 +1043,9 @@ def deliver(channel, payload: dict, cfg: dict, transport=None,
     text = str(payload.get('text') or '')
     secrets = []
     try:
-        config = decrypt_config(channel['config_enc'],
-                                cfg['encryption_key'])
+        config = decrypt_config(
+            channel['config_enc'], cfg['encryption_key'],
+            previous=cfg.get('encryption_key_previous'))
         secrets = [config.get(k) for k in
                    ('bot_token', 'url', 'signing_secret',
                     'smtp_password')]
@@ -1010,7 +1085,8 @@ def deliver(channel, payload: dict, cfg: dict, transport=None,
                 transport=transport, resolver=resolver)
             _require_ok(status, data, secrets)
         else:  # email
-            _deliver_email(config, payload, text, cfg, smtp_factory)
+            _deliver_email(config, payload, text, cfg, smtp_factory,
+                           resolver=resolver)
     except NotifyDeliveryError:
         raise
     except NotifyError as exc:
@@ -1027,8 +1103,61 @@ def _require_ok(status: int, data: bytes, secrets) -> None:
     raise NotifyDeliveryError(f'HTTP {status} {snippet}'.strip())
 
 
+def _resolve_smtp_addresses(host, port, cfg, resolver=None):
+    """Addresses to dial for SMTP, SSRF-guarded at connect time.
+
+    Allowlisted hosts (explicit operator exception) may resolve to
+    private addresses; every other host must resolve only to global
+    addresses (IPv4 and IPv6), exactly like webhooks. The caller
+    dials one of these exact addresses, so the name cannot rebind
+    between check and connect."""
+    if smtp_host_allowed(host, cfg.get('smtp_allowed_hosts', ())):
+        literal = _literal_ip(host.strip('[]'))
+        if literal is not None:
+            return [host.strip('[]')]
+        resolve = resolver or _default_resolver
+        try:
+            addresses = [str(a) for a in resolve(host, port)]
+        except Exception as exc:
+            raise NotifyDeliveryError(
+                f'cannot resolve SMTP host '
+                f'({type(exc).__name__})') from exc
+        if not addresses:
+            raise NotifyDeliveryError(
+                'SMTP host resolved to nothing')
+        return addresses
+    return _guarded_addresses(host, port, resolver, label='SMTP')
+
+
+def _pinned_smtp(host, ip, port, timeout, use_ssl):
+    """SMTP over a pre-validated IP; TLS SNI/cert verification use
+    the original host name, never the dialled address."""
+    raw = socket.create_connection((ip, port), timeout)
+    try:
+        if use_ssl:
+            sock = ssl.create_default_context().wrap_socket(
+                raw, server_hostname=host)
+        else:
+            sock = raw
+        server = smtplib.SMTP(timeout=timeout)
+        server.sock = sock
+        server.file = sock.makefile('rb')
+        server._host = host
+        code, _msg = server.getreply()
+        if code != 220:
+            raise NotifyDeliveryError(
+                f'SMTP greeting refused (code {code})')
+        return server
+    except Exception:
+        try:
+            raw.close()
+        except Exception:
+            pass
+        raise
+
+
 def _deliver_email(config: dict, payload: dict, text: str, cfg: dict,
-                   smtp_factory=None) -> None:
+                   smtp_factory=None, resolver=None) -> None:
     message = EmailMessage()
     severity = str(payload.get('severity') or 'medium').upper()
     message['Subject'] = (
@@ -1037,12 +1166,52 @@ def _deliver_email(config: dict, payload: dict, text: str, cfg: dict,
     message['From'] = config['from_addr']
     message['To'] = ', '.join(config['to_addrs'])
     message.set_content(text)
-    factory = smtp_factory or (
-        smtplib.SMTP_SSL if config.get('use_ssl') else smtplib.SMTP)
-    server = factory(config['smtp_host'], config['smtp_port'],
-                     timeout=cfg['timeout'])
+    host = str(config.get('smtp_host') or '').strip()
+    port = int(config.get('smtp_port') or 587)
+    allowed = cfg.get('smtp_allowed_hosts', ())
+    # Re-validate the stored config at send time: a channel saved
+    # before this guard existed (or under an allowlist that has
+    # since been removed) must not keep reaching internal hosts.
     try:
-        if config.get('use_tls') and not config.get('use_ssl'):
+        validate_smtp_host(host, allowed)
+    except NotifyError as exc:
+        raise NotifyDeliveryError(str(exc)) from exc
+    use_ssl = bool(config.get('use_ssl'))
+    use_tls = bool(config.get('use_tls', True))
+    if not use_tls and not use_ssl and not smtp_host_allowed(
+            host, allowed):
+        raise NotifyDeliveryError(
+            'SMTP TLS is required (STARTTLS or implicit TLS); '
+            'refusing plaintext delivery')
+    if smtp_factory is not None:
+        # Injected factory (tests): destination/TLS checks above
+        # still apply; DNS and dialling are the fake's business.
+        server = smtp_factory(host, port, timeout=cfg['timeout'])
+        servers = [server]
+    else:
+        addresses = _resolve_smtp_addresses(
+            host, port, cfg, resolver)
+        servers = []
+        last_error = None
+        for ip in addresses:
+            try:
+                servers = [_pinned_smtp(
+                    host, ip, port, cfg['timeout'], use_ssl)]
+                break
+            except Exception as exc:
+                last_error = exc
+        if not servers:
+            raise NotifyDeliveryError(
+                'SMTP connection failed '
+                f'({type(last_error).__name__})')
+    server = servers[0]
+    try:
+        if use_tls and not use_ssl:
+            # smtplib verifies the certificate against the host
+            # name (server._host) with SNI, even though the socket
+            # was dialled to the pinned IP. A server that does not
+            # offer STARTTLS raises here instead of falling back
+            # to plaintext.
             server.starttls(context=ssl.create_default_context())
         if config.get('smtp_username'):
             server.login(config['smtp_username'],

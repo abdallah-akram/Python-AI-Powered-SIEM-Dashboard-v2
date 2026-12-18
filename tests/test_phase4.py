@@ -545,8 +545,10 @@ class Phase4Test(unittest.TestCase):
             found = self.incidents('Impossible travel')
             self.assertEqual(len(found), 1)
             reasons = json.loads(found[0]['reasons'])
-            self.assertTrue(any(r.startswith('EN:') for r in reasons))
-            self.assertTrue(any(r.startswith('AR:') for r in reasons))
+            self.assertTrue(any(
+                'successful logins' in r for r in reasons))
+            self.assertFalse(any(
+                r.startswith(('EN:', 'AR:')) for r in reasons))
             self.assertEqual(found[0]['mitre'], 'T1078')
         finally:
             enrich.set_runtime_config(

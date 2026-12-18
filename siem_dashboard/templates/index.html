@@ -1,25 +1,27 @@
 {% extends 'base.html' %}
-{% macro toplist(title, rows, note) %}
+{% macro toplist(title, rows, note, kind='') %}
 <section class="card">
 <div class="panelhead"><h2>{{ title }}</h2><span class="panelnote">{{ note }}</span></div>
 {% if rows %}<ul class="toplist">
-{% for r in rows %}<li><span class="topname" title="{{ r.name }}">{{ r.name }}</span>
+{% for r in rows %}<li><span class="topname" title="{{ r.name }}">{% if kind == 'ip' %}<a href="{{ url_for('entity_ip', key=r.name) }}">{{ r.name }}</a>{% elif kind == 'user' %}<a href="{{ url_for('entity_user', key=r.name) }}">{{ r.name }}</a>{% elif kind == 'target' and r.target_id %}<a href="{{ url_for('incidents', target_id=r.target_id) }}">{{ r.name }}</a>{% else %}{{ r.name }}{% endif %}</span>
 <svg class="topbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="8" rx="4"/><rect class="fill" width="{{ r.width }}" height="8" rx="4"/></svg>
 <b>{{ r.n }}</b><small>{{ r.pct }}%</small></li>{% endfor %}
 </ul>{% else %}<p class="empty">No data in this window yet.</p>{% endif %}
 </section>
 {% endmacro %}
+{% block title %}Overview{% endblock %}
 {% block content %}
 
-<section class="card controlbar reveal reveal-3" aria-label="Dashboard controls">
+<section class="card controlbar reveal reveal-3" aria-label="Dashboard controls" data-refresh-seconds="{{ refresh_seconds }}">
+  <div class="controlgroup"><h1>Overview</h1><span class="panelnote">critical and active work first; risk, visibility and detection health are separate signals</span></div>
   <div class="controlgroup" role="group" aria-label="Time window">
     <span class="controllabel">Window</span>
-    {% for w in windows %}<a class="chip {{ 'active' if w == window else '' }}" href="{{ url_for('index', window=w) }}">{{ w }}</a>{% endfor %}
+    {% for w in windows %}<a class="chip {{ 'active' if w == window else '' }}" href="{{ url_for('index', window=w, heat_tz=soc.heat_tz) }}">{{ w }}</a>{% endfor %}
   </div>
   <div class="controlgroup">
     <span class="pill paused" id="live-indicator"><span class="dot"></span><span id="live-text">Paused</span></span>
     <button type="button" class="ghost small" id="autorefresh-toggle" aria-pressed="false">Auto-refresh: off</button>
-    <a class="button ghost small" href="{{ url_for('index', window=window) }}">Refresh now</a>
+    <a class="button ghost small" href="{{ url_for('index', window=window, heat_tz=soc.heat_tz) }}">Refresh now</a>
     <span class="panelnote">Updated <span class="mono" id="stats-updated">{{ soc.generated_at }}</span> · {{ soc.window_label }}</span>
   </div>
   <div class="controlgroup" aria-label="Quick filters">
@@ -41,6 +43,27 @@
 </section>
 {% endif %}
 
+{% if soc.visibility.state == 'insufficient' %}
+<section class="banner reveal reveal-3" role="alert"><b>{{ soc.visibility.label }}.</b> <span data-live="visibility_detail">{{ soc.visibility.detail }}</span> Do not treat a low incident-risk score as proof of safety while telemetry is missing.</section>
+{% elif soc.visibility.state == 'partial' %}
+<section class="banner reveal reveal-3" role="status"><b>{{ soc.visibility.label }}.</b> <span data-live="visibility_detail">{{ soc.visibility.detail }}</span></section>
+{% endif %}
+
+<section class="card reveal reveal-3" aria-label="SOC priority indicators">
+<div class="panelhead"><h2>SOC priority</h2><span class="panelnote">separate indicators: incident risk is not visibility, and neither proves detection is healthy</span></div>
+<div class="minigrid">
+<div class="ministat"><div class="kpihead"><span class="icontile coral"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 7.7-8 9-4.6-1.3-8-4.5-8-9V6z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/><path d="M12 8v5M12 16.5v.1" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><span>Critical active</span></div><b data-live="critical_active">{{ kpis.critical_active }}</b><small>critical active incident(s) — <a href="{{ url_for('incidents', severity='critical', status='NEW') }}">unacknowledged critical queue</a></small></div>
+<div class="ministat"><div class="kpihead"><span class="icontile blue"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><span>Active incidents</span></div><b data-live="active_incidents">{{ kpis.active_incidents }}</b><small>active incident(s), New/Acknowledged/Investigating · {{ kpis.open_incidents }} still unacknowledged</small></div>
+<div class="ministat"><div class="kpihead"><span class="icontile teal"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l6-6 4 4 8-8M15 7h6v6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Events</span></div><b data-live="events">{{ kpis.events }}</b><small>total events in {{ soc.window_label }} · {{ kpis.events_all }} all time</small></div>
+<div class="ministat"><div class="kpihead"><span class="icontile teal"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h4l2-6 4 12 2-6h4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Ingestion rate</span></div><b data-live="events_per_min">{{ soc.ingest.events_per_min }}</b><small>ingestion rate, events/minute in the last minute · last event {{ soc.ingest.last_event_age }}</small></div>
+<div class="ministat"><div class="kpihead"><span class="icontile violet"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></span><span>AI anomalies</span></div><b data-live="ai_open">{{ soc.ai.open }}</b><small>AI anomaly alert(s) still open · {{ soc.ai.incidents_window }} in window</small></div>
+<div class="ministat"><div class="kpihead"><span class="icontile blue"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2.2"/></svg></span><span>Visibility</span></div><b data-live="visibility_label">{{ soc.visibility.label }}</b><small>security visibility {{ soc.visibility.score }}/100 · {{ soc.visibility.connected }}/{{ soc.visibility.targets }} target(s) connected · {{ soc.visibility.services_connected }}/{{ soc.visibility.services_total }} services connected</small></div>
+<div class="ministat"><div class="kpihead"><span class="icontile violet"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="16" cy="7" r="2.4" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="10" cy="17" r="2.4" fill="none" stroke="currentColor" stroke-width="2"/></svg></span><span>Detection health</span></div><b data-live="detection_label">{{ soc.detection_health.label }}</b><small>detection health {{ soc.detection_health.score }}/100 · {{ soc.detection_health.rules_enforce }} enabled rule(s), {{ soc.detection_health.rules_monitor }} monitor-only, {{ soc.detection_health.rules_disabled }} disabled, {{ soc.detection_health.rules_insufficient_telemetry }} enabled but blind (Insufficient Telemetry) · AI {{ 'trained' if soc.detection_health.ai_trained else 'not trained' }}</small></div>
+<div class="ministat"><div class="kpihead"><span class="icontile coral"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7-4.6-9.3-9A5.4 5.4 0 0 1 12 6.4 5.4 5.4 0 0 1 21.3 12C19 16.4 12 21 12 21z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></svg></span><span>Incident risk</span></div><b data-live="risk">{{ soc.risk.score }}</b><small>incident risk of 100 from active incidents only; blindness can make this 0</small></div>
+<div class="ministat"><div class="kpihead"><span class="icontile teal"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="12" cy="12" r="3.2" fill="currentColor"/></svg></span><span>Overall posture</span></div><b>{{ soc.posture.label }}{% if soc.posture.score is not none %} · {{ soc.posture.score }}/100{% endif %}</b><small>overall posture from incident risk, visibility and detection health; not scored while visibility is insufficient</small></div>
+</div>
+</section>
+
 <section class="kpis reveal reveal-3">
 <div class="kpi teal">
   <div class="kpihead"><span class="icontile teal"><svg viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8M15 7h6v6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Events · {{ window }}</span></div>
@@ -59,9 +82,9 @@
 <div class="kpi violet">
   <div class="kpihead"><span class="icontile violet"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="12" cy="12" r="3.2" fill="currentColor"/></svg></span><span>Monitored targets</span></div>
   <b>{{ kpis.targets }}</b>
-  <div class="kpisub"><span class="pct violet">{{ stats.connected_pct }}%</span><small>of targets connected (event in last 2 min)</small></div>
+  <div class="kpisub"><span class="pct violet">{{ stats.connected_pct }}%</span><small>of targets connected (event in last 2 min); sparkline = distinct targets reporting per bucket</small></div>
   <svg class="progress violet" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill" width="{{ stats.connected_pct }}" height="6" rx="3"/></svg>
-  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_flat }}" fill="none" stroke-width="1.4" stroke-linecap="round"/></svg>
+  <svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none" aria-hidden="true"><path d="{{ stats.spark_targets }}" fill="none" stroke-width="1.4" stroke-linecap="round"/></svg>
 </div>
 <div class="kpi coral">
   <div class="kpihead"><span class="icontile coral"><svg viewBox="0 0 24 24"><path d="M12 21s-7-4.6-9.3-9A5.4 5.4 0 0 1 12 6.4 5.4 5.4 0 0 1 21.3 12C19 16.4 12 21 12 21z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></svg></span><span>Dropped / parse errors</span></div>
@@ -77,14 +100,17 @@
 <h2 class="sectionhead reveal reveal-4">Security posture</h2>
 <div class="grid-3 reveal reveal-4">
 <section class="card gaugecard">
-<div class="panelhead"><h2>Overall risk</h2><span class="tag sev-{{ soc.risk.level if soc.risk.level != 'none' else 'low' }}">{{ soc.risk.level }}</span></div>
-<svg viewBox="0 0 200 118" class="gauge" role="img" aria-label="Overall risk {{ soc.risk.score }} of 100">
+<div class="panelhead"><h2>Incident Risk</h2><span class="tag sev-{{ soc.risk.level if soc.risk.level != 'none' else 'low' }}">{{ soc.risk.level }}</span></div>
+<svg viewBox="0 0 200 118" class="gauge" role="img" aria-label="Incident risk {{ soc.risk.score }} of 100">
 <path class="gauge-track" d="M 20 105 A 80 80 0 0 1 180 105" fill="none" stroke-width="13" stroke-linecap="butt"/>
 <path class="gauge-fill lvl-{{ soc.risk.level }}" d="M 20 105 A 80 80 0 0 1 180 105" fill="none" stroke-width="13" stroke-linecap="butt" stroke-dasharray="{{ soc.risk.dash }} {{ soc.risk.gap }}"/>
 <text x="100" y="88" text-anchor="middle" class="donutnum" data-live="risk">{{ soc.risk.score }}</text>
 <text x="100" y="108" text-anchor="middle" class="donutlab">of 100</text>
 </svg>
-<p class="panelnote">Worked out from the {{ soc.risk.open_n }} open incident(s): 0.6 × the highest risk ({{ soc.risk.max_risk }}) + 0.4 × the average risk ({{ soc.risk.mean_risk }}). With nothing open, this is 0.</p>
+<p class="panelnote">Formula: {{ soc.risk.formula }} Worked out from the {{ soc.risk.open_n }} unacknowledged incident(s) in the queue counts: highest active risk {{ soc.risk.max_risk }}, mean active risk {{ soc.risk.mean_risk }}.</p>
+<p class="panelnote"><b>Security Visibility {{ soc.visibility.score }}/100</b> — {{ soc.visibility.label }}. Formula: {{ soc.visibility.formula }} Factors: {{ soc.visibility.factors|join(' · ') }}.</p>
+<p class="panelnote"><b>Detection Health {{ soc.detection_health.score }}/100</b> — {{ soc.detection_health.label }}. Formula: {{ soc.detection_health.formula }} Factors: {{ soc.detection_health.factors|join(' · ') }}.</p>
+<p class="panelnote"><b>Overall Posture: {{ soc.posture.label }}{% if soc.posture.score is not none %} {{ soc.posture.score }}/100{% endif %}</b>. Formula: {{ soc.posture.formula }}. Factors: {{ soc.posture.factors|join(' · ') }}. {{ soc.posture.detail }}</p>
 </section>
 
 <section class="card donutcard">
@@ -98,7 +124,7 @@
 <text x="90" y="108" text-anchor="middle" class="donutlab">incidents</text>
 </svg>
 <ul class="legend">
-{% for d in donut %}<li><svg class="sw round" viewBox="0 0 11 11" aria-hidden="true"><circle class="sev-{{ d.severity }}-f" cx="5.5" cy="5.5" r="5.5"/></svg>{{ d.severity }}<b>{{ d.pct }}%</b><small>{{ d.n }}</small></li>{% endfor %}
+{% for d in donut %}<li><svg class="sw round" viewBox="0 0 11 11" aria-hidden="true"><circle class="sev-{{ d.severity }}-f" cx="5.5" cy="5.5" r="5.5"/></svg><a href="{{ url_for('incidents', severity=d.severity) }}">{{ d.severity }}</a><b>{{ d.pct }}%</b><small>{{ d.n }}</small></li>{% endfor %}
 </ul>
 </div>
 {% else %}<p class="empty">No incidents in this window.</p>{% endif %}
@@ -107,7 +133,7 @@
 <section class="card">
 <div class="panelhead"><h2>Incident operations</h2><span class="panelnote">{{ soc.ops.active_n }} active · mean risk {{ soc.ops.mean_risk_window }}</span></div>
 <ul class="toplist funnel">
-{% for f in soc.ops.funnel %}<li><span class="topname">{{ f.disposition }}</span>
+{% for f in soc.ops.funnel %}<li><span class="topname"><a href="{{ url_for('incidents', status=f.status) }}">{{ f.label }}</a></span>
 <svg class="topbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="8" rx="4"/><rect class="fill" width="{{ f.pct }}" height="8" rx="4"/></svg>
 <b>{{ f.n }}</b><small>{{ f.pct }}%</small></li>{% endfor %}
 </ul>
@@ -115,12 +141,12 @@
 <div class="minigrid">
 {% for a in soc.ops.aging %}<div class="ministat"><b>{{ a.n }}</b><small>active aged {{ a.label }} ({{ a.pct }}%)</small></div>{% endfor %}
 </div>
-<p class="panelnote">Oldest open incident has been waiting <b>{{ soc.ops.oldest_open_age }}</b>. MTTA/MTTR and SLA breaches are in the Case management card below.</p>
+<p class="panelnote">Oldest unacknowledged (New) incident has been waiting <b>{{ soc.ops.oldest_open_age }}</b>. MTTA/MTTR and SLA breaches are in the Case management card below.</p>
 </section>
 </div>
 
 <section class="card reveal reveal-4">
-<div class="panelhead"><h2>Case management &amp; SLA</h2><span class="panelnote">scoped to your targets · definitions below · / إدارة الحالات واتفاقية مستوى الخدمة</span></div>
+<div class="panelhead"><h2>Case management &amp; SLA</h2><span class="panelnote">scoped to your targets · definitions below</span></div>
 <div class="minigrid">
 <div class="ministat"><b>{% if soc.cases.mtta_hours is not none %}{{ soc.cases.mtta_hours }}h{% else %}—{% endif %}</b><small>MTTA mean time to acknowledge{% if soc.cases.mtta_n %} ({{ soc.cases.mtta_n }} acknowledged){% else %} — not enough data yet{% endif %}</small></div>
 <div class="ministat"><b>{% if soc.cases.mttr_hours is not none %}{{ soc.cases.mttr_hours }}h{% else %}—{% endif %}</b><small>MTTR mean time to resolve{% if soc.cases.mttr_n %} ({{ soc.cases.mttr_n }} resolved){% else %} — not enough data yet{% endif %}</small></div>
@@ -147,10 +173,10 @@
 </svg>
 <div class="chart-legend">
 {% for s in chart.series %}<span><svg class="sw" viewBox="0 0 11 11" aria-hidden="true"><rect class="chart-dot s{{ loop.index }}" width="11" height="11" rx="2"/></svg>{{ s.name }}</span>{% endfor %}
-<span>Peak: {{ chart.peak }} / bucket</span><span>In window: {{ chart.total_window }} events · {{ chart.failed_window }} failed logins · {{ chart.inc_window }} incidents</span>
+<span>Peak: {{ chart.peak }} / bucket</span><span>In window: {{ chart.total_window }} events · {{ chart.failed_window }} failed logins · {{ chart.inc_window }} incidents</span><span>{{ chart.previous_note }}</span>
 </div>
 </div>
-{% else %}<p class="empty">No events in this window yet, so there is nothing to plot.</p>{% endif %}
+{% else %}<p class="empty">No events in this window yet, so there is nothing to plot. {{ chart.previous_note }}</p>{% endif %}
 </section>
 
 <section class="card chartcard">
@@ -162,7 +188,7 @@
 {% for s in soc.sev_trend %}<path class="sev-area sev-{{ s.severity }}-f" d="{{ s.area }}"/><path class="sev-line sev-{{ s.severity }}-s" d="{{ s.path }}"/>{% endfor %}
 </svg>
 <div class="chart-legend">
-{% for s in soc.sev_trend %}<span><svg class="sw" viewBox="0 0 11 11" aria-hidden="true"><rect class="sev-{{ s.severity }}-f" width="11" height="11" rx="2"/></svg>{{ s.severity }} · {{ s.n }}</span>{% endfor %}
+{% for s in soc.sev_trend %}<span><svg class="sw" viewBox="0 0 11 11" aria-hidden="true"><rect class="sev-{{ s.severity }}-f" width="11" height="11" rx="2"/></svg><a href="{{ url_for('incidents', severity=s.severity) }}">{{ s.severity }} · {{ s.n }}</a></span>{% endfor %}
 </div>
 </div>
 {% else %}<p class="empty">No incidents in this window, so there is no severity trend to draw.</p>{% endif %}
@@ -172,29 +198,30 @@
 <h2 class="sectionhead reveal reveal-5">Threat picture</h2>
 <section class="card reveal reveal-5">
 <div class="panelhead"><h2>MITRE ATT&amp;CK tactics observed</h2>
-<span class="panelnote">techniques seen on incidents in this window, not a coverage claim</span></div>
+<span class="panelnote">non-synthetic incidents in this window; coverage and gaps are on the MITRE page</span></div>
 <div class="mitre">
-{% for m in soc.mitre %}<div class="mitrecell lvl{{ m.level }}" title="{{ m.tactic }}: {{ m.n }} incident(s), {{ m.pct }}% of incidents in window">
-<b>{{ m.n }}</b><span>{{ m.tactic }}</span><small>{{ m.pct }}%</small></div>{% endfor %}
+{% for m in soc.mitre %}<div class="mitrecell lvl{{ m.level }}" title="{{ m.tactic }}: {{ m.n }} non-synthetic incident(s), {{ m.synthetic_n }} synthetic, in window">
+<b>{{ m.n }}</b><span>{{ m.tactic }}</span><small>{{ m.pct }}%{% if m.synthetic_n %} · {{ m.synthetic_n }} synthetic{% endif %}</small></div>{% endfor %}
 </div>
 {% if soc.top_techniques %}<p class="panelnote">Top techniques:
-{% for tech, n in soc.top_techniques %}<span class="tag">{{ tech }} · {{ n }}</span> {% endfor %}</p>
-{% else %}<p class="empty">No MITRE-tagged incidents in this window.</p>{% endif %}
+{% for tech, n in soc.top_techniques %}<a class="tag" href="{{ url_for('incidents', mitre=tech) }}">{{ tech }} · {{ n }}</a> {% endfor %} <a href="{{ url_for('mitre_page', window=window) }}">MITRE ATT&amp;CK page</a></p>
+{% else %}<p class="empty">No non-synthetic MITRE-tagged incidents in this window.</p>{% endif %}
 </section>
 
 
 <div class="grid-main reveal reveal-5">
 <section class="card">
 <div class="panelhead"><h2>Attack types we watch for</h2>
-<span class="panelnote">{{ soc.owasp.web_events }} web-pattern event(s) in window · detection from logs, not scanning</span></div>
+<span class="panelnote">{{ soc.owasp.web_events }} web-pattern event(s) in window · telemetry-aware: a category with no supporting logs says Insufficient Telemetry, not "safe"</span></div>
 <ul class="toplist attacklist">
 {% for r in soc.owasp.rows %}<li><span class="topname wide attackname" title="{{ r.label }} — {{ r.description }}"><strong>{{ r.label }}</strong><small class="sub">{{ r.description }}</small></span>
-<span class="tag {% if r.state == 'detected' %}state-connected{% elif r.state == 'not from logs' %}state-lost{% else %}warn{% endif %}">{{ r.state }}</span>
-<b>{{ r.n }}</b><small>{{ r.pct }}%</small></li>{% endfor %}
+<span class="tag {% if r.state == 'watched' %}state-connected{% elif r.state == 'not visible in logs' %}state-lost{% else %}warn{% endif %}">{{ r.state }}</span>
+<b>{{ r.n }}</b><small>{{ r.pct }}%</small>
+<small class="sub">{{ r.watched_rules }}/{{ r.rules }} rule(s) with telemetry{% if r.n %} · {{ r.states.get('confirmed', 0) }} confirmed · {{ r.states.get('attempt', 0) }} attempt · {{ r.states.get('suspicious', 0) }} suspicious{% endif %}</small></li>{% endfor %}
 </ul>
 {% if soc.owasp.web_by_category %}<p class="panelnote">Web patterns seen:
 {% for cat, n in soc.owasp.web_by_category %}<a class="tag" href="{{ url_for('events', web_category=cat) }}">{{ cat|web_category_label }} · {{ n }}</a> {% endfor %}</p>
-{% else %}<p class="empty">No web-attack patterns in this window. Cryptographic Failures, Vulnerable and Outdated Components, and Software and Data Integrity Failures cannot be seen from logs alone; see the coverage notes in the repo.</p>{% endif %}
+{% else %}<p class="empty">No web-attack patterns in this window. Categories with no supporting telemetry above read Insufficient Telemetry; Cryptographic Failures and Vulnerable and Outdated Components have no log rules at all.</p>{% endif %}
 </section>
 
 <section class="card">
@@ -202,22 +229,23 @@
 <span class="tag {% if soc.flood.state == 'flood' %}sev-critical{% elif soc.flood.state == 'elevated' %}warn{% else %}state-connected{% endif %}">{{ soc.flood.state }}</span></div>
 <div class="minigrid two">
 <div class="ministat"><b>{{ soc.flood.rate_per_min }}</b><small>HTTP events in the last minute, all targets</small></div>
-<div class="ministat"><b>{{ soc.flood.peak_target_rate }} / {{ soc.flood.target_threshold }}</b><small>peak target rate vs flood threshold per min</small></div>
+<div class="ministat"><b>{{ soc.flood.peak_target_rate }} / {{ soc.flood.adaptive_threshold }}</b><small>peak target rate vs adaptive panel threshold per min (fixed floor {{ soc.flood.target_threshold }}{% if soc.flood.baseline_per_min is not none %} · 24h baseline {{ soc.flood.baseline_per_min }}/min{% else %} · baseline unavailable{% endif %})</small></div>
 <div class="ministat"><b>{{ soc.flood.peak_ip_rate }} / {{ soc.flood.ip_threshold }}</b><small>peak single-IP rate vs threshold per min</small></div>
 <div class="ministat"><b>{{ soc.flood.distinct_ips }}</b><small>distinct source IPs in the last minute · {{ soc.flood.incidents_window }} flood incident(s) in window</small></div>
 </div>
 {% if soc.flood.top_talkers %}<ul class="toplist compact">
-{% for t in soc.flood.top_talkers %}<li><span class="topname mono-cell">{{ t.name }}</span>
+{% for t in soc.flood.top_talkers %}<li><span class="topname mono-cell"><a href="{{ url_for('entity_ip', key=t.name) }}">{{ t.name }}</a></span>
 <svg class="topbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="8" rx="4"/><rect class="fill" width="{{ t.width }}" height="8" rx="4"/></svg>
 <b>{{ t.n }}/min</b><small>{{ t.pct }}%</small></li>{% endfor %}
 </ul>{% else %}<p class="empty">No HTTP events in the last minute, so there is no rate to judge. Nothing is blocked automatically.</p>{% endif %}
+<p class="panelnote">{{ soc.flood.baseline_note }} Thresholds are env-configurable (SIEM_FLOOD_TARGET_PER_MIN, SIEM_FLOOD_IP_PER_MIN).</p>
 </section>
 </div>
 
 <section class="card reveal reveal-5">
 <div class="panelhead"><h2>AI anomaly detection</h2>
 <span class="tag {% if soc.ai.trained %}state-connected{% else %}warn{% endif %}">{% if soc.ai.trained %}Isolation Forest trained{% elif soc.ai.error %}model refused{% else %}AI model not trained{% endif %}</span></div>
-{% if soc.ai.error %}<p class="warn">AI model artifact refused: {{ soc.ai.error }}. Retrain it in Lab mode. The statistical detector still works.</p>
+{% if soc.ai.error %}<p class="warn">AI model artifact refused: {{ soc.ai.error }}. Retrain it on the AI Anomaly Detection page (lab training is isolated and cannot replace production). The statistical detector still works.</p>
 {% elif soc.ai.trained %}
 <div class="minigrid">
 <div class="ministat"><b>{{ soc.ai.status.training_events }}</b><small>baseline events the AI learned from</small></div>
@@ -225,9 +253,9 @@
 <div class="ministat"><b>{{ soc.ai.incidents_window }}</b><small>AI incidents in window · {{ soc.ai.incidents_pct }}% of incidents</small></div>
 <div class="ministat"><b>{{ soc.ai.open }}</b><small>AI incidents still open for an analyst</small></div>
 </div>
-<p class="panelnote">The AI flags activity that looks unusual versus the trained baseline. Unusual is not proof of attack, and nothing is blocked automatically.</p>
+<p class="panelnote">ML model (Isolation Forest), rule {{ soc.ai.rule_state }} · origin {{ soc.ai.status.origin }} · contamination {{ soc.ai.status.contamination }} · threshold {{ soc.ai.status.threshold }} ({{ soc.ai.status.threshold_basis }}) · training period {{ soc.ai.status.window_start }} to {{ soc.ai.status.window_end }} · artifact SHA-256 <span class="mono-cell">{{ soc.ai.status.sha256[:12] }}…</span> · age {{ soc.ai.health.age_days }} day(s){% if soc.ai.health.stale %} — <b>stale</b>{% endif %} · drift {{ soc.ai.health.drift_label }}. The AI flags activity that looks unusual versus the trained baseline; explanations are heuristic post-hoc. Unusual is not proof of attack, and nothing is blocked automatically.</p>
 {% else %}
-<p class="empty">The AI model (Isolation Forest) has not been trained yet, so no AI results are shown. Train it in Lab mode on a clean baseline window. Until then the statistical detector and the rules still work.</p>
+<p class="empty">The AI model (Isolation Forest) has not been trained yet, so no AI results are shown. Train it on the AI Anomaly Detection page on a clean live baseline window (lab models are isolated and never score production until explicitly promoted and the rule is enabled). Until then the statistical detector and the rules still work.</p>
 {% endif %}
 </section>
 
@@ -250,9 +278,9 @@
 </section>
 
 <div class="grid-3 reveal reveal-5">
-{{ toplist('Top source IPs', soc.top_ips, 'events in window · no GeoIP, IPs only') }}
-{{ toplist('Top users', soc.top_users, 'events in window') }}
-{{ toplist('Top targets', soc.top_targets, 'events in window') }}
+{{ toplist('Top source IPs', soc.top_ips, 'events in window · open an IP entity', 'ip') }}
+{{ toplist('Top users', soc.top_users, 'events in window · open a user entity', 'user') }}
+{{ toplist('Top targets', soc.top_targets, 'events in window · open target incidents', 'target') }}
 </div>
 
 <div class="grid-3 reveal reveal-5">
@@ -263,7 +291,7 @@
 <span class="entitymeta">{{ r.contributor_count }} signal(s) · {{ r.technique_count_24h }} technique(s)/24h{% if r.shadow_score %} · shadow {{ r.shadow_score }}{% endif %}{% if r.over_threshold %} · <span class="tag warn">over threshold {{ r.threshold|int }}</span>{% endif %}</span>
 <b>{{ r.score }}</b></li>{% endfor %}
 </ul>
-<p class="panelnote">Risk-Based Alerting: every detection adds points to its user, IP and service; points halve every 12 hours by default. Crossing the threshold opens one risk incident per entity. Nothing is blocked automatically.</p>
+<p class="panelnote">Risk-Based Alerting: points = round(incident risk x rule weight x severity multiplier x entity factor x criticality), capped at 99 per story per entity so one incident cannot cross the default threshold alone; points halve every 12 hours by default. Crossing the threshold opens one risk incident per entity. Weights and contributors are on the Analytics, incident and entity pages. Nothing is blocked automatically.</p>
 {% else %}<p class="empty">No entity carries risk points yet. Points appear here as detections fire; monitor-mode (shadow) points are labelled separately and never alert.</p>{% endif %}
 </section>
 
@@ -284,9 +312,9 @@
 </section>
 
 <section class="card">
-<div class="panelhead"><h2>Detector hits</h2><span class="panelnote">incidents by rule in window</span></div>
+<div class="panelhead"><h2>Detector hits by rule</h2><span class="panelnote">incidents by rule_id in window, with verdicts</span></div>
 {% if soc.detectors %}<ul class="toplist">
-{% for d in soc.detectors %}<li><span class="topname wide" title="{{ d.title }}">{{ d.title }} <span class="tag">{{ d.method }}</span></span>
+{% for d in soc.detectors %}<li><span class="topname wide" title="{{ d.title }}">{% if user.role == 'Admin' %}<a href="{{ url_for('rules_page') }}">{{ d.title }}</a>{% else %}<a href="{{ url_for('incidents', q=d.title) }}">{{ d.title }}</a>{% endif %} <span class="tag mono-cell">{{ d.rule_id }}</span> <span class="tag">{{ d.kind.label }}</span><small class="sub">{{ d.confirmed }} confirmed · {{ d.false_positives }} false positive(s) · {{ d.benign }} benign TP{% if d.fp_rate is not none %} · FP share {{ d.fp_rate }}% of decided{% else %} · {{ d.fp_note }}{% endif %}</small></span>
 <svg class="topbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="8" rx="4"/><rect class="fill" width="{{ d.width }}" height="8" rx="4"/></svg>
 <b>{{ d.n }}</b><small>{{ d.pct }}%</small></li>{% endfor %}
 </ul>{% else %}<p class="empty">No detector fired in this window.</p>{% endif %}
@@ -335,11 +363,11 @@
 
 <section class="card reveal reveal-6">
 <div class="panelhead"><h2>Activity heatmap</h2>
-<span class="panelnote">events by weekday × hour (UTC), window data spanning {{ soc.distinct_days }} distinct day(s){% if soc.distinct_days <= 1 %}; it fills in as more days accumulate{% endif %}</span></div>
+<span class="panelnote">events by weekday × hour ({% if soc.heat_tz == 'utc' %}UTC{% else %}UTC{{ soc.heat_tz }}{% endif %}), window data spanning {{ soc.distinct_days }} distinct UTC day(s){% if soc.distinct_days <= 1 %}; it fills in as more days accumulate{% endif %} · <a href="{{ url_for('index', window=window, heat_tz='utc') }}">UTC</a> · <a id="heat-local" href="{{ url_for('index', window=window, heat_tz='utc') }}">local time</a></span></div>
 <div class="heatmap" role="img" aria-label="Weekday by hour activity heatmap">
 <div class="heatrow heathead"><span class="heatday"></span>{% for h in range(24) %}<span class="heatcell head">{% if h % 3 == 0 %}{{ h }}{% endif %}</span>{% endfor %}</div>
 {% for row in soc.heatmap %}<div class="heatrow"><span class="heatday">{{ row.day }}</span>
-{% for cell in row.cells %}<span class="heatcell lvl{{ cell.level }}" title="{{ row.day }} {{ cell.hour }}:00 UTC — {{ cell.n }} event(s)"></span>{% endfor %}</div>{% endfor %}
+{% for cell in row.cells %}<span class="heatcell lvl{{ cell.level }}" title="{{ row.day }} {{ cell.hour }}:00 {% if soc.heat_tz == 'utc' %}UTC{% else %}UTC{{ soc.heat_tz }}{% endif %} — {{ cell.n }} event(s)"></span>{% endfor %}</div>{% endfor %}
 </div>
 </section>
 
@@ -350,8 +378,8 @@
 {% if recent %}<div class="tablewrap"><table>
 <thead><tr><th>Time</th><th>Source IP</th><th>Event</th><th>Status</th><th>User</th><th>Synthetic</th></tr></thead>
 <tbody>
-{% for e in recent %}<tr><td class="mono-cell">{{ e.ts }}</td><td class="mono-cell">{{ e.source_ip }}</td><td class="mono-cell">{{ e.event_type }}</td>
-<td>{% if e.http_status %}<span class="tag">{{ e.http_status }}</span>{% endif %}</td><td>{{ e.username }}</td>
+{% for e in recent %}<tr><td class="mono-cell">{{ e.ts }}</td><td class="mono-cell">{% if e.source_ip %}<a href="{{ url_for('entity_ip', key=e.source_ip) }}">{{ e.source_ip }}</a>{% endif %}</td><td class="mono-cell">{{ e.event_type }}</td>
+<td>{% if e.http_status %}<span class="tag">{{ e.http_status }}</span>{% endif %}</td><td>{% if e.username %}<a href="{{ url_for('entity_user', key=e.username) }}">{{ e.username }}</a>{% endif %}</td>
 <td>{% if e.synthetic %}<span class="tag warn">synthetic</span>{% else %}no{% endif %}</td></tr>{% endfor %}
 </tbody></table></div>
 {% else %}<p class="empty">No events in this window.</p>{% endif %}

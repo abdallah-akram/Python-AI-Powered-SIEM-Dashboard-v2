@@ -245,7 +245,11 @@ class Phase9Test(unittest.TestCase):
                        SIEM_BACKUP_S3_SECRET_KEY='sk',
                        SIEM_BACKUP_S3_ENDPOINT=
                        'https://storage.example.invalid',
-                       SIEM_BACKUP_S3_PREFIX='siem/prod')
+                       SIEM_BACKUP_S3_PREFIX='siem/prod',
+                       # Pre-push audit: plaintext off-box upload
+                       # needs the explicit waiver (no backup
+                       # encryption key in this fixture).
+                       SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX='1')
         result = ops.create_backup(
             self.db, cfg, now=NOW, scheduled=True,
             transport=lambda path, key, c: sent.append(key))
@@ -261,10 +265,11 @@ class Phase9Test(unittest.TestCase):
         self.assertTrue(os.path.exists(result['path']))
         self.assertIn('partially configured',
                       result['offbox_error'])
-        # The optional client library is not a core requirement.
+        # v4 Phase 5: the client library is pinned in
+        # requirements so the shipped image can always upload.
         with open(os.path.join(os.path.dirname(__file__), '..',
                                'requirements.txt')) as fh:
-            self.assertNotIn('boto3', fh.read())
+            self.assertIn('boto3==', fh.read())
 
     def test_backup_failure_alerts_deduped(self):
         blocker = os.path.join(self.data_dir, 'not-a-dir')
@@ -301,7 +306,7 @@ class Phase9Test(unittest.TestCase):
         resp = admin.get('/api/v2/status')
         self.assertEqual(resp.status_code, 200)
         data = resp.get_json()
-        self.assertEqual(data['database']['schema_version'], 10)
+        self.assertEqual(data['database']['schema_version'], 14)
         self.assertTrue(data['database']['writable'])
         self.assertIn('wal_bytes', data['database'])
         self.assertIsNotNone(data['disk']['used_pct'])
@@ -551,7 +556,7 @@ class Phase9Test(unittest.TestCase):
             "SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertIn('ops_state', tables)
         self.assertEqual(c.execute(
-            'PRAGMA user_version').fetchone()[0], 10)
+            'PRAGMA user_version').fetchone()[0], 14)
         self.assertEqual(c.execute(
             'SELECT COUNT(*) FROM events').fetchone()[0], 1)
         c.close()
