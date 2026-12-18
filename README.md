@@ -58,12 +58,10 @@ evidence, and filters.
 **Detection rules** — the 73-rule catalog with Enabled / Monitor /
 Disabled states and Insufficient Telemetry labelling.
 
-![Detection rules](docs/images/detection-rules.png)
 
 **Notifications** — telegram / webhook / email channels, grouped by
 kind, with delivery log and escalation.
 
-![Notifications](docs/images/notifications.png)
 
 **Sign in** — every page requires a signed-in session; there is no default
 account or password.
