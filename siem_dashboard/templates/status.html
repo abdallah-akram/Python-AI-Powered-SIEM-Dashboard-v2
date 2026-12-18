@@ -1,8 +1,8 @@
 {% extends 'base.html' %}{% block content %}
 <section class="card reveal reveal-4">
-<div class="panelhead"><h1>Status</h1>
+<div class="panelhead"><h1>System Health</h1>
 <span class="tag">Admin only</span>
-<span class="panelnote">operational health · حالة التشغيل</span></div>
+<span class="panelnote">operational health</span></div>
 <p class="muted">Overall: <b>{{ status.status }}</b>{% if status.reasons %} — {{ status.reasons | join('; ') }}{% endif %}. Generated {{ status.generated_at }} (UTC). The public <code>/health</code> endpoint stays minimal (ok/degraded only); everything detailed lives here and in <code>/api/v2/status</code>, Admin only. Nothing here blocks anything automatically.</p>
 
 <h2>Database</h2>
@@ -23,12 +23,13 @@
 <tr><td>Backup encryption</td><td>{{ 'configured' if status.backup.encryption_configured else 'not configured (plain backup files)' }}</td></tr>
 <tr><td>Off-box upload</td><td>{% if status.backup.offbox_configured %}configured{% elif status.backup.offbox_partial %}<span class="tag warn">partially configured — uploads will fail until bucket + keys are all set</span>{% else %}not configured (local backups only){% endif %}</td></tr>
 </tbody></table></div>
-<p class="muted">Restore drill: <code>python -m siem_dashboard.cli verify-backup &lt;backup file&gt;</code>. A backup that has never been restore-tested is a hope, not a backup. / تمرين الاستعادة يتحقق أن النسخة الاحتياطية تعمل فعلاً قبل أن تحتاجها.</p>
+<p class="muted">Restore drill: <code>python -m siem_dashboard.cli verify-backup &lt;backup file&gt;</code>. A backup that has never been restore-tested is a hope, not a backup.</p>
 
 <h2>Workers and outbox</h2>
 <div class="tablewrap"><table><tbody>
 <tr><td>Ops scheduler</td><td>{{ 'enabled' if status.scheduler.enabled else 'disabled' }} · lease: {{ status.scheduler.lease.owner if status.scheduler.lease else 'none held' }} · last retention {{ status.scheduler.last_retention_at or 'never' }}</td></tr>
 <tr><td>Notification worker lease</td><td>{{ status.scheduler.notification_lease.owner if status.scheduler.notification_lease else 'none held' }}</td></tr>
+<tr><td>Detection queue</td><td>{{ status.detection_queue.pending }} pending · {{ status.detection_queue.failed }} failed · {{ status.detection_queue.done }} done{% if status.detection_queue.oldest_pending_at %} · oldest pending {{ status.detection_queue.oldest_pending_at }}{% endif %}</td></tr>
 <tr><td>Outbox</td><td>{{ status.outbox.pending }} pending · {{ status.outbox.digest }} digest · {{ status.outbox.dead }} dead{% if status.outbox.oldest_pending_at %} · oldest pending {{ status.outbox.oldest_pending_at }}{% endif %}</td></tr>
 <tr><td>Shutting down</td><td>{{ 'yes — draining' if status.scheduler.shutting_down else 'no' }}</td></tr>
 </tbody></table></div>

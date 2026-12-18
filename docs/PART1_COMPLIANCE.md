@@ -108,7 +108,7 @@ suite (342 tests).
 | Capability | Status | Evidence |
 |---|---|---|
 | Production AI/statistical training + monitor-mode rules | Done | Phase 1; training guardrails, shadow hits, Admin promotion |
-| Per-user target scoping | Done | Phase 2; `scope.py`, route-policy registry test, `docs/SCOPING_AR.md` |
+| Per-user target scoping | Done | Phase 2; `scope.py`, route-policy registry test, `docs/DECISIONS.md` #12-14 |
 | Notifications + escalation + outbox | Done | Phase 3; encrypted secrets, SSRF guard, ack-SLA |
 | Geo/ASN enrichment, impossible travel, reputation | Done (opt-in external) | Phase 4; local-first fail-open, budget-capped provider |
 | Entity risk scoring (RBA-lite) | Done | Phase 5; decayed points, shadow points, leaderboard |

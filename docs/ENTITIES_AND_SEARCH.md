@@ -5,7 +5,6 @@ assigned to the signed-in user (Admins see all targets), read-only
 with respect to monitored systems, and never blocks anything
 automatically: pages inform, the analyst decides.
 
-Arabic version: `docs/ENTITIES_AND_SEARCH_AR.md`.
 
 ## Entity pages (pivoting)
 
@@ -85,7 +84,7 @@ Rules:
 
 - Any `word:` token switches the whole box to query syntax; then
   every term must be a valid `field:value`. Unknown fields,
-  operators or values show a clear bilingual error and **nothing
+  operators or values show a clear English error and **nothing
   runs** (no partial execution, zero rows).
 - Values with spaces use quotes: `user:"alice smith"`.
 - `!=` works on exact-match fields; `~` (contains) only on

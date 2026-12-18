@@ -3,21 +3,24 @@
 <h1>INC-{{ incident.id }} — {{ incident.title }}</h1>
 <div class="meta">
 <span class="tag sev-{{ incident.severity }}">{{ incident.severity }}</span>
-<span class="tag">{{ incident.method }}</span>
-{% if incident.category %}<span class="tag">{{ incident.category|category_label }}</span>{% endif %}
+<span class="tag">{{ detection_kind.label }}</span><span class="tag mono-cell">{{ incident.method }}</span>
+{% if incident.category %}<span class="tag">{{ incident.category|category_label }}</span>{% if incident.owasp_state %}<span class="tag {% if incident.owasp_state == 'confirmed' %}sev-critical{% elif incident.owasp_state == 'attempt' %}warn{% endif %}">{{ incident.owasp_state|owasp_state_label }}</span>{% endif %}{% endif %}
 {% if incident.synthetic %}<span class="tag warn">synthetic fixture</span>{% endif %}
 <span>Risk <span class="risk">{{ incident.risk_score }}/100</span></span>
 <span>MITRE {{ incident.mitre }}</span>
 <span>{% if incident.username %}<a href="{{ url_for('entity_user', key=incident.username) }}">{{ incident.username }}</a>{% endif %} / {% if incident.source_ip %}<a href="{{ url_for('entity_ip', key=incident.source_ip) }}">{{ incident.source_ip }}</a>{% endif %}{% if incident.service %} · <a href="{{ url_for('entity_service', key=incident.service) }}">{{ dict(service_options).get(incident.service, incident.service) }}</a>{% endif %}</span>
 <span>{{ incident.target_name or '' }}</span>
-<span class="disp">{{ incident.disposition }}</span>
+<span class="disp">{{ incident_status|status_label }}</span>
+{% if incident.resolution_classification %}<span class="tag">{{ incident.resolution_classification|classification_label }}</span>{% endif %}
 <span class="tag">{{ case_priority }}</span>
-{% if case_sla.breached %}<span class="tag warn">SLA breached / تم تجاوز SLA</span>{% else %}<span class="tag state-connected">within SLA</span>{% endif %}
+{% if case_sla.breached %}<span class="tag warn">SLA breached</span>{% else %}<span class="tag state-connected">within SLA</span>{% endif %}
 <span>Assignee: {{ assignee_name or 'unassigned' }}</span>
 </div>
-<p class="langrow"><a href="?lang=en">English</a> · <a href="?lang=ar">العربية</a></p>
 <div class="story">
-<h2>What happened</h2><p>{{ explanation.summary }}</p>
+<h2>What happened</h2>
+{% if incident.category %}<p><b>{{ incident.category|category_label }}</b> — {{ incident.category|category_description }}.{% if incident.owasp_state %} Evidence state: <b>{{ incident.owasp_state|owasp_state_label }}</b>.{% endif %}</p>{% endif %}
+{% if rule_catalog %}<p>{{ rule_catalog.description }}</p>{% endif %}
+<p>{{ explanation.summary }}</p><p class="muted">Detection kind: <b>{{ detection_kind.label }}</b>. {{ detection_kind.note }}</p>
 <ul>{% for reason in explanation.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>
 <p>{{ explanation.action }}</p><p class="muted">{{ explanation.guardrail }}</p>
 </div>
@@ -25,9 +28,11 @@
 <h2>Case — priority, assignee and SLA</h2>
 <div class="story">
 <p>Priority <b>{{ case_priority }}</b> (derived from severity at creation, editable) · Assignee <b>{{ assignee_name or 'unassigned' }}</b> · Reopened <b>{{ incident.reopened_count }}</b> time(s).<br>
-First evidence <span class="mono-cell">{{ incident.first_evidence_at or '—' }}</span> · Detected <span class="mono-cell">{{ incident.detected_at or incident.first_seen }}</span> · Acknowledged <span class="mono-cell">{{ incident.acked_at or 'not yet' }}</span> · Contained <span class="mono-cell">{{ incident.contained_at or 'not yet' }}</span> · Resolved <span class="mono-cell">{{ incident.resolved_at or 'not yet' }}</span>.<br>
+First evidence <span class="mono-cell">{{ incident.first_evidence_at or '—' }}</span> · Detected <span class="mono-cell">{{ incident.detected_at or incident.first_seen }}</span> · Acknowledged <span class="mono-cell">{{ incident.acked_at or 'not yet' }}</span> · Contained <span class="mono-cell">{{ incident.contained_at or 'not yet' }}</span> · Resolved <span class="mono-cell">{{ incident.resolved_at or 'not yet' }}</span> · Closed <span class="mono-cell">{{ incident.closed_at or 'not yet' }}</span>.<br>
 SLA ack due <span class="mono-cell">{{ case_sla.ack_due or '—' }}</span>{% if case_sla.ack_breach %} <span class="tag warn">ack SLA breached</span>{% endif %} · SLA resolve due <span class="mono-cell">{{ case_sla.resolve_due or '—' }}</span>{% if case_sla.resolve_breach %} <span class="tag warn">resolve SLA breached</span>{% endif %}</p>
-<p class="muted">Acknowledgement is any disposition leaving OPEN. A breach notifies and badges the case; nothing is blocked automatically. / الإقرار هو أي تغيير من OPEN. التجاوز يُشعِر ويُعلِّم الحالة؛ لا يُحظر شيء تلقائياً.</p>
+<p class="muted">Acknowledgement is its own lifecycle state (New → Acknowledged); the acknowledged time is the first touch and is kept across reopens. A breach notifies and badges the case; nothing is blocked automatically.</p>
+{% if incident.resolution_classification %}<p>Resolution: <b>{{ incident.resolution_classification|classification_label }}</b>{% if incident.resolution_explanation %} — {{ incident.resolution_explanation }}{% else %} — <span class="muted">legacy verdict, no explanation was recorded.</span>{% endif %}{% if incident.closed_at %}<br>Closed <span class="mono-cell">{{ incident.closed_at }}</span>.{% endif %}</p>{% endif %}
+{% if incident.grouping_explanation %}<p><b>Why grouped as one incident:</b> {{ incident.grouping_explanation }}</p>{% endif %}
 {% if user.role in ('Admin','Analyst') %}
 <form method="post" action="{{ url_for('incident_assign', incident_id=incident.id) }}" class="inline">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -47,10 +52,10 @@ SLA ack due <span class="mono-cell">{{ case_sla.ack_due or '—' }}</span>{% if 
 <div class="story">
 <p>{{ risk_detail.entity_type }} <b>{{ risk_detail.entity_key }}</b> carries <b>{{ risk_detail.score }}</b> decayed risk points (threshold {{ risk_detail.threshold|int }}, half-life {{ risk_detail.half_life_hours|int }}h, window {{ risk_detail.window_days|int }} days) and {{ risk_detail.techniques_24h|length }} distinct MITRE technique(s) in 24h{% if risk_detail.techniques_24h %} ({{ risk_detail.techniques_24h|join(', ') }}){% endif %}. Shadow (monitor-mode) points: <b>{{ risk_detail.shadow_score }}</b> — shown for tuning only, they never count toward alerting.</p>
 {% if risk_detail.contributors %}<div class="tablewrap"><table>
-<thead><tr><th>Signal</th><th>Points</th><th>Decayed now</th><th>When (UTC)</th><th>MITRE</th><th>Incident</th></tr></thead>
+<thead><tr><th>Signal</th><th>Points</th><th>Weights behind the award</th><th>Decayed now</th><th>When (UTC)</th><th>MITRE</th><th>Incident</th></tr></thead>
 <tbody>
 {% for c in risk_detail.contributors %}<tr><td>{{ c.title }} <span class="tag">{{ c.rule_id }}</span></td>
-<td>+{{ c.points }}</td><td>{{ c.decayed }}</td><td>{{ c.ts }}</td><td>{{ c.mitre or '—' }}</td>
+<td>+{{ c.points }}</td><td class="mono-cell">risk {{ c.explanation.risk_score }} x rule weight {{ c.explanation.rule_weight }} x severity {{ c.explanation.severity_multiplier }} x entity {{ c.explanation.entity_factor }} x criticality {{ c.explanation.criticality_multiplier }} (capped at 99/story)</td><td>{{ c.decayed }}</td><td>{{ c.ts }}</td><td>{{ c.mitre or '—' }}</td>
 <td>{% if c.incident_id %}<a href="{{ url_for('incident_detail', incident_id=c.incident_id) }}">INC-{{ c.incident_id }}</a>{% else %}—{% endif %}</td></tr>{% endfor %}
 </tbody></table></div>
 {% else %}<p class="empty">No contributing signals in the current window; the points that opened this incident have decayed or aged out.</p>{% endif %}
@@ -59,8 +64,11 @@ SLA ack due <span class="mono-cell">{{ case_sla.ack_due or '—' }}</span>{% if 
 </div>
 {% endif %}
 {% if incident.method == 'ai_anomaly' %}
-<div class="story"><h2>AI anomaly</h2>
-<p>Flagged by the Isolation Forest AI model because this activity looks unusual versus the trained baseline. The score and reasons are listed under “What happened” above. Unusual is not proof of attack; an analyst decides, and nothing was blocked.</p></div>
+<div class="story"><h2>AI anomaly — ML model</h2>
+<p>Flagged by the Isolation Forest ML model because this activity looks unusual versus the trained baseline. The score, deviation, entity and heuristic contributing features are listed under "What happened" above; that explanation is post-hoc baseline comparison, not model-internal attribution. Unusual is not proof of attack; an analyst decides, and nothing was blocked.</p></div>
+{% elif incident.method == 'statistical' %}
+<div class="story"><h2>Statistical anomaly — not ML</h2>
+<p>Flagged by the statistical baseline detector (rarity of user / IP / event type / hour), not by a machine-learning model. The score, deviation, entity and heuristic rarity reasons are listed under "What happened" above. Rare is not proof of attack; an analyst decides, and nothing was blocked.</p></div>
 {% endif %}
 <h2>Location, network and reputation</h2>
 <div class="story">
@@ -89,16 +97,6 @@ SLA ack due <span class="mono-cell">{{ case_sla.ack_due or '—' }}</span>{% if 
 <p class="muted">Checks local lists{% if enrichment.external_enabled %} and the external provider (only this IP address is sent, within the daily budget){% endif %}. Nothing is blocked automatically.</p>
 {% endif %}
 </div>
-<h2>Timeline</h2>
-{% if timeline %}<div class="tablewrap"><table>
-<thead><tr><th>Time</th><th>Event</th><th>Path / pattern</th><th>User</th><th>Source IP</th><th>Evidence (secrets removed; treat as untrusted)</th></tr></thead>
-<tbody>
-{% for e in timeline %}<tr><td>{{ e.ts }}</td><td>{{ e.event_type }}</td>
-<td><code>{{ e.http_method }} {{ e.path_template }}{% if e.web_category %} · {{ e.web_category|web_category_label }} · {{ e.web_pattern|pattern_label }} ({{ e.web_confidence }}){% endif %}</code></td>
-<td>{% if e.username %}<a href="{{ url_for('entity_user', key=e.username) }}">{{ e.username }}</a>{% endif %}</td>
-<td>{% if e.source_ip %}<a href="{{ url_for('entity_ip', key=e.source_ip) }}">{{ e.source_ip }}</a>{% endif %}</td><td><code>{{ e.evidence }}</code></td></tr>{% endfor %}</tbody></table></div>
-{% else %}<p class="empty">No linked events.</p>{% endif %}
-
 <h2>Case notes — append-only</h2>
 <div class="story">
 {% if notes %}<ul class="history">
@@ -115,14 +113,14 @@ SLA ack due <span class="mono-cell">{{ case_sla.ack_due or '—' }}</span>{% if 
 <div class="story">
 {% if linked %}<ul class="history">
 {% for l in linked %}<li><a href="{{ url_for('incident_detail', incident_id=l.id) }}">INC-{{ l.id }} — {{ l.title }}</a>
-<span class="tag sev-{{ l.severity }}">{{ l.severity }}</span> <span class="disp">{{ l.disposition }}</span>
+<span class="tag sev-{{ l.severity }}">{{ l.severity }}</span> <span class="disp">{{ l.status|status_label }}</span>
 {% if l.target_name %} · {{ l.target_name }}{% endif %} · linked by {{ l.created_by }} at {{ l.linked_at }}
 {% if user.role in ('Admin','Analyst') %}<form method="post" action="{{ url_for('incident_link_delete', incident_id=incident.id, other_id=l.id) }}" class="inline">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <button type="submit" class="ghost small">Unlink</button></form>{% endif %}</li>{% endfor %}</ul>
 {% else %}<p class="empty">No linked incidents.</p>{% endif %}
 {% if link_suggestions %}<p class="muted">Same-entity suggestions in your scope:
-{% for l in link_suggestions %}<a href="{{ url_for('incident_detail', incident_id=l.id) }}">INC-{{ l.id }} — {{ l.title }}</a> ({{ l.severity }}, {{ l.disposition }}){% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+{% for l in link_suggestions %}<a href="{{ url_for('incident_detail', incident_id=l.id) }}">INC-{{ l.id }} — {{ l.title }}</a> ({{ l.severity }}, {{ l.status|status_label }}){% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
 {% if user.role in ('Admin','Analyst') %}
 <form method="post" action="{{ url_for('incident_link_create', incident_id=incident.id) }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -141,21 +139,31 @@ SLA ack due <span class="mono-cell">{{ case_sla.ack_due or '—' }}</span>{% if 
 <h2>Case timeline — events, notes and triage</h2>
 {% if case_timeline %}<ul class="history">
 {% for item in case_timeline %}<li>{{ item.ts }} — <span class="tag">{{ item.kind }}</span>
-{% if item.kind == 'event' %}{{ item.event_type }}{% if item.service %} · {{ item.service }}{% endif %}
+{% if item.kind == 'event' %}{{ item.event_type }}{% if item.service %} · {{ item.service }}{% endif %}{% if item.path_template %} · <code>{{ item.http_method }} {{ item.path_template }}</code>{% endif %}{% if item.http_status %} · HTTP {{ item.http_status }}{% endif %}{% if item.web_category %} · {{ item.web_category|web_category_label }} · {{ item.web_pattern|pattern_label }} ({{ item.web_confidence }}){% endif %}{% if item.username %} · {{ item.username }}{% endif %}{% if item.source_ip %} · {{ item.source_ip }}{% endif %}{% if item.request_id %} · request <span class="mono-cell">{{ item.request_id }}</span>{% endif %}{% if item.session_id_hash %} · session <span class="mono-cell">{{ item.session_id_hash[:12] }}…</span> (hashed){% endif %}{% if item.evidence %} · <code>{{ item.evidence }}</code>{% endif %}
 {% elif item.kind == 'note' %}{{ item.author }}: {{ item.body }}
-{% else %}{{ item.author }} → {{ item.disposition }}{% if item.body %}: {{ item.body }}{% endif %}{% endif %}</li>{% endfor %}</ul>
+{% else %}{{ item.author }} → {{ (item.status or item.disposition)|status_label }}{% if item.classification %} ({{ item.classification|classification_label }}){% endif %}{% if item.body %}: {{ item.body }}{% endif %}{% endif %}</li>{% endfor %}</ul>
 {% else %}<p class="empty">No case timeline entries yet.</p>{% endif %}
-<h2>Triage</h2>
+<h2>Audit history for this incident</h2>
+{% if audit_history %}<ul class="history">
+{% for a in audit_history %}<li>{{ a.created_at }} — {{ a.actor }} · <span class="mono-cell">{{ a.action }}</span>{% if a.detail %} · {{ a.detail }}{% endif %}</li>{% endfor %}</ul>
+{% else %}<p class="empty">No audit rows mention this incident yet.</p>{% endif %}
+<h2>Triage — lifecycle</h2>
+<p class="muted">Current status: <b>{{ incident_status|status_label }}</b>. Lifecycle: New → Acknowledged → Investigating → Resolved → Closed. Resolving or closing needs a classification and a written explanation. Reopening (Resolved/Closed → Investigating) needs a reason. A repeat matching a Resolved incident reopens it; a repeat matching a Closed incident opens a fresh incident so this verdict stands.</p>
 {% if user.role in ('Admin','Analyst') %}
 <form method="post" action="{{ url_for('triage', incident_id=incident.id) }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-<label>Disposition <select name="disposition">
-{% for d in ['OPEN','INVESTIGATING','CONTAINED','FALSE_POSITIVE'] %}
-<option {% if incident.disposition==d %}selected{% endif %}>{{ d }}</option>{% endfor %}</select></label>
-<label>Notes <textarea name="notes" rows="3"></textarea></label>
+<label>Move to <select name="status">
+{% for st in allowed_transitions %}<option value="{{ st }}">{{ st|status_label }}</option>{% endfor %}
+</select></label>
+<label>Resolution classification (required to resolve/close) <select name="classification">
+<option value="">—</option>
+<option value="false_positive">False Positive</option>
+<option value="benign_true_positive">Benign True Positive</option>
+<option value="confirmed_security_incident">Confirmed Security Incident</option>
+</select></label>
+<label>Resolution explanation / reopen reason <textarea name="explanation" rows="3"></textarea></label>
+<label>Notes <textarea name="notes" rows="2"></textarea></label>
 <button type="submit">Save</button></form>
-<p class="muted">Marking this contained only records that a person took action. The SIEM itself blocked nothing.</p>
+<p class="muted">This only records a human decision. The SIEM itself blocked nothing.</p>
 {% else %}<p class="muted">Viewer role is read-only.</p>{% endif %}
-{% if history %}<h3>History</h3><ul class="history">
-{% for h in history %}<li>{{ h.created_at }} — {{ h.analyst }} → {{ h.disposition }}: {{ h.notes }}</li>{% endfor %}</ul>{% endif %}
 </section>{% endblock %}

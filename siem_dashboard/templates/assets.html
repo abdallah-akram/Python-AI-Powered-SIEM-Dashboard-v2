@@ -2,9 +2,8 @@
 <section class="card reveal reveal-4">
 <div class="panelhead"><h1>Assets — monitored services</h1>
 <span class="panelnote">{{ assets|length }} asset(s) in your scope{% if unconfirmed %} · <span class="tag warn">{{ unconfirmed }} unconfirmed</span>{% endif %}</span></div>
-<p class="muted">Services seen in ingest are auto-discovered as <b>unconfirmed</b> assets. An Admin confirms each one and sets its criticality (1–5), data class, expected heartbeat interval and owner. Only confirmed assets scale risk points, raise the documented severity floor, and get silence detection (no events/heartbeat for longer than the expected interval × the silence multiplier opens a “Source silent” incident — it starts in monitor mode until an Admin promotes it on the Rules page). Nothing is blocked automatically.<br>
-الخدمات التي تصل في الأحداث تُكتشف تلقائياً كأصول <b>غير مؤكدة</b>. يؤكدها المسؤول ويضبط أهميتها (1–5) ونوع بياناتها وفاصل النبض المتوقع ومالكها. الأصول المؤكدة فقط تؤثر في نقاط المخاطرة وحدّ الخطورة وكشف الصمت. لا يتم حظر أي شيء تلقائياً.</p>
-{% if unconfirmed %}<p class="error">{{ unconfirmed }} unconfirmed asset(s) need an Admin to confirm them; until then they do not affect scoring or silence detection. / {{ unconfirmed }} أصل غير مؤكد يحتاج تأكيد المسؤول.</p>{% endif %}
+<p class="muted">Services seen in ingest are auto-discovered as <b>unconfirmed</b> assets. An Admin confirms each one and sets its criticality (1–5), data class, expected heartbeat interval and owner. Only confirmed assets scale risk points, raise the documented severity floor, and get silence detection (no events/heartbeat for longer than the expected interval × the silence multiplier opens a “Source silent” incident — it starts in monitor mode until an Admin promotes it on the Rules page). Nothing is blocked automatically.</p>
+{% if unconfirmed %}<p class="error">{{ unconfirmed }} unconfirmed asset(s) need an Admin to confirm them; until then they do not affect scoring or silence detection.</p>{% endif %}
 {% if assets %}<div class="tablewrap"><table>
 <thead><tr><th>Target</th><th>Service</th><th>State</th><th>Criticality</th><th>Data class</th><th>Expected heartbeat (s)</th><th>Owner</th><th>Discovered</th><th>Last seen</th>{% if user.role == 'Admin' %}<th>Confirm / edit</th>{% endif %}</tr></thead>
 <tbody>
@@ -32,7 +31,7 @@
 {% else %}<p class="empty">No assets discovered yet. Assets appear here automatically when a connector sends events for a service; that empty state means nothing has arrived, not that all is well.</p>{% endif %}
 
 <h2>Usage vs budget (today, UTC)</h2>
-<p class="panelnote">Estimated cost from connector usage events against each asset’s daily budget, scoped to your targets. No budget set means no budget rule for that asset — it does not mean usage is free. / الاستهلاك مقابل الميزانية اليوم.</p>
+<p class="panelnote">Estimated cost from connector usage events against each asset’s daily budget, scoped to your targets. No budget set means no budget rule for that asset — it does not mean usage is free.</p>
 {% if usage_budget %}<div class="tablewrap"><table>
 <thead><tr><th>Target</th><th>Service</th><th>Usage events today</th><th>Units today</th><th>Estimated cost today</th><th>Daily budget</th><th>Budget used</th></tr></thead>
 <tbody>
@@ -44,7 +43,7 @@
 {% else %}<p class="empty">No assets in scope, so no usage-versus-budget rows.</p>{% endif %}
 
 <h2>Maintenance windows</h2>
-<p class="muted">Silence detection is suppressed inside a maintenance window (one target, optionally one service). Windows are Admin-defined and audited. / كشف الصمت متوقف داخل نافذة الصيانة.</p>
+<p class="muted">Silence detection is suppressed inside a maintenance window (one target, optionally one service). Windows are Admin-defined and audited.</p>
 {% if maintenance %}<div class="tablewrap"><table>
 <thead><tr><th>Target</th><th>Service</th><th>Starts (UTC)</th><th>Ends (UTC)</th><th>Reason</th><th>Created by</th>{% if user.role == 'Admin' %}<th></th>{% endif %}</tr></thead>
 <tbody>

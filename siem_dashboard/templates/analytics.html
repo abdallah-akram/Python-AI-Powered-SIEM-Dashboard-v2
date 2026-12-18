@@ -1,0 +1,87 @@
+{% extends 'base.html' %}{% block content %}
+<section class="card reveal reveal-4">
+<div class="panelhead"><h1>Analytics</h1>
+<span class="tag">{{ 'Admin · all targets' if scope_admin else 'Analyst · assigned targets only' }}</span></div>
+<p class="muted">Detection quality and data quality from real stored records in your scope. Scores elsewhere in the dashboard are documented triage rankings, never probabilities. Nothing here blocks anything; an analyst decides.</p>
+
+<h2>Detection quality</h2>
+<div class="minigrid">
+<div class="ministat"><b>{{ detection.totals.incidents }}</b><small>incidents in scope ({{ detection.totals.synthetic }} synthetic, labelled)</small></div>
+<div class="ministat"><b>{{ detection.totals.confirmed }}</b><small>confirmed security incidents (analyst verdict)</small></div>
+<div class="ministat"><b>{{ detection.totals.false_positive }}</b><small>false positives (analyst verdict)</small></div>
+<div class="ministat"><b>{{ detection.totals.benign_true_positive }}</b><small>benign true positives (real but benign; neither confirmed nor false positive)</small></div>
+<div class="ministat"><b>{{ detection.totals.undecided }}</b><small>undecided (no classification yet)</small></div>
+<div class="ministat"><b>{{ detection.duplicate_deliveries if detection.duplicate_deliveries is not none else '—' }}</b><small>duplicate event deliveries ignored (counter since deployment)</small></div>
+</div>
+<p class="panelnote">Detection latency (first evidence to detection): {% if detection.latency.n %}mean {{ detection.latency.mean_seconds }}s, max {{ detection.latency.max_seconds }}s over {{ detection.latency.n }} incident(s) with usable timestamps{% else %}unavailable — no incident has both first-evidence and detection timestamps{% endif %}.</p>
+<p class="warn">{{ detection.precision_recall.note }}</p>
+
+<h3>Rule activity by rule_id</h3>
+{% if detection.rules %}<div class="tablewrap"><table>
+<thead><tr><th>Rule</th><th>State</th><th>Fires (deduped stories)</th><th>Incidents</th><th>Shadow stories / raw hits</th><th>Confirmed</th><th>False positives</th><th>Benign TP</th><th>Undecided</th><th>FP share</th><th>Last fired</th></tr></thead>
+<tbody>
+{% for r in detection.rules %}<tr>
+<td>{{ r.title }} <span class="tag mono-cell">{{ r.rule_id }}</span>{% if r.telemetry_state == 'insufficient' %} <span class="tag warn">Insufficient Telemetry</span>{% endif %}</td>
+<td>{{ r.state_label }}</td><td>{{ r.fires }}</td><td>{{ r.incidents }}</td>
+<td>{{ r.shadow_stories }} / {{ r.shadow_hits }}</td>
+<td>{{ r.true_positives }}</td><td>{{ r.false_positives }}</td>
+<td>{{ r.benign_true_positives }}</td><td>{{ r.undecided }}</td>
+<td>{% if r.fp_rate is not none %}{{ r.fp_rate }}% of decided TP/FP{% else %}<span class="muted">{{ r.fp_rate_note }}</span>{% endif %}</td>
+<td class="mono-cell">{{ r.last_fired or '—' }}</td></tr>{% endfor %}
+</tbody></table></div>
+<p class="panelnote">FP share = false positives / (confirmed + false positives) among decided incidents, shown only with at least 5 decided. Benign true positives are excluded from that denominator. This is a decided-verdict share, not precision: undecided incidents and missed detections are not in it.</p>
+{% else %}<p class="empty">No rule activity in your scope yet.</p>{% endif %}
+
+<h3>Trend — last 14 days (by incident first seen, UTC)</h3>
+<div class="tablewrap"><table>
+<thead><tr><th>Day</th><th>Incidents</th><th>Confirmed</th><th>False positives</th></tr></thead>
+<tbody>
+{% for d in detection.trend %}<tr><td class="mono-cell">{{ d.day }}</td><td>{{ d.incidents }}</td><td>{{ d.confirmed }}</td><td>{{ d.false_positive }}</td></tr>{% endfor %}
+</tbody></table></div>
+
+<h2>Data quality — ingestion</h2>
+<p class="panelnote">{{ data.history_note }}{% if not scope_admin %} Unattributed rejections (before a target could be authenticated) are Admin-only and are not in your totals.{% endif %}</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Counter</th><th>Total</th><th>Split by reason / field</th></tr></thead>
+<tbody>
+{% for k in data.kinds %}<tr><td>{{ k.label }}</td><td>{{ k.total }}</td>
+<td>{% for d in k.details %}{{ d.detail }}: {{ d.n }}{% if not loop.last %} · {% endif %}{% else %}<span class="muted">none recorded</span>{% endfor %}</td></tr>{% endfor %}
+</tbody></table></div>
+<p class="panelnote">Missing-field counters cover fields the sender did not supply on accepted events (username, outcome, service tag, reported source IP, event timestamp) plus rejected events missing event_id/event_type. Late-arriving means the event timestamp was more than 5 minutes before receipt; future means the sender clock was more than 5 minutes ahead.</p>
+
+<h3>Per-source ingestion health</h3>
+{% if data.sources %}<div class="tablewrap"><table>
+<thead><tr><th>Source</th><th>Stored events</th><th>Last event (UTC)</th><th>Accepted (counter)</th><th>Duplicates</th><th>Missing fields</th><th>Parse errors</th><th>Unknown types</th><th>Late</th><th>Dropped 429/413/auth</th><th>Problems total</th></tr></thead>
+<tbody>
+{% for src in data.sources %}<tr>
+<td>{{ src.name }}{% if src.revoked %} <span class="tag warn">revoked</span>{% endif %}</td>
+<td>{{ src.stored_events }}</td><td class="mono-cell">{{ src.last_event or 'never' }}</td>
+<td>{{ src.counts.accepted }}</td><td>{{ src.counts.duplicate }}</td>
+<td>{{ src.counts.missing_field }}</td><td>{{ src.counts.parse_error }}</td>
+<td>{{ src.counts.unknown_event_type }}</td><td>{{ src.counts.late_arriving }}</td>
+<td>{{ src.counts.dropped_rate_limit + src.counts.dropped_too_large + src.counts.dropped_auth }}</td>
+<td>{{ src.problems }}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No sources in your scope.</p>{% endif %}
+{% if data.legacy_counters %}<p class="panelnote">Legacy global counters (all history, cannot be split per target or reason): ingested {{ data.legacy_counters.ingested_events }}, parse errors {{ data.legacy_counters.parse_errors }}, dropped {{ data.legacy_counters.dropped_events }}.</p>{% endif %}
+
+<h2>Models — drift and staleness</h2>
+{% if ai_error %}<p class="warn">Production AI artifact refused: {{ ai_error }}. It is not being used.</p>
+{% elif ai_model %}<p>Production ML model (Isolation Forest) <span class="mono-cell">{{ ai_model.version }}</span>, origin {{ ai_model.origin }}, trained {{ ai_model.trained_at }} UTC on {{ ai_model.training_events }} events ({{ ai_model.window_start }} to {{ ai_model.window_end }}). Contamination {{ ai_model.contamination }}; flagging threshold {{ ai_model.threshold }} ({{ ai_model.threshold_basis }}). Artifact SHA-256 <span class="mono-cell">{{ ai_model.sha256 }}</span>.</p>
+<p class="panelnote">Age {{ ai_health.age_days }} day(s){% if ai_health.stale %} — <b>stale</b> (over {{ ai_health.stale_after_days }} days; consider retraining on a clean recent baseline){% endif %}. Drift: {{ ai_health.drift_label }}{% if ai_health.drift is not none %} ({{ ai_health.drift }}){% endif %}. {{ ai_health.drift_note }}</p>
+{% else %}<p class="empty">Production AI model not trained yet; no AI results are shown.</p>{% endif %}
+{% if stat_error %}<p class="warn">Production statistical artifact refused: {{ stat_error }}.</p>
+{% elif stat_model %}<p>Production statistical baseline (not ML) <span class="mono-cell">{{ stat_model.version }}</span>, origin {{ stat_model.origin }}, trained {{ stat_model.trained_at }} UTC on {{ stat_model.training_events }} events. Threshold {{ stat_model.threshold }} ({{ stat_model.threshold_basis or 'baseline rarity threshold' }}). Artifact SHA-256 <span class="mono-cell">{{ stat_model.sha256 }}</span>. Age {{ stat_health.age_days }} day(s){% if stat_health.stale %} — <b>stale</b>{% endif %}. Drift: {{ stat_health.drift_label }}. {{ stat_health.drift_note }}</p>
+{% else %}<p class="empty">Production statistical baseline not trained yet.</p>{% endif %}
+
+<h2>Risk weights in effect</h2>
+<p class="panelnote">Entity risk points = round(incident risk x rule weight x severity multiplier x entity factor x criticality multiplier), capped at 99 points per story per entity so one incident cannot cross the default threshold ({{ risk_cfg.threshold|int }}) alone. Points decay with a {{ risk_cfg.half_life_hours|int }}h half-life over {{ risk_cfg.window_days|int }} days. Weights file version {{ weights.version }}; default rule weight {{ weights.default_weight }}.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Rule</th><th>Weight</th></tr></thead>
+<tbody>
+{% for rule_id, weight in weights.rule_weights|dictsort %}<tr><td class="mono-cell">{{ rule_id }}</td><td>{{ weight }}</td></tr>{% endfor %}
+<tr><td>every other rule (default)</td><td>{{ weights.default_weight }}</td></tr>
+</tbody></table></div>
+<p class="panelnote">Severity multipliers: {% for k, v in weights.severity_multipliers|dictsort %}{{ k }} {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}. Entity factors: {% for k, v in weights.entity_factors|dictsort %}{{ k }} {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}. Contributor tables on incident and entity pages show the exact weights behind each award.</p>
+</section>
+{% endblock %}

@@ -15,8 +15,8 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
-from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -24,15 +24,112 @@ from flask import (Flask, Response, abort, flash, g, redirect,
                    render_template, request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import (ai_anomaly, anomaly, cases, db as dbmod, detection,
-               enrich, entities, llm_guardrails, mfa, notify, ops,
-               phase10, risk, scheduler, scope as scopemod,
-               services, training, webdetect)
+from . import (ai_anomaly, analytics, anomaly, cases, catalog,
+               db as dbmod, detection, enrich, entities,
+               llm_guardrails, mfa, notify, ops, phase10, risk,
+               scheduler, scope as scopemod, services, training,
+               webdetect)
 from .detection import evaluate_event
 from .redactor import redact_mapping, redact_text
 from .report import case_pdf, incidents_pdf, text_pdf
 
 ROLES = ('Admin', 'Analyst', 'Viewer')
+
+
+class StreamRegistry:
+    """Concurrent SSE stream caps (pre-push audit): per-user and
+    global. Each stream holds a server thread, so an unbounded
+    number of tabs/clients could exhaust the worker pool. Caps
+    are per process (documented); with 2 workers the effective
+    cap is at most twice the configured value."""
+
+    def __init__(self, per_user=3, total=32):
+        self.per_user = max(1, int(per_user))
+        self.total = max(1, int(total))
+        self._lock = threading.Lock()
+        self._by_user = {}
+        self._total = 0
+
+    def acquire(self, user_id) -> bool:
+        with self._lock:
+            if self._total >= self.total:
+                return False
+            if self._by_user.get(user_id, 0) >= self.per_user:
+                return False
+            self._by_user[user_id] = \
+                self._by_user.get(user_id, 0) + 1
+            self._total += 1
+            return True
+
+    def release(self, user_id) -> None:
+        with self._lock:
+            count = self._by_user.get(user_id, 0)
+            if count <= 1:
+                self._by_user.pop(user_id, None)
+            else:
+                self._by_user[user_id] = count - 1
+            self._total = max(0, self._total - 1)
+
+    def counts(self) -> dict:
+        with self._lock:
+            return {'total': self._total,
+                    'by_user': dict(self._by_user)}
+
+
+class IngestFailureBucket:
+    """In-memory per-IP unauthenticated-ingest failure bucket
+    (pre-push audit). The first ``limit`` failures per IP per
+    window still write the data-quality counter row; beyond
+    that, counter writes are coalesced away (skipped) so an
+    unauthenticated flood cannot force a database write per
+    request. Responses are unchanged and legitimate (signed)
+    ingest never touches this bucket. Per process; a restart
+    resets it, which only re-allows ``limit`` counter writes."""
+
+    def __init__(self, limit=20, window_seconds=60):
+        self.limit = max(1, int(limit))
+        self.window_seconds = max(1, int(window_seconds))
+        self._lock = threading.Lock()
+        self._hits = {}
+
+    def should_record(self, ip, now=None) -> bool:
+        now = time.time() if now is None else now
+        key = hashlib.sha256(
+            str(ip or '').encode()).hexdigest()
+        with self._lock:
+            if len(self._hits) > 10000:
+                self._hits = {
+                    k: v for k, v in self._hits.items()
+                    if now - v[0] < self.window_seconds}
+            start, count = self._hits.get(key, (now, 0))
+            if now - start >= self.window_seconds:
+                start, count = now, 0
+            count += 1
+            self._hits[key] = (start, count)
+            return count <= self.limit
+
+    def reset(self):
+        with self._lock:
+            self._hits.clear()
+
+
+def hash_password(password):
+    """Hash with an explicit method so a Werkzeug upgrade cannot
+    silently change the KDF/parameters for new passwords. Existing
+    hashes (any method) still verify via check_password_hash."""
+    return generate_password_hash(password, method='scrypt')
+
+
+_DUMMY_HASH = None
+
+
+def _dummy_hash():
+    """A real scrypt hash of a random password, for login timing
+    equalisation when the username does not exist / is disabled."""
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_password(secrets.token_hex(32))
+    return _DUMMY_HASH
 USERNAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$')
 
 
@@ -65,7 +162,8 @@ FIELD_LIMITS = {'event_id': 128, 'event_type': 64, 'username': 128,
                 'service': 32, 'operation_name': 128, 'operation': 128,
                 'action': 128, 'operation_type': 16, 'bucket': 128,
                 'resource_name': 128, 'metric_name': 64, 'source_ip': 64,
-                'usage_unit_kind': 32, 'honeytoken_key': 256}
+                'usage_unit_kind': 32, 'honeytoken_key': 256,
+                'request_id': 128}
 EVENT_TYPES = {
     'http_request', 'page_view', 'login_success', 'login_failed',
     'privilege_change', 'data_export', 'connector_heartbeat',
@@ -73,53 +171,55 @@ EVENT_TYPES = {
     'db_revoke', 'db_drop', 'db_alter', 'db_bulk_export', 'db_query',
     'db_injection_pattern', 'honeytoken_access',
 } | services.ALL_SERVICE_EVENT_TYPES
-# MITRE ATT&CK tactics in kill-chain order; technique -> primary tactic for
-# the techniques our rules actually emit. The heatmap shows techniques
-# OBSERVED in incidents, never claimed detection coverage.
-TACTICS = ('Reconnaissance', 'Resource Development', 'Initial Access',
-           'Execution', 'Persistence', 'Privilege Escalation',
-           'Defense Evasion', 'Credential Access', 'Discovery',
-           'Lateral Movement', 'Collection', 'Command and Control',
-           'Exfiltration', 'Impact')
-TECHNIQUE_TACTIC = {
-    'T1110': 'Credential Access', 'T1078': 'Initial Access',
-    'T1068': 'Privilege Escalation', 'T1048': 'Exfiltration',
-    'T1485': 'Impact', 'T1565': 'Impact', 'T1190': 'Initial Access',
-    'T1595': 'Reconnaissance', 'T1498': 'Impact',
-    'T1059': 'Execution', 'T1059.007': 'Execution',
-    'T1204': 'Execution',
-}
+# MITRE ATT&CK tactics/techniques come from the rule catalog
+# (single source; includes T1496 and T1562.001). The heatmap
+# shows techniques OBSERVED in incidents; rule/tested coverage
+# lives on the MITRE page, never claimed from observations.
+TACTICS = catalog.TACTICS
+TECHNIQUE_TACTIC = catalog.TECHNIQUE_TACTIC
 
 # Internal category codes stay in the DB/API/filters for compatibility;
 # everything a person sees uses the famous vulnerability name first, with
 # a simple explanation of what happened underneath it.
 CATEGORY_LABELS = {
     'A01': ('Broken Access Control',
-            'someone reached data or pages that are not theirs'),
+            'someone may have reached data or pages that are '
+            'not theirs (probing and enumeration are visible; '
+            'valid-access abuse often is not)'),
     'A02': ('Cryptographic Failures',
-            'secrets or data not protected properly (not visible in logs)'),
+            'secrets or data not protected properly; not '
+            'visible in these logs'),
     'A03': ('Injection',
-            'attacker input was treated as a command or query '
-            '(SQLi, XSS, command injection)'),
+            'input shaped like a command or query (SQLi, XSS, '
+            'command injection); a pattern match is an attempt, '
+            'not proof it worked'),
     'A04': ('Insecure Design',
-            'the feature itself was designed without safety checks '
-            '(only probing visible)'),
+            'the feature itself may lack safety checks; only '
+            'observable shadows (probing, cost abuse, large '
+            'amounts) are visible'),
     'A05': ('Security Misconfiguration',
-            'settings left open or default '
-            '(scanner probing sensitive paths)'),
+            'settings left open or default, where the logs '
+            'show it (scanner probing, public buckets)'),
     'A06': ('Vulnerable and Outdated Components',
-            'old libraries with known flaws (not visible in logs)'),
+            'old libraries with known flaws; no version '
+            'inventory is received, so this is not visible'),
     'A07': ('Identification and Authentication Failures',
-            'weak login checks (brute force, stuffing, spraying)'),
+            'login attacks visible in auth logs (brute force, '
+            'stuffing, spraying, impossible travel)'),
     'A08': ('Software and Data Integrity Failures',
-            'updates or data changed without verification '
-            '(not visible in logs)'),
+            'integrity verdicts the sender reports, such as '
+            'webhook signature failures and duplicate '
+            'deliveries; the update pipeline itself is not '
+            'visible in logs'),
     'A09': ('Security Logging and Monitoring Failures',
-            'attacks happen with nobody watching (this SIEM covers it)'),
+            'sources going silent or erroring; this SIEM '
+            'watches the telemetry it actually receives'),
     'A10': ('Server-Side Request Forgery (SSRF)',
-            'server was tricked into calling internal addresses'),
+            'requests shaped to make the server call internal '
+            'addresses; success is not proven by the log'),
     'DDoS': ('Denial of Service (DDoS)',
-             'flooding the site so real users cannot reach it'),
+             'flooding that may stop real users reaching the '
+             'site; detection only, nothing is blocked'),
 }
 CATEGORY_FILTER_CODES = ('A01', 'A03', 'A04', 'A05', 'A07', 'A08',
                          'A09', 'A10', 'DDoS')
@@ -137,6 +237,24 @@ WEB_CATEGORY_LABELS = {
 
 def category_label(code):
     return CATEGORY_LABELS.get(code or '', (code or '', ''))[0]
+
+
+def category_description(code):
+    return CATEGORY_LABELS.get(code or '', ('', ''))[1]
+
+
+def status_label(status):
+    return cases.STATUS_LABELS.get(status or '', status or '')
+
+
+def classification_label(value):
+    return cases.CLASSIFICATION_LABELS.get(value or '',
+                                           value or '')
+
+
+def owasp_state_label(value):
+    return catalog.OWASP_STATE_LABELS.get(value or '',
+                                          value or '')
 
 
 def web_category_label(code):
@@ -230,6 +348,88 @@ def _spark(values, width=96, height=30):
     return path
 
 
+def _grandfather_ai_rule(app, conn):
+    """Preserve pre-Phase-4 production AI behaviour.
+
+    ai_anomaly now defaults to monitor for fresh deployments.
+    A deployment that already has a production AI artifact, an
+    AI training run, or AI incidents was relying on enforce, so
+    seed an explicit enforce row (audited) instead of silently
+    demoting it on upgrade. Caller commits."""
+    try:
+        # One-time decision at the first Phase 4 startup, marked
+        # in ops_state: a model trained AFTER this phase must go
+        # through monitor + promotion like any new rule, so a
+        # later restart must never re-grandfather it.
+        marker = conn.execute(
+            "SELECT value FROM ops_state "
+            "WHERE key='ai_rule_default_v4'").fetchone()
+        if marker is not None:
+            return
+        row = conn.execute(
+            "SELECT mode FROM rule_modes WHERE rule_id='ai_anomaly'"
+        ).fetchone()
+        if row is not None and row['mode'] == 'enforce':
+            conn.execute(
+                'INSERT OR IGNORE INTO ops_state(key,value,'
+                'updated_at) VALUES(?,?,?)',
+                ('ai_rule_default_v4', 'already-enforce',
+                 dbmod.now_iso()))
+            return
+        has_artifact = os.path.exists(app.config['AI_MODEL_PATH'])
+        has_run = conn.execute(
+            "SELECT 1 FROM training_runs WHERE method='ai' "
+            'LIMIT 1').fetchone() is not None
+        has_incident = conn.execute(
+            "SELECT 1 FROM incidents WHERE method='ai_anomaly' "
+            'LIMIT 1').fetchone() is not None
+        if not (has_artifact or has_run or has_incident):
+            conn.execute(
+                'INSERT OR IGNORE INTO ops_state(key,value,'
+                'updated_at) VALUES(?,?,?)',
+                ('ai_rule_default_v4', 'monitor-default',
+                 dbmod.now_iso()))
+            return
+        # Only grandfather when the monitor row is the one just
+        # seeded by ensure_rule_modes (no promotion history);
+        # an Admin-demoted rule (state_changed_by set) stays.
+        if row is not None:
+            changed = conn.execute(
+                "SELECT state_changed_by, promoted_by FROM "
+                "rule_modes WHERE rule_id='ai_anomaly'"
+            ).fetchone()
+            if changed and (changed['state_changed_by']
+                            or changed['promoted_by']):
+                conn.execute(
+                    'INSERT OR IGNORE INTO ops_state(key,value,'
+                    'updated_at) VALUES(?,?,?)',
+                    ('ai_rule_default_v4', 'admin-set-monitor',
+                     dbmod.now_iso()))
+                return
+        conn.execute(
+            'INSERT INTO rule_modes(rule_id,mode,since,promoted_by,'
+            'promoted_at) VALUES(?,?,?,?,?) '
+            'ON CONFLICT(rule_id) DO UPDATE SET mode=?, '
+            'promoted_by=?, promoted_at=?',
+            ('ai_anomaly', 'enforce', dbmod.now_iso(),
+             'system-grandfather-v4-phase4', dbmod.now_iso(),
+             'enforce', 'system-grandfather-v4-phase4',
+             dbmod.now_iso()))
+        conn.execute(
+            'INSERT OR IGNORE INTO ops_state(key,value,updated_at) '
+            'VALUES(?,?,?)',
+            ('ai_rule_default_v4', 'grandfathered-enforce',
+             dbmod.now_iso()))
+        dbmod.audit(conn, 'system', 'ai_rule_grandfathered',
+                    'existing production AI model/incidents '
+                    'found; ai_anomaly stays Enabled. Fresh '
+                    'deployments start in Monitor.')
+    except Exception:
+        # Never brick startup on the grandfather check; the rule
+        # simply keeps its seeded monitor state.
+        pass
+
+
 def create_app(config=None):
     config = config or {}
     # One persistent data directory holds the database, models and
@@ -242,12 +442,39 @@ def create_app(config=None):
         DATA_DIR=data_dir,
         DB_PATH=db_path,
         LAB_MODE=_env_bool('LAB_MODE', False),
-        COOKIE_SECURE=_env_bool('SIEM_COOKIE_SECURE', False),
+        # Secure cookie auto-on in production (v4 Phase 5): when a
+        # public domain / https public URL is configured the
+        # deployment is behind HTTPS, so default Secure on.
+        # SIEM_COOKIE_SECURE=0 is the explicit dev override (plain
+        # http localhost); =1 forces it on anywhere.
+        COOKIE_SECURE=(
+            _env_bool('SIEM_COOKIE_SECURE', False)
+            if os.environ.get('SIEM_COOKIE_SECURE') not in (None, '')
+            else bool(os.environ.get('SIEM_DOMAIN')
+                      or os.environ.get(
+                          'SIEM_PUBLIC_URL', '').startswith(
+                              'https://'))),
         TRUSTED_PROXIES={p.strip() for p in
                          os.environ.get('SIEM_TRUSTED_PROXIES', '').split(',')
                          if p.strip()},
         INGEST_RATE_PER_MIN=int(os.environ.get('SIEM_INGEST_RATE_PER_MIN', '1000')),
         LOGIN_MAX_ATTEMPTS=int(os.environ.get('SIEM_LOGIN_MAX_ATTEMPTS', '5')),
+        # Per-IP login cap across usernames (password spraying),
+        # in addition to the per-(IP, username) cap above.
+        LOGIN_IP_MAX_ATTEMPTS=int(os.environ.get(
+            'SIEM_LOGIN_IP_MAX_ATTEMPTS', '20')),
+        EXPORT_MAX_ROWS=max(1, int(os.environ.get(
+            'SIEM_EXPORT_MAX_ROWS', '10000'))),
+        SSE_MAX_SECONDS=max(10, int(os.environ.get(
+            'SIEM_SSE_MAX_SECONDS', '300'))),
+        SSE_POLL_SECONDS=max(1, int(os.environ.get(
+            'SIEM_SSE_POLL_SECONDS', '5'))),
+        SSE_MAX_PER_USER=max(1, int(os.environ.get(
+            'SIEM_SSE_MAX_PER_USER', '3'))),
+        SSE_MAX_TOTAL=max(1, int(os.environ.get(
+            'SIEM_SSE_MAX_TOTAL', '32'))),
+        DETECTION_DRAIN_SECONDS=max(5, int(os.environ.get(
+            'SIEM_DETECTION_DRAIN_SECONDS', '30'))),
         SETUP_MAX_ATTEMPTS=int(os.environ.get('SIEM_SETUP_MAX_ATTEMPTS', '5')),
         MODEL_PATH=os.environ.get(
             'SIEM_MODEL_PATH',
@@ -255,7 +482,19 @@ def create_app(config=None):
         AI_MODEL_PATH=os.environ.get(
             'SIEM_AI_MODEL_PATH',
             os.path.join(data_dir, 'models', 'ai_isolation_forest.json')),
+        # Lab artifacts are isolated files (v4 Phase 4): lab
+        # training can never overwrite the production artifacts
+        # above. Empty = derive <prod dir>/lab/<name>.lab.json
+        # from the (possibly test-overridden) production path.
+        LAB_MODEL_PATH=os.environ.get('SIEM_LAB_MODEL_PATH', ''),
+        LAB_AI_MODEL_PATH=os.environ.get(
+            'SIEM_LAB_AI_MODEL_PATH', ''),
         RETENTION_DAYS=int(os.environ.get('SIEM_RETENTION_DAYS', '0')),
+        # Overview auto-refresh poll interval (v4 Phase 2); the
+        # stats endpoint is SQL-aggregated, so 15s stays cheap.
+        OVERVIEW_REFRESH_SECONDS=max(5, min(300, int(
+            os.environ.get('SIEM_OVERVIEW_REFRESH_SECONDS', '15')
+            or '15'))),
         # Production training guardrails + monitor-mode period
         # (v3 Phase 1; see training.py / detection.py).
         TRAIN_MIN_EVENTS=training.min_events(),
@@ -265,6 +504,10 @@ def create_app(config=None):
         # key is required only when channels are used; the worker
         # thread runs unless TESTING or SIEM_NOTIFY_WORKER=0.
         SIEM_ENCRYPTION_KEY=os.environ.get('SIEM_ENCRYPTION_KEY', ''),
+        SIEM_ENCRYPTION_KEY_PREVIOUS=os.environ.get(
+            'SIEM_ENCRYPTION_KEY_PREVIOUS', ''),
+        SIEM_SMTP_ALLOWED_HOSTS=os.environ.get(
+            'SIEM_SMTP_ALLOWED_HOSTS', ''),
         SIEM_PUBLIC_URL=os.environ.get('SIEM_PUBLIC_URL', ''),
         SIEM_DOMAIN=os.environ.get('SIEM_DOMAIN', ''),
         NOTIFY_WORKER=_env_bool('SIEM_NOTIFY_WORKER', True),
@@ -309,8 +552,9 @@ def create_app(config=None):
         **{key: os.environ.get(key, '')
            for key in cases.CONFIG_KEYS},
         # TOTP MFA + step-up (v3 Phase 8; see mfa.py). Default
-        # SIEM_REQUIRE_MFA=off: login is unchanged until an
-        # operator explicitly requires MFA for a role class.
+        # SIEM_REQUIRE_MFA=admin (v4 Phase 5), enforced only when
+        # SIEM_ENCRYPTION_KEY is configured; existing Admins are
+        # forced through enrolment, never locked out.
         **{key: os.environ.get(key, '')
            for key in mfa.CONFIG_KEYS},
         # Operational hardening (v3 Phase 9; see ops.py /
@@ -326,7 +570,17 @@ def create_app(config=None):
     )
     if config:
         app.config.update(config)
-    app.config['SESSION_COOKIE_SECURE'] = app.config['COOKIE_SECURE']
+    if ('COOKIE_SECURE' not in config
+            and os.environ.get('SIEM_COOKIE_SECURE') in (None, '')):
+        # Recompute after overrides so a config-provided domain /
+        # https public URL also turns Secure on.
+        app.config['COOKIE_SECURE'] = bool(
+            app.config.get('SIEM_DOMAIN')
+            or str(app.config.get('SIEM_PUBLIC_URL') or '')
+            .startswith('https://'))
+    if 'SESSION_COOKIE_SECURE' not in config:
+        app.config['SESSION_COOKIE_SECURE'] = \
+            app.config['COOKIE_SECURE']
     if not os.environ.get('SIEM_SECRET_KEY') and not config.get('SECRET_KEY'):
         app.logger.warning('SIEM_SECRET_KEY not set: using an ephemeral key; '
                            'sessions will not survive restart.')
@@ -339,29 +593,35 @@ def create_app(config=None):
     _seed = dbmod.connect(app.config['DB_PATH'])
     try:
         detection.ensure_rule_modes(_seed)
+        _grandfather_ai_rule(app, _seed)
         _seed.commit()
     finally:
         _seed.close()
+    _gates = training.effective_gates(
+        app.config['TRAIN_MIN_EVENTS'],
+        app.config['TRAIN_MIN_SPAN_DAYS'])
+    if _gates['lowered']:
+        app.logger.warning('%s', _gates['warning'])
     app.logger.warning(
         'SIEM database: %s (data dir: %s). Attach a persistent '
         'volume to the data dir or redeploys will wipe it.',
         app.config['DB_PATH'], app.config['DATA_DIR'])
     _bootstrap_admin(app)
+    # Fail closed (pre-push audit): an unrecognised
+    # SIEM_REQUIRE_MFA raises here at startup instead of silently
+    # disabling the requirement.
     _mfa_boot = mfa.resolve_config(
         {key: app.config.get(key) for key in mfa.CONFIG_KEYS})
-    if not _mfa_boot['require_valid']:
-        app.logger.warning(
-            'SIEM_REQUIRE_MFA=%r is not one of off/admin/'
-            'admin_analyst/all; treating it as off so nobody is '
-            'locked out by a typo.', _mfa_boot['require_raw'])
     if _mfa_boot['require'] != 'off' and not \
             notify.encryption_configured(
                 {'encryption_key':
                  app.config.get('SIEM_ENCRYPTION_KEY', '')}):
         app.logger.warning(
             'SIEM_REQUIRE_MFA=%s but SIEM_ENCRYPTION_KEY is not '
-            'set/valid: required users cannot enrol until it is. '
-            'Set it (cli notify-keygen) before requiring MFA.',
+            'set/valid: enrolment is impossible without it, so '
+            'the requirement is NOT enforced (nobody is locked '
+            'out) until the key is set. Generate one with: '
+            'python -m siem_dashboard.cli notify-keygen',
             _mfa_boot['require'])
     # Notification config for enqueue calls inside detection, plus
     # the single lease-guarded delivery worker. Tests never start
@@ -412,10 +672,19 @@ def create_app(config=None):
     if not app.config.get('TESTING'):
         scheduler.install_signal_handlers(app.config['DB_PATH'],
                                           _ops_cfg)
+    app.extensions['sse_registry'] = StreamRegistry(
+        per_user=app.config['SSE_MAX_PER_USER'],
+        total=app.config['SSE_MAX_TOTAL'])
+    app.extensions['ingest_failure_bucket'] = \
+        IngestFailureBucket()
 
-    login_attempts = defaultdict(deque)   # (ip, username) -> timestamps
-    setup_attempts = defaultdict(deque)   # ip -> timestamps
-    ingest_hits = defaultdict(deque)      # key_id -> timestamps
+    # Rate limits are DB-backed (v4 Phase 5, db.rate_limit_*):
+    # consistent across gunicorn workers and restarts, bounded
+    # growth. Bucket keys hash usernames/IPs where they appear.
+    def _rate_bucket(kind, *parts):
+        material = '|'.join(str(x) for x in parts)
+        digest = hashlib.sha256(material.encode()).hexdigest()
+        return f'{kind}:{digest}'
 
     # ------------------------------------------------------------- helpers
     def conn():
@@ -463,9 +732,38 @@ def create_app(config=None):
         resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
         resp.headers.setdefault('Referrer-Policy', 'no-referrer')
         resp.headers.setdefault('X-Frame-Options', 'DENY')
+        resp.headers.setdefault(
+            'Permissions-Policy',
+            'camera=(), microphone=(), geolocation=(), '
+            'payment=(), usb=()')
+        # HSTS only where HTTPS is actually in play (secure cookie
+        # auto-on / domain / https request): sending it over plain
+        # http dev would pin the browser to https://localhost.
+        if (app.config.get('SESSION_COOKIE_SECURE')
+                or app.config.get('SIEM_DOMAIN')
+                or request.is_secure):
+            resp.headers.setdefault(
+                'Strict-Transport-Security',
+                'max-age=31536000; includeSubDomains')
+        # Authenticated (and auth-flow) pages must never be stored
+        # by a shared/browser cache; static assets keep defaults.
+        if (getattr(g, 'user', None) is not None
+                or session.get('user_id')
+                or session.get('mfa_pending_user_id')
+                or request.path in ('/login', '/setup')
+                or request.path.startswith('/mfa/')
+                or request.path.startswith('/account')):
+            if 'Cache-Control' not in resp.headers:
+                resp.headers['Cache-Control'] = 'no-store'
         return resp
 
     app.template_filter('category_label')(category_label)
+    app.template_filter('category_description')(
+        category_description)
+    app.template_filter('status_label')(status_label)
+    app.template_filter('classification_label')(
+        classification_label)
+    app.template_filter('owasp_state_label')(owasp_state_label)
     app.template_filter('web_category_label')(web_category_label)
     app.template_filter('pattern_label')(
         lambda value: (value or '').replace('_', ' '))
@@ -474,14 +772,18 @@ def create_app(config=None):
     def _ctx():
         # Explicit empty state for non-Admins with no assigned
         # target: pages say so instead of looking broken/empty.
-        no_targets = (g.user is not None
-                      and not scopemod.is_admin(g.user)
-                      and not scopemod.visible_target_ids(conn(), g.user))
+        # getattr: error handlers can render before before_request
+        # has populated g.user (e.g. a 500 in early request setup).
+        current_user = getattr(g, 'user', None)
+        no_targets = (current_user is not None
+                      and not scopemod.is_admin(current_user)
+                      and not scopemod.visible_target_ids(
+                          conn(), current_user))
         try:
             geo_attribution = enrich.attribution()
         except Exception:
             geo_attribution = ''
-        return {'user': g.user, 'lab_mode': app.config['LAB_MODE'],
+        return {'user': current_user, 'lab_mode': app.config['LAB_MODE'],
                 'geo_attribution': geo_attribution,
                 'no_targets_assigned': no_targets,
                 'csrf_token': session.get('csrf', ''),
@@ -533,6 +835,9 @@ def create_app(config=None):
                     return {'error': 'authentication required'}, 401
                 return redirect(url_for('mfa_enroll_page'))
             return view(*a, **kw)
+        # Machine-checkable policy (v4 Phase 5): tests compare
+        # these attributes against scope.ROUTE_POLICIES.
+        wrapped._policy_roles = ('Admin', 'Analyst', 'Viewer')
         return wrapped
 
     def role_required(*roles):
@@ -543,6 +848,10 @@ def create_app(config=None):
                 if g.user['role'] not in roles:
                     abort(403)
                 return view(*a, **kw)
+            wrapped._policy_roles = tuple(roles)
+            for attr in ('_policy_csrf', '_policy_stepup'):
+                if getattr(view, attr, None) is not None:
+                    setattr(wrapped, attr, getattr(view, attr))
             return wrapped
         return deco
 
@@ -554,6 +863,11 @@ def create_app(config=None):
             if not hmac.compare_digest(token, session.get('csrf', '')):
                 abort(400, 'bad CSRF token')
             return view(*a, **kw)
+        wrapped._policy_csrf = True
+        # Preserve role annotation from inner decorators (wraps
+        # copies the original view's dict, not the inner wrapper).
+        if getattr(view, '_policy_roles', None) is not None:
+            wrapped._policy_roles = view._policy_roles
         return wrapped
 
     # Landing page per sensitive endpoint: after a step-up the
@@ -572,6 +886,10 @@ def create_app(config=None):
         'honeytoken_create': 'honeytokens_page',
         'honeytoken_delete': 'honeytokens_page',
         'selftest_run': 'selftest_page',
+        'training_promote_lab_ai': 'training_page',
+        'training_promote_lab_statistical': 'training_page',
+        'training_ai': 'training_page',
+        'training_statistical': 'training_page',
     }
 
     def _stepup_gate():
@@ -593,9 +911,7 @@ def create_app(config=None):
             _referrer_path()
             or url_for(_STEPUP_LANDING.get(request.endpoint,
                                            'index')))
-        flash('This action needs a fresh MFA code. Confirm it, '
-              'then repeat the action. / هذا الإجراء يحتاج رمز '
-              'تحقق حديثًا؛ أكّده ثم كرر الإجراء.')
+        flash('This action needs a fresh MFA code. Confirm it, then repeat the action.')
         return redirect(url_for('mfa_stepup', next=nxt))
 
     def stepup_required(view):
@@ -605,6 +921,10 @@ def create_app(config=None):
             if gate is not None:
                 return gate
             return view(*a, **kw)
+        wrapped._policy_stepup = True
+        for attr in ('_policy_roles', '_policy_csrf'):
+            if getattr(view, attr, None) is not None:
+                setattr(wrapped, attr, getattr(view, attr))
         return wrapped
 
     def client_ip():
@@ -651,8 +971,25 @@ def create_app(config=None):
 
     # ------------------------------------------------- MFA (Phase 8)
     def _mfa_cfg():
-        return mfa.resolve_config(
+        cfg = mfa.resolve_config(
             {key: app.config.get(key) for key in mfa.CONFIG_KEYS})
+        # Default require=admin (v4 Phase 5) must never lock out
+        # the only Admin: without an encryption key enrolment is
+        # impossible, so the requirement is not enforced until
+        # the key exists (startup logs a loud warning). With the
+        # key set, a required user is forced through enrolment
+        # after password success instead of being locked out.
+        if cfg['require'] != 'off' and not \
+                notify.encryption_configured(
+                    {'encryption_key':
+                     app.config.get('SIEM_ENCRYPTION_KEY', '')}):
+            cfg = dict(cfg, require='off',
+                       require_blocked_no_key=True)
+        return cfg
+
+    def _previous_keys():
+        return app.config.get(
+            'SIEM_ENCRYPTION_KEY_PREVIOUS', '') or None
 
     def _safe_next(value, default='/'):
         """Same-site path only: no scheme/host, no protocol-
@@ -768,6 +1105,53 @@ def create_app(config=None):
         None = Admin (all targets), else assigned ids only."""
         return scopemod.visible_target_ids(c or conn(), g.user)
 
+    def _quality(c, target_id, kind, detail=''):
+        """Additive ingest data-quality counter (v4 Phase 4).
+        Same transaction as the outcome; a counter failure must
+        never break ingest, so errors are swallowed after a
+        rollback of the counter statement only via savepoint."""
+        try:
+            c.execute('SAVEPOINT quality_counter')
+            analytics.record(c, target_id, kind, detail)
+            c.execute('RELEASE quality_counter')
+        except Exception:
+            try:
+                c.execute('ROLLBACK TO quality_counter')
+                c.execute('RELEASE quality_counter')
+            except Exception:
+                pass
+
+    def _quality_many(c, target_id, items):
+        for kind, detail in items:
+            _quality(c, target_id, kind, detail)
+
+    def _quality_unauthenticated(c, kind, detail=''):
+        """Data-quality counter for unauthenticated ingest
+        failures, coalesced per source IP (pre-push audit):
+        beyond the bucket limit the DB write is skipped so a
+        flood cannot force one write per request. The response
+        to the caller is identical either way."""
+        bucket = app.extensions['ingest_failure_bucket']
+        if bucket.should_record(client_ip()):
+            _quality(c, 0, kind, detail)
+            c.commit()
+
+    def _lab_model_path(kind):
+        """Isolated lab artifact path for 'ai'/'statistical'.
+        Explicit config wins; otherwise derive the lab sibling of
+        the production path so test/operator overrides of the
+        production path can never make lab == production."""
+        if kind == 'ai':
+            configured = app.config.get('LAB_AI_MODEL_PATH')
+            production = app.config['AI_MODEL_PATH']
+        else:
+            configured = app.config.get('LAB_MODEL_PATH')
+            production = app.config['MODEL_PATH']
+        lab = configured or training.lab_path_for(production)
+        if os.path.abspath(lab) == os.path.abspath(production):
+            lab = training.lab_path_for(production)
+        return lab
+
     # ------------------------------------------------- model detectors
     # Production inference (v3 Phase 1): when a model artifact exists
     # it scores every ingested event, LAB_MODE or not. Artifacts are
@@ -794,35 +1178,139 @@ def create_app(config=None):
         _model_cache[kind] = (key, model, error)
         return model, error
 
-    def _run_model_detectors(c, event):
-        """Score one stored event with the trained models, if any.
-        Returns incident ids touched (monitor-mode rules record
-        shadow hits instead and contribute none)."""
-        touched = []
+    def _score_models(event):
+        """Pure model scoring (no DB writes): safe to run outside
+        the detection write transaction so CPU work does not hold
+        SQLite's single writer lock (v4 Phase 5). Returns
+        (ai_flagged, stat_flagged, errors)."""
         row = dict(event)
+        flagged = {'ai': [], 'statistical': []}
+        errors = {}
         ai_model, ai_error = _load_model_cached(
             'ai', app.config['AI_MODEL_PATH'], ai_anomaly.load_model)
         if ai_error:
-            _audit_model_refusal(c, 'ai', ai_error)
+            errors['ai'] = ai_error
         elif ai_model is not None:
             try:
-                flagged = ai_anomaly.evaluate(ai_model, [row])
-                touched += detection.create_ai_incidents(c, flagged)
+                flagged['ai'] = ai_anomaly.evaluate(ai_model, [row])
             except Exception:
                 app.logger.exception('AI detector failed on ingest')
         stat_model, stat_error = _load_model_cached(
-            'statistical', app.config['MODEL_PATH'], anomaly.load_model)
+            'statistical', app.config['MODEL_PATH'],
+            anomaly.load_model)
         if stat_error:
-            _audit_model_refusal(c, 'statistical', stat_error)
+            errors['statistical'] = stat_error
         elif stat_model is not None:
             try:
-                flagged = anomaly.evaluate(stat_model, [row])
-                touched += detection.create_statistical_incidents(
-                    c, flagged)
+                flagged['statistical'] = anomaly.evaluate(
+                    stat_model, [row])
             except Exception:
                 app.logger.exception(
                     'statistical detector failed on ingest')
+        return flagged, errors
+
+    def _run_model_detectors(c, event, prescored=None):
+        """Create model incidents inside the caller's transaction
+        from pre-scored results (scoring itself is _score_models)."""
+        touched = []
+        flagged, errors = prescored or _score_models(event)
+        for kind, error in errors.items():
+            _audit_model_refusal(c, kind, error)
+        if flagged.get('ai'):
+            touched += detection.create_ai_incidents(
+                c, flagged['ai'])
+        if flagged.get('statistical'):
+            touched += detection.create_statistical_incidents(
+                c, flagged['statistical'])
         return touched
+
+    # ------------------------------------------ durable detection
+    # v4 Phase 5: ingest commits the event + a detection_queue row
+    # first (durability before ack, short write transaction), then
+    # detection runs in its own transaction and marks the queue
+    # row done in that same transaction. A crash/failure between
+    # accept and detection leaves a pending row that the next
+    # ingest or startup retries (bounded), instead of losing the
+    # incident or rolling back an accepted event. The response
+    # contract is unchanged: 202 with the incident ids detection
+    # touched for this event (empty if detection is queued for
+    # retry after a failure).
+    def _process_detection(c, event_row_id):
+        event = c.execute('SELECT * FROM events WHERE id=?',
+                          (event_row_id,)).fetchone()
+        if event is None:
+            c.execute(
+                "UPDATE detection_queue SET status='failed', "
+                "last_error='event missing', processed_at=? "
+                'WHERE event_row_id=?',
+                (dbmod.now_iso(), event_row_id))
+            c.commit()
+            return []
+        prescored = _score_models(event)
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            queue = c.execute(
+                'SELECT status FROM detection_queue '
+                'WHERE event_row_id=?',
+                (event_row_id,)).fetchone()
+            if queue is None or queue['status'] != 'pending':
+                c.rollback()
+                return []
+            enrich.enrich_event(c, event)
+            event = c.execute('SELECT * FROM events WHERE id=?',
+                              (event_row_id,)).fetchone()
+            cases.note_activity(
+                c, event['target_id'], event['service'] or '')
+            incident_ids = evaluate_event(c, event)
+            incident_ids += _run_model_detectors(
+                c, event, prescored=prescored)
+            c.execute(
+                "UPDATE detection_queue SET status='done', "
+                'attempts=attempts+1, processed_at=? '
+                'WHERE event_row_id=?',
+                (dbmod.now_iso(), event_row_id))
+            c.commit()
+            return [i for i in incident_ids if i is not None]
+        except Exception as exc:
+            c.rollback()
+            app.logger.exception(
+                'detection failed for event row %s; queued for '
+                'retry', event_row_id)
+            try:
+                c.execute(
+                    'UPDATE detection_queue SET '
+                    'attempts=attempts+1, last_error=?, '
+                    "status=CASE WHEN attempts+1>=5 THEN 'failed' "
+                    "ELSE 'pending' END WHERE event_row_id=?",
+                    (type(exc).__name__, event_row_id))
+                dbmod.audit(
+                    c, 'system', 'detection_failed',
+                    f'event_row={event_row_id} '
+                    f'error={type(exc).__name__}')
+                c.commit()
+            except Exception:
+                c.rollback()
+            return []
+
+    def _drain_detection_queue(c, limit=10):
+        """Process oldest pending detections (bounded); returns
+        {event_row_id: [incident ids]}. Ordering is by event row
+        id, matching accept order."""
+        try:
+            # Done rows are bookkeeping only; prune after 7 days
+            # so the queue cannot grow one row per event forever.
+            c.execute(
+                "DELETE FROM detection_queue WHERE status='done' "
+                "AND processed_at < datetime('now','-7 days')")
+            c.commit()
+            pending = [r['event_row_id'] for r in c.execute(
+                "SELECT event_row_id FROM detection_queue "
+                "WHERE status='pending' "
+                'ORDER BY event_row_id LIMIT ?', (limit,))]
+        except Exception:
+            return {}
+        return {row_id: _process_detection(c, row_id)
+                for row_id in pending}
 
     _refused_artifacts = set()
 
@@ -862,12 +1350,10 @@ def create_app(config=None):
         token = request.form.get('csrf_token', '')
         if not hmac.compare_digest(token, session.get('csrf', '')):
             abort(400, 'bad CSRF token')
-        key = client_ip()
-        now = time.time()
-        attempts = setup_attempts[key]
-        while attempts and attempts[0] < now - 900:
-            attempts.popleft()
-        if len(attempts) >= app.config['SETUP_MAX_ATTEMPTS']:
+        bucket = _rate_bucket('setup', client_ip())
+        if dbmod.rate_limit_count(
+                conn(), bucket, 900) >= \
+                app.config['SETUP_MAX_ATTEMPTS']:
             return render_template(
                 'setup.html',
                 error='Too many setup attempts; wait and retry.'), 429
@@ -878,7 +1364,9 @@ def create_app(config=None):
         if not error and password != confirm:
             error = 'Passwords do not match.'
         if error:
-            attempts.append(now)
+            c = conn()
+            dbmod.rate_limit_record(c, bucket, 900)
+            c.commit()
             return render_template('setup.html', error=error), 400
         c = conn()
         try:
@@ -889,7 +1377,7 @@ def create_app(config=None):
             cur = c.execute(
                 'INSERT INTO users(username,password_hash,role,created_at) '
                 'VALUES(?,?,?,?)',
-                (username, generate_password_hash(password), 'Admin',
+                (username, hash_password(password), 'Admin',
                  dbmod.now_iso()))
             user = c.execute('SELECT * FROM users WHERE id=?',
                              (cur.lastrowid,)).fetchone()
@@ -899,7 +1387,8 @@ def create_app(config=None):
         except Exception:
             c.rollback()
             raise
-        setup_attempts.pop(key, None)
+        dbmod.rate_limit_clear(c, bucket)
+        c.commit()
         flash('Admin account created. Create a target next, then connect '
               'the website connector with its one-time API key.')
         # Same gate as login: with SIEM_REQUIRE_MFA covering Admin
@@ -914,26 +1403,42 @@ def create_app(config=None):
             token = request.form.get('csrf_token', '')
             if not hmac.compare_digest(token, session.get('csrf', '')):
                 abort(400, 'bad CSRF token')
-            key = (client_ip(), username)
-            now = time.time()
-            attempts = login_attempts[key]
-            while attempts and attempts[0] < now - 300:
-                attempts.popleft()
-            if len(attempts) >= app.config['LOGIN_MAX_ATTEMPTS']:
-                return render_template('login.html',
-                                       error='Too many attempts; wait and retry.'), 429
-            user = conn().execute(
+            c = conn()
+            ip = client_ip()
+            user_bucket = _rate_bucket(
+                'login-user', ip, username.lower())
+            ip_bucket = _rate_bucket('login-ip', ip)
+            if (dbmod.rate_limit_count(c, user_bucket, 300)
+                    >= app.config['LOGIN_MAX_ATTEMPTS']
+                    or dbmod.rate_limit_count(c, ip_bucket, 300)
+                    >= app.config['LOGIN_IP_MAX_ATTEMPTS']):
+                return render_template(
+                    'login.html',
+                    error='Too many attempts; wait and retry.'), 429
+            user = c.execute(
                 'SELECT * FROM users WHERE lower(username)=lower(?)',
                 (username,)).fetchone()
-            if user and not user['disabled'] and check_password_hash(
-                    user['password_hash'], password):
-                login_attempts.pop(key, None)
+            # Timing equalisation: always run one scrypt verify,
+            # against a dummy hash when the user is missing or
+            # disabled, so response time does not reveal whether
+            # the username exists.
+            stored = (user['password_hash']
+                      if user is not None and not user['disabled']
+                      else _dummy_hash())
+            password_ok = check_password_hash(stored, password)
+            if user is not None and not user['disabled'] \
+                    and password_ok:
+                dbmod.rate_limit_clear(c, user_bucket)
+                c.commit()
                 nxt = _safe_next(request.args.get('next', ''),
                                  url_for('index'))
                 return _post_password(user, nxt)
-            attempts.append(now)
-            return render_template('login.html',
-                                   error='Invalid username or password.'), 401
+            dbmod.rate_limit_record(c, user_bucket, 300)
+            dbmod.rate_limit_record(c, ip_bucket, 300)
+            c.commit()
+            return render_template(
+                'login.html',
+                error='Invalid username or password.'), 401
         if _user_count() == 0:
             return redirect(url_for('setup'))
         return render_template('login.html', error=None)
@@ -987,9 +1492,17 @@ def create_app(config=None):
                 c.commit()
                 user = c.execute('SELECT * FROM users WHERE id=?',
                                  (g.user['id'],)).fetchone()
+                _stepup_at = session.get('mfa_stepup_at')
                 _start_session(
                     user,
                     mfa_verified=bool(session.get('mfa_verified')))
+                # Changing credentials must not mint a fresh MFA
+                # step-up proof (pre-push audit): keep the
+                # original proof time, however stale it is.
+                if _stepup_at:
+                    session['mfa_stepup_at'] = _stepup_at
+                else:
+                    session.pop('mfa_stepup_at', None)
                 flash('Username changed. Other sessions were signed out.')
             elif action == 'change_password':
                 new = request.form.get('new', '')
@@ -1006,14 +1519,19 @@ def create_app(config=None):
                 c.execute(
                     'UPDATE users SET password_hash=?, '
                     'session_version=session_version+1 WHERE id=?',
-                    (generate_password_hash(new), g.user['id']))
+                    (hash_password(new), g.user['id']))
                 dbmod.audit(c, g.user['username'], 'password_change')
                 c.commit()
                 user = c.execute('SELECT * FROM users WHERE id=?',
                                  (g.user['id'],)).fetchone()
+                _stepup_at = session.get('mfa_stepup_at')
                 _start_session(
                     user,
                     mfa_verified=bool(session.get('mfa_verified')))
+                if _stepup_at:
+                    session['mfa_stepup_at'] = _stepup_at
+                else:
+                    session.pop('mfa_stepup_at', None)
                 flash('Password changed. Other sessions were signed out.')
             else:
                 abort(400, 'unknown account action')
@@ -1070,10 +1588,28 @@ def create_app(config=None):
         if user is None:
             return redirect(url_for('login'))
         c = conn()
+        if not pending_mode:
+            # Voluntary enrolment from a live session requires
+            # current-password re-entry (pre-push audit): a
+            # hijacked session alone must not be able to attach
+            # an attacker's authenticator. Forced enrolment
+            # (pending session) just proved the password at
+            # login, so it is not asked again.
+            if not check_password_hash(
+                    user['password_hash'],
+                    request.form.get('password', '')):
+                mfa.audit(c, user['username'],
+                          'mfa_enrollment_start_failed',
+                          'bad_password')
+                c.commit()
+                flash('Current password is wrong; MFA enrolment '
+                      'was not started.')
+                return redirect(url_for('mfa_page'))
         try:
             secret, uri = mfa.begin_enrollment(
                 c, user, app.config.get('SIEM_ENCRYPTION_KEY', ''),
-                _mfa_cfg()['issuer'])
+                _mfa_cfg()['issuer'],
+                previous_keys=_previous_keys())
         except mfa.MfaError as exc:
             c.rollback()
             flash(str(exc))
@@ -1108,7 +1644,8 @@ def create_app(config=None):
         try:
             codes = mfa.confirm_enrollment(
                 c, user, request.form.get('code', ''),
-                app.config.get('SIEM_ENCRYPTION_KEY', ''))
+                app.config.get('SIEM_ENCRYPTION_KEY', ''),
+                previous_keys=_previous_keys())
         except mfa.MfaError as exc:
             c.rollback()
             mfa.record_attempt(c, user['id'], client_ip(), False)
@@ -1162,7 +1699,8 @@ def create_app(config=None):
         result = mfa.verify(
             c, user['id'], request.form.get('code', ''),
             app.config.get('SIEM_ENCRYPTION_KEY', ''),
-            client_ip(), _mfa_cfg())
+            client_ip(), _mfa_cfg(),
+            previous_keys=_previous_keys())
         if not result['ok']:
             mfa.audit(c, user['username'], 'mfa_login_failed',
                       'rate_limited' if result['rate_limited']
@@ -1197,7 +1735,8 @@ def create_app(config=None):
         result = mfa.verify(
             c, g.user['id'], request.form.get('code', ''),
             app.config.get('SIEM_ENCRYPTION_KEY', ''),
-            client_ip(), _mfa_cfg())
+            client_ip(), _mfa_cfg(),
+            previous_keys=_previous_keys())
         if not result['ok']:
             mfa.audit(c, g.user['username'], 'mfa_stepup_failed',
                       'rate_limited' if result['rate_limited']
@@ -1231,7 +1770,8 @@ def create_app(config=None):
         result = mfa.verify(
             c, g.user['id'], request.form.get('code', ''),
             app.config.get('SIEM_ENCRYPTION_KEY', ''),
-            client_ip(), _mfa_cfg())
+            client_ip(), _mfa_cfg(),
+            previous_keys=_previous_keys())
         if not result['ok']:
             mfa.audit(c, g.user['username'],
                       'mfa_sensitive_action_failed',
@@ -1321,7 +1861,7 @@ def create_app(config=None):
                 c.execute(
                     'INSERT INTO users(username,password_hash,role,created_at) '
                     'VALUES(?,?,?,?)',
-                    (username, generate_password_hash(password), role,
+                    (username, hash_password(password), role,
                      dbmod.now_iso()))
                 dbmod.audit(c, actor, 'user_created', f'{username} ({role})')
                 c.commit()
@@ -1385,7 +1925,7 @@ def create_app(config=None):
                 c.execute(
                     'UPDATE users SET password_hash=?, '
                     'session_version=session_version+1 WHERE id=?',
-                    (generate_password_hash(password), user_id))
+                    (hash_password(password), user_id))
                 dbmod.audit(c, actor, 'user_password_reset',
                             target['username'])
                 c.commit()
@@ -1452,47 +1992,67 @@ def create_app(config=None):
         api_key = request.headers.get('X-API-Key', '')
         timestamp = request.headers.get('X-Timestamp', '')
         signature = request.headers.get('X-Signature', '')
+        # Credential failures share one message (v4 Phase 5) so
+        # probing cannot distinguish unknown/revoked keys, wrong
+        # secrets and bad signatures; the internal data-quality
+        # counter still records the precise reason for Admins.
         if '.' not in api_key:
-            return {'error': 'missing or malformed API key'}, 401
+            _quality_unauthenticated(
+                c, 'dropped_auth', 'malformed_api_key')
+            return {'error': 'invalid API key'}, 401
         key_id, secret = api_key.split('.', 1)
         target = c.execute(
             'SELECT * FROM targets WHERE key_id=? AND revoked=0',
             (key_id,)).fetchone()
         if target is None:
-            return {'error': 'unknown or revoked API key'}, 401
+            _quality_unauthenticated(
+                c, 'dropped_auth', 'unknown_or_revoked_key')
+            return {'error': 'invalid API key'}, 401
         digest = hashlib.sha256(
             (target['key_salt'] + secret).encode()).hexdigest()
         if not hmac.compare_digest(digest, target['key_hash']):
+            _quality_unauthenticated(
+                c, 'dropped_auth', 'invalid_api_key')
             return {'error': 'invalid API key'}, 401
         # anti-replay: timestamp within 5 minutes
         try:
             ts = int(timestamp)
         except ValueError:
+            _quality_unauthenticated(
+                c, 'dropped_auth', 'bad_x_timestamp')
             return {'error': 'bad X-Timestamp'}, 400
         if abs(time.time() - ts) > 300:
+            _quality_unauthenticated(
+                c, 'dropped_auth', 'anti_replay_window')
             return {'error': 'timestamp outside anti-replay window'}, 400
         body = request.get_data(cache=True) or b''
         expected = hmac.new(api_key.encode(),
                             timestamp.encode() + b'.' + body,
                             hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected, signature):
-            return {'error': 'bad signature'}, 401
-        # per-key rate limit
-        now = time.time()
-        hits = ingest_hits[key_id]
-        while hits and hits[0] < now - 60:
-            hits.popleft()
-        if len(hits) >= app.config['INGEST_RATE_PER_MIN']:
+            _quality_unauthenticated(
+                c, 'dropped_auth', 'bad_signature')
+            return {'error': 'invalid API key'}, 401
+        # Per-key rate limit, DB-backed and serialized with
+        # BEGIN IMMEDIATE so both gunicorn workers share one
+        # budget and a restart does not reset it.
+        c.execute('BEGIN IMMEDIATE')
+        allowed = dbmod.rate_limit_hit(
+            c, f'ingest:{key_id}',
+            app.config['INGEST_RATE_PER_MIN'], 60)
+        if not allowed:
             dbmod.bump(c, 'dropped_events')
+            _quality(c, target['id'], 'dropped_rate_limit')
             c.commit()
             return {'error': 'rate limit exceeded'}, 429
-        hits.append(now)
+        c.commit()
         try:
             payload = json.loads(body.decode('utf-8'))
             if not isinstance(payload, dict):
                 raise ValueError('payload must be an object')
         except (ValueError, UnicodeDecodeError):
             dbmod.bump(c, 'parse_errors')
+            _quality(c, target['id'], 'parse_error', 'invalid_json')
             c.commit()
             return {'error': 'invalid JSON'}, 400
         # Contract v2.1 web fields: classify transiently on decoded
@@ -1508,6 +2068,24 @@ def create_app(config=None):
             phase10.decoy_key_hash(honeytoken_key)
             if isinstance(honeytoken_key, str) and honeytoken_key
             else '')
+        # v4 Phase 3 optional correlation ids (additive; absent =
+        # previous behaviour). A raw session_id is a credential:
+        # only its SHA-256 hash is stored, extracted here before
+        # redaction like the decoy key. request_id is a plain
+        # correlation attribute, bounded and redacted.
+        raw_session = payload.get('session_id')
+        if isinstance(raw_session, str) and len(raw_session) > 256:
+            _quality(c, target['id'], 'parse_error',
+                     'field_too_long:session_id')
+            c.commit()
+            return {'error': 'field session_id too long'}, 400
+        session_id_hash = (
+            hashlib.sha256(raw_session.encode()).hexdigest()
+            if isinstance(raw_session, str) and raw_session
+            else '')
+        raw_request = payload.get('request_id')
+        request_id = (redact_text(raw_request)[:128]
+                      if isinstance(raw_request, str) else '')
         payload = redact_mapping(payload)
         # payload target_id is NEVER trusted. payload source_ip is
         # accepted only from this HMAC-authenticated connector and
@@ -1517,24 +2095,48 @@ def create_app(config=None):
         event_type = str(payload.get('event_type', ''))
         if not event_id or event_type not in EVENT_TYPES:
             dbmod.bump(c, 'parse_errors')
+            if not event_id:
+                _quality(c, target['id'], 'missing_field',
+                         'event_id')
+            if not event_type:
+                _quality(c, target['id'], 'missing_field',
+                         'event_type')
+            elif event_type not in EVENT_TYPES:
+                _quality(c, target['id'], 'unknown_event_type',
+                         event_type)
             c.commit()
             return {'error': 'event_id and a known event_type are required'}, 400
         for field, limit in FIELD_LIMITS.items():
             if len(str(payload.get(field, ''))) > limit:
+                _quality(c, target['id'], 'parse_error',
+                         f'field_too_long:{field}')
+                c.commit()
                 return {'error': f'field {field} too long'}, 400
         if isinstance(payload.get('query_params'), dict) and (
                 len(payload['query_params']) > webdetect.MAX_PARAMS
                 or any(len(str(k)) > webdetect.MAX_PARAM_NAME
                        or len(str(v)) > webdetect.MAX_VALUE_SCAN
                        for k, v in payload['query_params'].items())):
+            _quality(c, target['id'], 'parse_error',
+                     'query_params_too_large')
+            c.commit()
             return {'error': 'query_params too large'}, 400
-        ts_iso = str(payload.get('timestamp') or dbmod.now_iso())[:40]
+        raw_ts = payload.get('timestamp')
+        ts_iso = str(raw_ts or dbmod.now_iso())[:40]
         try:
-            datetime.fromisoformat(ts_iso.replace('Z', '+00:00'))
+            event_dt = datetime.fromisoformat(
+                ts_iso.replace('Z', '+00:00'))
+            if event_dt.tzinfo is None:
+                event_dt = event_dt.replace(tzinfo=timezone.utc)
         except ValueError:
+            _quality(c, target['id'], 'invalid_timestamp')
+            c.commit()
             return {'error': 'bad event timestamp'}, 400
         rows_returned = payload.get('rows_returned')
         if rows_returned is not None and not isinstance(rows_returned, int):
+            _quality(c, target['id'], 'parse_error',
+                     'rows_returned_not_integer')
+            c.commit()
             return {'error': 'rows_returned must be an integer'}, 400
         connection_ip = client_ip()
         cur = c.execute(
@@ -1548,8 +2150,8 @@ def create_app(config=None):
                operation_type,resource_name,resource_hash,metric_name,
                metric_value,amount_bucket,operation_fingerprint,
                usage_units,usage_unit_kind,cost_estimate,
-               honeytoken_key_hash)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               honeytoken_key_hash,session_id_hash,request_id)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (event_id, target['id'], ts_iso, dbmod.now_iso(),
              str(payload.get('username', '')),
              actor_ip(payload, connection_ip), connection_ip, event_type,
@@ -1574,27 +2176,46 @@ def create_app(config=None):
              svc['metric_value'], svc['amount_bucket'],
              svc['operation_fingerprint'], svc['usage_units'],
              svc['usage_unit_kind'], svc['cost_estimate'],
-             honeytoken_key_hash))
+             honeytoken_key_hash, session_id_hash, request_id))
         if cur.rowcount == 0:  # duplicate event_id: idempotent
+            _quality(c, target['id'], 'duplicate')
             c.commit()
+            # A connector retry after a crash may find detection
+            # still queued; drain it (bounded) before answering.
+            _drain_detection_queue(c, limit=10)
             return {'status': 'duplicate', 'event_id': event_id}, 200
-        event = c.execute('SELECT * FROM events WHERE event_id=?',
-                          (event_id,)).fetchone()
-        # Phase 4 enrichment (local MMDB, cache-first, fail-open):
-        # absent databases/private IPs leave the event untouched.
-        enrich.enrich_event(c, event)
-        event = c.execute('SELECT * FROM events WHERE event_id=?',
-                          (event_id,)).fetchone()
-        # Phase 7: auto-discover this service as an (unconfirmed)
-        # asset and auto-resolve any open silence incident for it
-        # now that activity resumed, in the ingest transaction.
-        cases.note_activity(c, target['id'], svc['service'])
-        incident_ids = evaluate_event(c, event)
-        incident_ids += _run_model_detectors(c, event)
+        event_row_id = cur.lastrowid
+        # Data-quality counters for the accepted event, in the
+        # same transaction (additive; contract unchanged).
+        _quality_items = [('accepted', '')]
+        for _field in ('username', 'outcome', 'service',
+                       'source_ip'):
+            if not str(payload.get(_field) or '').strip():
+                _quality_items.append(('missing_field', _field))
+        if not raw_ts:
+            _quality_items.append(('missing_field', 'timestamp'))
+        _lag_s = (datetime.now(timezone.utc)
+                  - event_dt).total_seconds()
+        if _lag_s > 300:
+            _quality_items.append(('late_arriving', ''))
+        elif _lag_s < -300:
+            _quality_items.append(('future_timestamp', ''))
+        _quality_many(c, target['id'], _quality_items)
+        # Durable accept: event + detection queue row + counters
+        # commit together, before any detection work or ack.
+        c.execute(
+            'INSERT OR IGNORE INTO detection_queue'
+            '(event_row_id,status,created_at) '
+            "VALUES(?,'pending',?)",
+            (event_row_id, dbmod.now_iso()))
         c.execute('UPDATE targets SET last_used_at=? WHERE id=?',
                   (dbmod.now_iso(), target['id']))
         dbmod.bump(c, 'ingested_events')
         c.commit()
+        # Detection in its own transaction(s), oldest first so a
+        # previously queued event is never overtaken unboundedly.
+        results = _drain_detection_queue(c, limit=10)
+        incident_ids = results.get(event_row_id, [])
         # Phase 4 reputation: only when an incident was created/
         # touched, after commit, fail-open with a <=3s external
         # timeout. Monitor-mode hits create no incident and trigger
@@ -1646,88 +2267,166 @@ def create_app(config=None):
                            'skew_warning': bool(skew_warning)})
         return health
 
-    def _soc_stats(c, window, scope):
-        """Every Live-page statistic, from real DB rows in the window.
+    def _soc_stats(c, window, scope, heat_tz='utc'):
+        """Every Overview statistic, aggregated in SQL (v4 Phase 2).
 
         Events are windowed by received_at, incidents by first_seen.
-        Percentages always carry their definition in the template.
-        ``scope`` is required (Phase 2): every event, incident,
-        target, KPI, facet and aggregate below is computed only from
-        rows in scope. Global ingest counters (dropped/parse/
-        ingested) cannot be split per target, so they are shown to
-        Admins only and are None for scoped users (DECISIONS #13).
+        No full-history row loads: every figure below is a bounded
+        aggregate (COUNT/SUM/GROUP BY/LIMIT) over the selected
+        window plus a few all-time counters, so the 15s refresh
+        stays cheap as history grows. Percentages always carry
+        their definition in the template. ``scope`` is required:
+        every aggregate is computed only from rows in scope.
+        Global ingest counters (dropped/parse/ingested) cannot be
+        split per target, so they are shown to Admins only and are
+        None for scoped users (DECISIONS #13). ``heat_tz`` is
+        'utc' or a fixed '+HH:MM'/'-HH:MM' offset for the
+        weekday x hour heatmap only.
         """
         now = datetime.now(timezone.utc)
         window_s = WINDOWS[window]
         cutoff = now - timedelta(seconds=window_s) if window_s else None
+        cutoff_iso = (cutoff.isoformat(timespec='seconds')
+                      if cutoff else None)
         counters = dbmod.counters(c) if scope is None else None
         health = _target_health(c, scope)
         target_names = {h['id']: h['name'] for h in health}
 
-        ev_clause, ev_params = scopemod.clause('target_id', scope)
+        clause, params = scopemod.clause('target_id', scope)
         # Phase 10: pipeline self-test data never enters KPIs.
-        ev_clause += (' AND COALESCE(target_id,-1) NOT IN '
-                      '(SELECT id FROM targets WHERE is_selftest=1)')
-        events = [dict(r) for r in c.execute(
-            'SELECT id,target_id,ts,received_at,username,source_ip,'
-            'event_type,http_status,synthetic,web_category,path_template,service '
-            f'FROM events WHERE {ev_clause} '
-            'ORDER BY received_at, id', ev_params)]
-        incidents = [dict(r) for r in c.execute(
-            f'SELECT * FROM incidents WHERE {ev_clause} '
-            'ORDER BY first_seen, id', ev_params)]
-        for e in events:
-            e['_at'] = _parse_ts(e['received_at'])
-        for i in incidents:
-            i['_at'] = _parse_ts(i['first_seen'])
-            i['target_name'] = target_names.get(i['target_id'], '—')
-        ev = [e for e in events if e['_at'] and
-              (cutoff is None or e['_at'] >= cutoff)]
-        inc = [i for i in incidents if i['_at'] and
-               (cutoff is None or i['_at'] >= cutoff)]
-        total_ev, total_inc = len(ev), len(inc)
-        open_inc = [i for i in incidents if i['disposition'] == 'OPEN']
-        active_inc = [i for i in incidents
-                      if i['disposition'] in ('OPEN', 'INVESTIGATING')]
+        clause += (' AND COALESCE(target_id,-1) NOT IN '
+                   '(SELECT id FROM targets WHERE is_selftest=1)')
+        # Window predicates. Rows with unparseable timestamps are
+        # excluded from window statistics (as before), never
+        # counted by lexicographic accident.
+        ev_win = clause + " AND strftime('%s',received_at) IS NOT NULL"
+        ev_win_params = list(params)
+        inc_win = clause + " AND strftime('%s',first_seen) IS NOT NULL"
+        inc_win_params = list(params)
+        if cutoff_iso:
+            ev_win += ' AND received_at>=?'
+            ev_win_params.append(cutoff_iso)
+            inc_win += ' AND first_seen>=?'
+            inc_win_params.append(cutoff_iso)
 
-        # ---- time buckets (30) for velocity + severity trend -------------
+        def one(sql, sql_params):
+            return c.execute(sql, sql_params).fetchone()
+
+        def rows(sql, sql_params):
+            return c.execute(sql, sql_params).fetchall()
+
+        # ---- headline counts -------------------------------------------
+        ev_tot = one(
+            'SELECT COUNT(*) n, '
+            "SUM(CASE WHEN event_type='login_failed' THEN 1 ELSE 0 END) failed, "
+            "SUM(CASE WHEN event_type='login_success' THEN 1 ELSE 0 END) success, "
+            'SUM(synthetic) synthetic '
+            f'FROM events WHERE {ev_win}', ev_win_params)
+        total_ev = ev_tot['n'] or 0
+        failed_total = ev_tot['failed'] or 0
+        auth_success = ev_tot['success'] or 0
+        synthetic_n = ev_tot['synthetic'] or 0
+        events_all = one(f'SELECT COUNT(*) n FROM events WHERE {clause}',
+                         params)['n']
+        inc_tot = one(
+            'SELECT COUNT(*) n, AVG(risk_score) mean_risk, '
+            'SUM(synthetic) synthetic '
+            f'FROM incidents WHERE {inc_win}', inc_win_params)
+        total_inc = inc_tot['n'] or 0
+        # Open/active are all-time queue state, not window state.
+        status_expr = cases.status_sql()
+        queue = one(
+            f"SELECT SUM({status_expr}='NEW') open_n, "
+            f"SUM({status_expr} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING')) active_n, "
+            f"SUM({status_expr}='NEW' AND severity IN "
+            "('critical','high')) crit_high_open, "
+            f"SUM({status_expr} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING') AND "
+            "severity='critical') critical_active, "
+            f"MAX(CASE WHEN {status_expr} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING') "
+            "THEN risk_score END) max_open_risk, "
+            f"AVG(CASE WHEN {status_expr} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING') "
+            "THEN risk_score END) mean_open_risk, "
+            f"MIN(CASE WHEN {status_expr} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING') "
+            "THEN first_seen END) oldest_open "
+            f'FROM incidents WHERE {clause}', params)
+        open_n = queue['open_n'] or 0
+        active_n = queue['active_n'] or 0
+        crit_high_open = queue['crit_high_open'] or 0
+        critical_active = queue['critical_active'] or 0
+
+        # ---- time buckets (30) for velocity + severity trend -----------
         if window_s:
             span_s, start = window_s, cutoff
         else:
-            stamps = [e['_at'] for e in ev] + [i['_at'] for i in inc]
+            first_ev = one(
+                'SELECT MIN(received_at) m FROM events '
+                f'WHERE {ev_win}', ev_win_params)['m']
+            first_inc = one(
+                'SELECT MIN(first_seen) m FROM incidents '
+                f'WHERE {inc_win}', inc_win_params)['m']
+            stamps = [t for t in (_parse_ts(first_ev),
+                                  _parse_ts(first_inc)) if t]
             start = min(stamps) if stamps else now - timedelta(hours=1)
             span_s = max(60, (now - start).total_seconds())
         n_buckets = 30
         bucket_s = span_s / n_buckets
-
-        def bucket_idx(ts):
-            idx = int((ts - start).total_seconds() // bucket_s)
-            return idx if 0 <= idx < n_buckets else None
-
+        start_epoch = int(start.timestamp())
         total_b = [0] * n_buckets
         failed_b = [0] * n_buckets
+        for r in rows(
+                "SELECT CAST((strftime('%s',received_at)-?)/? "
+                'AS INTEGER) b, COUNT(*) n, '
+                "SUM(event_type='login_failed') f "
+                f'FROM events WHERE {ev_win} GROUP BY b',
+                [start_epoch, bucket_s] + ev_win_params):
+            if r['b'] is not None and 0 <= r['b'] < n_buckets:
+                total_b[r['b']] = r['n']
+                failed_b[r['b']] = r['f'] or 0
         inc_b = [0] * n_buckets
         sev_b = {s: [0] * n_buckets for s in SEVERITIES}
-        for e in ev:
-            idx = bucket_idx(e['_at'])
-            if idx is None:
+        for r in rows(
+                "SELECT CAST((strftime('%s',first_seen)-?)/? "
+                'AS INTEGER) b, severity, COUNT(*) n '
+                f'FROM incidents WHERE {inc_win} '
+                'GROUP BY b, severity',
+                [start_epoch, bucket_s] + inc_win_params):
+            if r['b'] is None or not 0 <= r['b'] < n_buckets:
                 continue
-            total_b[idx] += 1
-            if e['event_type'] == 'login_failed':
-                failed_b[idx] += 1
-        for i in inc:
-            idx = bucket_idx(i['_at'])
-            if idx is None:
-                continue
-            inc_b[idx] += 1
-            if i['severity'] in sev_b:
-                sev_b[i['severity']][idx] += 1
+            inc_b[r['b']] += r['n']
+            if r['severity'] in sev_b:
+                sev_b[r['severity']][r['b']] = r['n']
         bucket_label = (f'{bucket_s:.0f}s buckets' if bucket_s < 120
                         else f'{bucket_s / 60:.0f}m buckets')
         window_label = {'15m': 'last 15 minutes', '1h': 'last 1 hour',
                         '24h': 'last 24 hours',
                         'all': 'all recorded data'}[window]
-        paths = _series_paths([total_b, failed_b, inc_b])
+        # Previous-period overlay (v4 Phase 4): the same bucket
+        # shape for the window immediately before this one, so
+        # the event rate has a baseline. All-time has no previous
+        # period and says so instead of inventing one.
+        prev_b = [0] * n_buckets
+        prev_total = None
+        if window_s:
+            prev_start = start - timedelta(seconds=window_s)
+            prev_clause = clause + (
+                " AND strftime('%s',received_at) IS NOT NULL "
+                'AND received_at>=? AND received_at<?')
+            for r in rows(
+                    "SELECT CAST((strftime('%s',received_at)-?)/? "
+                    'AS INTEGER) b, COUNT(*) n FROM events '
+                    f'WHERE {prev_clause} GROUP BY b',
+                    [int(prev_start.timestamp()), bucket_s] + params
+                    + [prev_start.isoformat(timespec='seconds'),
+                       start.isoformat(timespec='seconds')]):
+                if r['b'] is not None and 0 <= r['b'] < n_buckets:
+                    prev_b[r['b']] = r['n']
+            prev_total = sum(prev_b)
+        paths = _series_paths([total_b, failed_b, inc_b, prev_b])
         chart = {
             'label': f'{window_label} · {bucket_label}',
             'total_window': sum(total_b), 'failed_window': sum(failed_b),
@@ -1742,7 +2441,18 @@ def create_app(config=None):
                 {'name': 'Incidents created', 'color': '#60a5fa',
                  'path': paths[2][0], 'area': '',
                  'x': paths[2][2], 'y': paths[2][3]},
+                {'name': 'Previous period (all events)',
+                 'color': '#8fa3a8',
+                 'path': paths[3][0] if prev_total is not None
+                 else '', 'area': '',
+                 'x': paths[3][2], 'y': paths[3][3]},
             ],
+            'previous_total': prev_total,
+            'previous_note': (
+                f'Previous period: {prev_total} events in the '
+                'equal-length window before this one (dashed).'
+                if prev_total is not None else
+                'No previous period for the all-time window.'),
         }
         # Severity trend: stacked cumulative areas, low at the bottom.
         cumulative, running = [], [0] * n_buckets
@@ -1758,8 +2468,12 @@ def create_app(config=None):
         sev_trend.reverse()  # paint critical band last (on top)
 
         # ---- donut + KPIs -------------------------------------------------
-        sev_counts = {s: sum(1 for i in inc if i['severity'] == s)
-                      for s in SEVERITIES}
+        sev_counts = {s: 0 for s in SEVERITIES}
+        for r in rows('SELECT severity, COUNT(*) n FROM incidents '
+                      f'WHERE {inc_win} GROUP BY severity',
+                      inc_win_params):
+            if r['severity'] in sev_counts:
+                sev_counts[r['severity']] = r['n']
         donut, offset = [], 0.0
         circumference = 439.8  # 2*pi*70
         for sev in SEVERITIES:
@@ -1774,18 +2488,23 @@ def create_app(config=None):
         targets_n = sum(1 for h in health if not h['revoked'])
         connected = sum(1 for h in health
                         if not h['revoked'] and h['state'] == 'Connected')
-        failed_total = sum(1 for e in ev
-                           if e['event_type'] == 'login_failed')
-        synthetic_n = sum(1 for e in ev if e['synthetic'])
         parse_errors = (counters.get('parse_errors', 0)
                         if counters is not None else None)
-        crit_high_open = sum(1 for i in open_inc
-                             if i['severity'] in ('critical', 'high'))
+        # Real connected-targets sparkline: targets with at least
+        # one event per bucket (replaces the old flat-zero line).
+        connected_b = [0] * n_buckets
+        for r in rows(
+                "SELECT CAST((strftime('%s',received_at)-?)/? "
+                'AS INTEGER) b, COUNT(DISTINCT target_id) n '
+                f'FROM events WHERE {ev_win} GROUP BY b',
+                [start_epoch, bucket_s] + ev_win_params):
+            if r['b'] is not None and 0 <= r['b'] < n_buckets:
+                connected_b[r['b']] = r['n']
         stats = {
-            'crit_high_pct': _pct(crit_high_open, len(open_inc)),
+            'crit_high_pct': _pct(crit_high_open, open_n),
             'connected_pct': _pct(connected, targets_n),
             'parse_rate_pct': (_pct(parse_errors,
-                                    len(events) + parse_errors)
+                                    events_all + parse_errors)
                                if parse_errors is not None else None),
             'failed_share_pct': _pct(failed_total, total_ev),
             'synthetic_share_pct': _pct(synthetic_n, total_ev),
@@ -1794,197 +2513,288 @@ def create_app(config=None):
             'spark_incidents': _spark(inc_b),
             'spark_failed': _spark(failed_b),
             'wave_failed': _spark(failed_b, width=320, height=84),
-            'spark_flat': _spark([0] * n_buckets),
+            'spark_targets': _spark(connected_b),
         }
-        kpis = {'events': total_ev, 'events_all': len(events),
-                'open_incidents': len(open_inc), 'targets': targets_n,
+        kpis = {'events': total_ev, 'events_all': events_all,
+                'open_incidents': open_n,
+                'active_incidents': active_n,
+                'critical_active': critical_active,
+                'targets': targets_n,
                 'counters': counters}
 
-        # ---- overall risk gauge -------------------------------------------
+        # ---- incident risk gauge (separate from visibility) -------------
         # Documented formula: 0.6*highest open risk + 0.4*mean open risk.
-        if open_inc:
-            risks = [i['risk_score'] for i in open_inc]
-            risk_score = round(0.6 * max(risks)
-                               + 0.4 * (sum(risks) / len(risks)))
-        else:
-            risk_score = 0
+        max_risk = queue['max_open_risk'] or 0
+        mean_risk = queue['mean_open_risk'] or 0
+        risk_score = round(0.6 * max_risk + 0.4 * mean_risk) \
+            if active_n else 0
         gauge_arc = 251.3  # pi*80 semicircle
         risk = {'score': risk_score,
+                'formula': 'round(0.6 x highest active incident '
+                           'risk + 0.4 x mean active incident '
+                           'risk); 0 when nothing is active. '
+                           'Incident risk only: it says nothing '
+                           'about visibility or detection '
+                           'health.',
                 'level': ('critical' if risk_score >= 80 else
                           'high' if risk_score >= 60 else
                           'medium' if risk_score >= 35 else
                           'low' if risk_score > 0 else 'none'),
                 'dash': round(gauge_arc * risk_score / 100, 1),
                 'gap': round(gauge_arc * (1 - risk_score / 100), 1),
-                'open_n': len(open_inc),
-                'max_risk': max([i['risk_score'] for i in open_inc],
-                                default=0),
-                'mean_risk': round(sum(i['risk_score'] for i in open_inc)
-                                   / len(open_inc), 1) if open_inc else 0}
+                'open_n': open_n,
+                'max_risk': max_risk,
+                'mean_risk': round(mean_risk, 1) if active_n else 0,
+                'active_n': active_n}
 
         # ---- MITRE tactic heatmap (observed in incidents) -----------------
         tactic_counts = {t: 0 for t in TACTICS}
+        tactic_synthetic = {t: 0 for t in TACTICS}
         technique_counts = {}
-        for i in inc:
+        technique_synthetic = {}
+        for r in rows("SELECT mitre, synthetic, COUNT(*) n "
+                      "FROM incidents "
+                      f"WHERE {inc_win} AND COALESCE(mitre,'')<>'' "
+                      'GROUP BY mitre, synthetic', inc_win_params):
             seen_tactics = set()
-            for tech in [t.strip() for t in (i['mitre'] or '').split(',')
+            for tech in [t.strip() for t in (r['mitre'] or '').split(',')
                          if t.strip()]:
-                technique_counts[tech] = technique_counts.get(tech, 0) + 1
+                if r['synthetic']:
+                    technique_synthetic[tech] = \
+                        technique_synthetic.get(tech, 0) + r['n']
+                else:
+                    technique_counts[tech] = \
+                        technique_counts.get(tech, 0) + r['n']
                 tactic = TECHNIQUE_TACTIC.get(tech)
                 if tactic and tactic not in seen_tactics:
-                    tactic_counts[tactic] += 1
+                    if r['synthetic']:
+                        tactic_synthetic[tactic] += r['n']
+                    else:
+                        tactic_counts[tactic] += r['n']
                     seen_tactics.add(tactic)
         tactic_peak = max(tactic_counts.values()) if tactic_counts else 0
         mitre = [{'tactic': t, 'n': tactic_counts[t],
+                  'synthetic_n': tactic_synthetic[t],
                   'pct': _pct(tactic_counts[t], total_inc),
                   'level': (0 if not tactic_counts[t] else
                             min(4, 1 + int(3 * tactic_counts[t]
                                            / tactic_peak)))}
                  for t in TACTICS]
         top_techniques = sorted(technique_counts.items(),
-                                key=lambda kv: -kv[1])[:6]
+                                key=lambda kv: (-kv[1], kv[0]))[:6]
 
         # ---- top entities + entity risk -----------------------------------
-        def top_list(key_fn, limit=6):
-            counts = {}
-            for e in ev:
-                key = key_fn(e)
-                if key:
-                    counts[key] = counts.get(key, 0) + 1
-            peak = max(counts.values()) if counts else 0
-            return [{'name': k, 'n': n, 'pct': _pct(n, total_ev),
-                     'width': round(100 * n / peak) if peak else 0}
-                    for k, n in sorted(counts.items(),
-                                       key=lambda kv: -kv[1])[:limit]]
+        def top_list(column, limit=6):
+            found = rows(
+                f'SELECT {column} name, COUNT(*) n FROM events '
+                f"WHERE {ev_win} AND COALESCE({column},'')<>'' "
+                f'GROUP BY {column} ORDER BY n DESC, name LIMIT ?',
+                ev_win_params + [limit])
+            peak = found[0]['n'] if found else 0
+            return [{'name': r['name'], 'n': r['n'],
+                     'pct': _pct(r['n'], total_ev),
+                     'width': round(100 * r['n'] / peak) if peak else 0}
+                    for r in found]
 
-        top_ips = top_list(lambda e: e['source_ip'])
-        top_users = top_list(lambda e: e['username'])
-        top_targets = top_list(
-            lambda e: target_names.get(e['target_id'], ''))
+        top_ips = top_list('source_ip')
+        top_users = top_list('username')
+        target_rows = rows(
+            'SELECT target_id, COUNT(*) n FROM events '
+            f'WHERE {ev_win} GROUP BY target_id '
+            'ORDER BY n DESC, target_id LIMIT 6', ev_win_params)
+        target_peak = target_rows[0]['n'] if target_rows else 0
+        top_targets = [
+            {'name': target_names.get(r['target_id'], ''),
+             'target_id': r['target_id'], 'n': r['n'],
+             'pct': _pct(r['n'], total_ev),
+             'width': round(100 * r['n'] / target_peak)
+             if target_peak else 0}
+            for r in target_rows
+            if target_names.get(r['target_id'])]
         entity = {}
-        for i in inc:
-            for kind, name in (('user', i['username']),
-                               ('ip', i['source_ip'])):
-                if not name:
-                    continue
-                row = entity.setdefault((kind, name),
-                                        {'kind': kind, 'name': name, 'n': 0,
-                                         'risk_sum': 0, 'max_risk': 0})
-                row['n'] += 1
-                row['risk_sum'] += i['risk_score']
-                row['max_risk'] = max(row['max_risk'], i['risk_score'])
+        for kind, column in (('user', 'username'), ('ip', 'source_ip')):
+            for r in rows(
+                    f'SELECT {column} name, COUNT(*) n, '
+                    'SUM(risk_score) risk_sum, MAX(risk_score) max_risk '
+                    f'FROM incidents WHERE {inc_win} '
+                    f"AND COALESCE({column},'')<>'' "
+                    f'GROUP BY {column}', inc_win_params):
+                entity[(kind, r['name'])] = {
+                    'kind': kind, 'name': r['name'], 'n': r['n'],
+                    'risk_sum': r['risk_sum'] or 0,
+                    'max_risk': r['max_risk'] or 0}
         entity_risk = sorted(entity.values(),
                              key=lambda r: -r['risk_sum'])[:6]
         for row in entity_risk:
             row['mean_risk'] = round(row['risk_sum'] / row['n'], 1)
 
         # ---- authentication ------------------------------------------------
-        auth_success = sum(1 for e in ev
-                           if e['event_type'] == 'login_success')
-        failures_before = {}
-        success_after_failures = 0
-        for e in ev:  # ev is chronological
-            key = (e['target_id'], e['username'])
-            if e['event_type'] == 'login_failed' and e['username']:
-                failures_before[key] = failures_before.get(key, 0) + 1
-            elif e['event_type'] == 'login_success' and e['username']:
-                if failures_before.get(key, 0) >= 3:
-                    success_after_failures += 1
+        # Successes after >=3 earlier failures (same user+target,
+        # in window, chronological) as one bounded aggregate.
+        saf = one(
+            'SELECT COUNT(*) n FROM events e '
+            f"WHERE {clause.replace('target_id', 'e.target_id')} "
+            "AND e.event_type='login_success' "
+            "AND COALESCE(e.username,'')<>'' "
+            + ("AND e.received_at>=? " if cutoff_iso else '')
+            + 'AND (SELECT COUNT(*) FROM events f '
+              'WHERE f.target_id=e.target_id '
+              'AND f.username=e.username '
+              "AND f.event_type='login_failed' "
+              + ("AND f.received_at>=? " if cutoff_iso else '')
+              + 'AND (f.received_at<e.received_at OR '
+              '(f.received_at=e.received_at AND f.id<e.id)))>=3',
+            params + ([cutoff_iso] if cutoff_iso else [])
+            + ([cutoff_iso] if cutoff_iso else []))
+        distinct = one(
+            "SELECT COUNT(DISTINCT CASE WHEN username<>'' "
+            'THEN username END) users, '
+            "COUNT(DISTINCT CASE WHEN source_ip<>'' "
+            'THEN source_ip END) ips FROM events '
+            f"WHERE {ev_win} AND event_type='login_failed'",
+            ev_win_params)
         auth = {'success': auth_success, 'failed': failed_total,
                 'total': auth_success + failed_total,
                 'success_pct': _pct(auth_success,
                                     auth_success + failed_total),
                 'failed_pct': _pct(failed_total,
                                    auth_success + failed_total),
-                'success_after_failures': success_after_failures,
-                'distinct_failed_users': len(
-                    {e['username'] for e in ev
-                     if e['event_type'] == 'login_failed' and e['username']}),
-                'distinct_failed_ips': len(
-                    {e['source_ip'] for e in ev
-                     if e['event_type'] == 'login_failed'
-                     and e['source_ip']})}
+                'success_after_failures': saf['n'] or 0,
+                'distinct_failed_users': distinct['users'] or 0,
+                'distinct_failed_ips': distinct['ips'] or 0}
 
         # ---- incident operations -------------------------------------------
-        dispositions = ('OPEN', 'INVESTIGATING', 'CONTAINED',
-                        'FALSE_POSITIVE')
-        funnel = [{'disposition': d,
-                   'n': sum(1 for i in inc if i['disposition'] == d),
-                   'pct': _pct(sum(1 for i in inc
-                                   if i['disposition'] == d), total_inc)}
-                  for d in dispositions]
-        aging_defs = (('< 15m', 900), ('15m–1h', 3600),
-                      ('1h–24h', 86400), ('> 24h', None))
-        aging = []
-        for label, limit in aging_defs:
-            n = 0
-            for i in active_inc:
-                if not i['_at']:
-                    continue
-                age = (now - i['_at']).total_seconds()
-                lower = {'< 15m': 0, '15m–1h': 900,
-                         '1h–24h': 3600, '> 24h': 86400}[label]
-                if age >= lower and (limit is None or age < limit):
-                    n += 1
-            aging.append({'label': label, 'n': n,
-                          'pct': _pct(n, len(active_inc))})
-        oldest_open = min([i['_at'] for i in open_inc if i['_at']],
-                          default=None)
+        funnel_counts = {r['status']: r['n'] for r in rows(
+            f'SELECT {status_expr} status, COUNT(*) n '
+            'FROM incidents '
+            f'WHERE {inc_win} GROUP BY status', inc_win_params)}
+        funnel = [{'status': st,
+                   'label': cases.STATUS_LABELS[st],
+                   # Legacy key kept for API consumers.
+                   'disposition': st,
+                   'n': funnel_counts.get(st, 0),
+                   'pct': _pct(funnel_counts.get(st, 0),
+                               total_inc)}
+                  for st in cases.STATUSES]
+        aging_row = one(
+            'SELECT '
+            "SUM(age>=0 AND age<900) a0, "
+            "SUM(age>=900 AND age<3600) a1, "
+            "SUM(age>=3600 AND age<86400) a2, SUM(age>=86400) a3 "
+            'FROM (SELECT (?-strftime(\'%s\',first_seen)) age '
+            f'FROM incidents WHERE {clause} '
+            f"AND {status_expr} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING') "
+            "AND strftime('%s',first_seen) IS NOT NULL)",
+            [int(now.timestamp())] + params)
+        aging = [{'label': label, 'n': aging_row[key] or 0,
+                  'pct': _pct(aging_row[key] or 0, active_n)}
+                 for label, key in (('< 15m', 'a0'), ('15m–1h', 'a1'),
+                                    ('1h–24h', 'a2'), ('> 24h', 'a3'))]
+        oldest_open = _parse_ts(queue['oldest_open'])
         ops = {'funnel': funnel, 'aging': aging,
-               'active_n': len(active_inc),
-               'mean_risk_window': round(
-                   sum(i['risk_score'] for i in inc) / total_inc, 1)
-               if total_inc else 0,
+               'active_n': active_n,
+               'mean_risk_window': round(inc_tot['mean_risk'], 1)
+               if total_inc and inc_tot['mean_risk'] is not None else 0,
                'oldest_open_age': _age_label(
                    (now - oldest_open).total_seconds())
                if oldest_open else 'none open',
                'synthetic_inc_pct': _pct(
-                   sum(1 for i in inc if i['synthetic']), total_inc)}
+                   inc_tot['synthetic'] or 0, total_inc)}
 
         # ---- detector hits + database activity ------------------------------
-        rule_counts = {}
-        for i in inc:
-            key = (i['title'], i['method'])
-            rule_counts[key] = rule_counts.get(key, 0) + 1
-        rule_peak = max(rule_counts.values()) if rule_counts else 0
-        detectors = [{'title': t, 'method': m, 'n': n,
-                      'pct': _pct(n, total_inc),
-                      'width': round(100 * n / rule_peak) if rule_peak else 0}
-                     for (t, m), n in sorted(rule_counts.items(),
-                                             key=lambda kv: -kv[1])[:7]]
+        # Detector hits by rule_id (v4 Phase 4), with verdict
+        # counts so a noisy rule is visible where it fires.
+        detector_rows = rows(
+            "SELECT COALESCE(NULLIF(rule_id,''),'unnamed_rule') "
+            'rule_id, MAX(title) title, MAX(method) method, '
+            'COUNT(*) n, '
+            "SUM(resolution_classification='false_positive') fp, "
+            "SUM(resolution_classification="
+            "'confirmed_security_incident') confirmed, "
+            "SUM(resolution_classification="
+            "'benign_true_positive') benign "
+            f'FROM incidents WHERE {inc_win} '
+            'GROUP BY rule_id ORDER BY n DESC, rule_id LIMIT 7',
+            inc_win_params)
+        rule_peak = detector_rows[0]['n'] if detector_rows else 0
+        detectors = []
+        for r in detector_rows:
+            decided = (r['fp'] or 0) + (r['confirmed'] or 0)
+            detectors.append({
+                'rule_id': r['rule_id'], 'title': r['title'],
+                'method': r['method'],
+                'kind': detection.detection_kind(r['method']),
+                'n': r['n'], 'pct': _pct(r['n'], total_inc),
+                'width': round(100 * r['n'] / rule_peak)
+                if rule_peak else 0,
+                'false_positives': r['fp'] or 0,
+                'confirmed': r['confirmed'] or 0,
+                'benign': r['benign'] or 0,
+                'fp_rate': (round(100.0 * (r['fp'] or 0)
+                                  / decided, 1)
+                            if decided >= 5 else None),
+                'fp_note': ('' if decided >= 5 else
+                            f'FP share needs 5 decided '
+                            f'({decided}/5)')})
         db_types = ('db_login_failed', 'db_grant', 'db_revoke', 'db_drop',
                     'db_alter', 'db_bulk_export', 'db_query',
                     'db_injection_pattern', 'honeytoken_access')
-        db_counts = {t: sum(1 for e in ev if e['event_type'] == t)
-                     for t in db_types}
+        db_counts = {r['event_type']: r['n'] for r in rows(
+            'SELECT event_type, COUNT(*) n FROM events '
+            f'WHERE {ev_win} AND event_type IN '
+            f"({','.join('?' for _ in db_types)}) "
+            'GROUP BY event_type', ev_win_params + list(db_types))}
         db_total = sum(db_counts.values())
         db_peak = max(db_counts.values()) if db_counts else 0
+        hot_titles = ('Honeytoken table accessed',
+                      'Bulk database export',
+                      'Database privilege GRANT',
+                      'Database DROP statement',
+                      'SQL injection pattern in DB audit event')
         db_panel = {'total': db_total,
                     'share_pct': _pct(db_total, total_ev),
                     'rows': [{'type': t, 'label': t.replace('_', ' '),
-                              'n': db_counts[t],
-                              'pct': _pct(db_counts[t], db_total),
-                              'width': round(100 * db_counts[t] / db_peak)
+                              'n': db_counts.get(t, 0),
+                              'pct': _pct(db_counts.get(t, 0), db_total),
+                              'width': round(
+                                  100 * db_counts.get(t, 0) / db_peak)
                               if db_peak else 0,
                               'hot': t in ('honeytoken_access',
                                            'db_bulk_export', 'db_grant',
                                            'db_drop',
                                            'db_injection_pattern')}
-                             for t in db_types if db_counts[t]],
-                    'hot_incidents': [i for i in reversed(inc)
-                                      if i['title'] in (
-                                          'Honeytoken table accessed',
-                                          'Bulk database export',
-                                          'Database privilege GRANT',
-                                          'Database DROP statement',
-                                          'SQL injection pattern in DB '
-                                          'audit event')][:5]}
+                             for t in db_types if db_counts.get(t)],
+                    'hot_incidents': [dict(r) for r in rows(
+                        'SELECT id, title FROM incidents '
+                        f'WHERE {inc_win} AND title IN '
+                        f"({','.join('?' for _ in hot_titles)}) "
+                        'ORDER BY first_seen DESC, id DESC LIMIT 5',
+                        inc_win_params + list(hot_titles))]}
 
         # ---- weekday x hour heatmap -----------------------------------------
+        modifier = None if heat_tz == 'utc' else heat_tz
         heat = [[0] * 24 for _ in range(7)]
-        for e in ev:
-            if e['_at']:
-                heat[e['_at'].weekday()][e['_at'].hour] += 1
+        if modifier:
+            heat_rows = rows(
+                "SELECT CAST(strftime('%w',datetime(received_at,?)) "
+                'AS INTEGER) dow, '
+                "CAST(strftime('%H',datetime(received_at,?)) "
+                'AS INTEGER) hour, COUNT(*) n FROM events '
+                f'WHERE {ev_win} GROUP BY dow, hour',
+                [modifier, modifier] + ev_win_params)
+        else:
+            heat_rows = rows(
+                "SELECT CAST(strftime('%w',received_at) AS INTEGER) "
+                'dow, '
+                "CAST(strftime('%H',received_at) AS INTEGER) hour, "
+                f'COUNT(*) n FROM events WHERE {ev_win} '
+                'GROUP BY dow, hour', ev_win_params)
+        for r in heat_rows:
+            if r['dow'] is None or r['hour'] is None:
+                continue
+            # SQLite %w: Sunday=0; template rows start Monday.
+            heat[(r['dow'] + 6) % 7][r['hour']] = r['n']
         heat_peak = max([max(row) for row in heat] + [0])
         heatmap = [{'day': day,
                     'cells': [{'hour': h, 'n': heat[d][h],
@@ -1993,14 +2803,19 @@ def create_app(config=None):
                               for h in range(24)]}
                    for d, day in enumerate(
                        ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'))]
-        distinct_days = len({e['_at'].date() for e in ev if e['_at']})
+        distinct_days = one(
+            'SELECT COUNT(DISTINCT date(received_at)) n FROM events '
+            f'WHERE {ev_win}', ev_win_params)['n'] or 0
 
         # ---- ingest health + ticker + bars ----------------------------------
-        last_event = max([e['_at'] for e in events if e['_at']],
-                         default=None)
-        ingest = {'events_per_min': sum(
-                      1 for e in events if e['_at'] and
-                      e['_at'] >= now - timedelta(minutes=1)),
+        minute_ago = (now - timedelta(minutes=1)).isoformat(
+            timespec='seconds')
+        ingest_row = one(
+            'SELECT MAX(received_at) last_event, '
+            'SUM(received_at>=?) per_min FROM events '
+            f'WHERE {clause}', [minute_ago] + params)
+        last_event = _parse_ts(ingest_row['last_event'])
+        ingest = {'events_per_min': ingest_row['per_min'] or 0,
                   'dropped': (counters.get('dropped_events', 0)
                               if counters is not None else None),
                   'parse_errors': parse_errors,
@@ -2010,88 +2825,132 @@ def create_app(config=None):
                       (now - last_event).total_seconds())
                   if last_event else 'never',
                   'targets': health}
-        ticker = [i for i in reversed(incidents)
-                  if i['severity'] == 'critical'
-                  and i['disposition'] in ('OPEN', 'INVESTIGATING')][:5]
-        type_counts = {}
-        for e in ev:
-            type_counts[e['event_type']] = \
-                type_counts.get(e['event_type'], 0) + 1
-        type_peak = max(type_counts.values()) if type_counts else 0
-        bars = [{'type': t, 'n': n, 'pct': _pct(n, total_ev),
-                 'height': max(6, round(108 * n / type_peak))
+        ticker = [dict(r) for r in rows(
+            'SELECT id, title, risk_score, username, source_ip, '
+            'synthetic FROM incidents '
+            f"WHERE {clause} AND severity='critical' "
+            f"AND {status_expr} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING') "
+            'ORDER BY first_seen DESC, id DESC LIMIT 5', params)]
+        bar_rows = rows(
+            'SELECT event_type, COUNT(*) n FROM events '
+            f'WHERE {ev_win} GROUP BY event_type '
+            'ORDER BY n DESC, event_type LIMIT 8', ev_win_params)
+        type_peak = bar_rows[0]['n'] if bar_rows else 0
+        bars = [{'type': r['event_type'], 'n': r['n'],
+                 'pct': _pct(r['n'], total_ev),
+                 'height': max(6, round(108 * r['n'] / type_peak))
                  if type_peak else 0,
-                 'label': t.replace('_', ' ')}
-                for t, n in sorted(type_counts.items(),
-                                   key=lambda kv: -kv[1])[:8]]
-        recent = list(reversed(ev[-12:]))
+                 'label': r['event_type'].replace('_', ' ')}
+                for r in bar_rows]
+        recent = [dict(r) for r in rows(
+            'SELECT ts, received_at, source_ip, event_type, '
+            'http_status, username, synthetic FROM events '
+            f'WHERE {ev_win} '
+            'ORDER BY received_at DESC, id DESC LIMIT 12',
+            ev_win_params)]
 
-        # ---- OWASP coverage + flood status -------------------------------
-        owasp_states = (
-            ('A01', 'detected'), ('A02', 'not from logs'),
-            ('A03', 'detected'), ('A04', 'partial'), ('A05', 'partial'),
-            ('A06', 'not from logs'), ('A07', 'detected'),
-            ('A08', 'not from logs'), ('A09', 'this SIEM'),
-            ('A10', 'detected'), ('DDoS', 'detected'),
-        )
+        # ---- OWASP panel: telemetry-aware, evidence states ----
+        # A category is only "watched" when at least one catalog
+        # rule for it has its required telemetry in scope. With
+        # login-only telemetry, web categories read Insufficient
+        # Telemetry instead of pretending to be detected.
+        # A02/A06 have no log rules at all (not visible in logs);
+        # A08 is the sender-reported integrity verdicts.
+        availability = catalog.telemetry_availability(c, scope)
+        category_counts = {}
+        category_states = {}
+        for r in rows(
+                'SELECT category, owasp_state, COUNT(*) n '
+                f'FROM incidents WHERE {inc_win} '
+                'GROUP BY category, owasp_state', inc_win_params):
+            category_counts[r['category']] = \
+                category_counts.get(r['category'], 0) + r['n']
+            if r['owasp_state'] in catalog.OWASP_STATES:
+                bucket = category_states.setdefault(
+                    r['category'], {})
+                bucket[r['owasp_state']] = \
+                    bucket.get(r['owasp_state'], 0) + r['n']
         owasp_rows = []
-        for code, state in owasp_states:
+        for code in ('A01', 'A02', 'A03', 'A04', 'A05', 'A06',
+                     'A07', 'A08', 'A09', 'A10', 'DDoS'):
             label, description = CATEGORY_LABELS[code]
-            n = sum(1 for i in inc if (i.get('category') or '') == code)
+            rules = [e for e in catalog.CATALOG.values()
+                     if e['category'] == code]
+            watched = [e for e in rules
+                       if catalog.rule_telemetry_status(
+                           e, availability)['state'] == 'available']
+            n = category_counts.get(code, 0)
+            if not rules:
+                state = 'not visible in logs'
+            elif not watched:
+                state = 'Insufficient Telemetry'
+            elif len(watched) < len(rules):
+                state = 'partial telemetry'
+            else:
+                state = 'watched'
             owasp_rows.append({
-                'code': code, 'label': label, 'description': description,
-                'state': state, 'n': n, 'pct': _pct(n, total_inc),
-                'width': min(100, n * 20) if n else 0})
-        web_events = [e for e in ev if e.get('web_category')]
-        web_counts = {}
-        for e in web_events:
-            web_counts[e['web_category']] = \
-                web_counts.get(e['web_category'], 0) + 1
+                'code': code, 'label': label,
+                'description': description, 'state': state,
+                'n': n, 'pct': _pct(n, total_inc),
+                'width': min(100, n * 20) if n else 0,
+                'rules': len(rules), 'watched_rules': len(watched),
+                'states': category_states.get(code, {})})
+        web_rows = rows(
+            'SELECT web_category, COUNT(*) n FROM events '
+            f"WHERE {ev_win} AND COALESCE(web_category,'')<>'' "
+            'GROUP BY web_category ORDER BY n DESC, web_category',
+            ev_win_params)
         owasp = {'rows': owasp_rows,
-                 'web_events': len(web_events),
-                 'web_by_category': sorted(web_counts.items(),
-                                           key=lambda kv: -kv[1])}
-        last_min_http = [e for e in events if e['_at']
-                         and e['_at'] >= now - timedelta(minutes=1)
-                         and e['event_type'] in ('http_request',
-                                                 'page_view')]
-        per_target_rate = {}
-        per_ip_rate = {}
-        for e in last_min_http:
-            per_target_rate[e['target_id']] = \
-                per_target_rate.get(e['target_id'], 0) + 1
-            if e['source_ip']:
-                per_ip_rate[e['source_ip']] = \
-                    per_ip_rate.get(e['source_ip'], 0) + 1
-        peak_target_rate = max(per_target_rate.values(), default=0)
-        peak_ip_rate = max(per_ip_rate.values(), default=0)
+                 'web_events': sum(r['n'] for r in web_rows),
+                 'web_by_category': [(r['web_category'], r['n'])
+                                     for r in web_rows]}
+        flood_clause = (f"{clause} AND received_at>=? AND "
+                        "event_type IN ('http_request','page_view')")
+        flood_params = params + [minute_ago]
+        flood_tot = one(
+            'SELECT COUNT(*) n, '
+            "COUNT(DISTINCT CASE WHEN source_ip<>'' "
+            'THEN source_ip END) ips '
+            f'FROM events WHERE {flood_clause}', flood_params)
+        peak_target_rate = one(
+            'SELECT MAX(n) m FROM (SELECT COUNT(*) n FROM events '
+            f'WHERE {flood_clause} GROUP BY target_id)',
+            flood_params)['m'] or 0
+        talkers = rows(
+            'SELECT source_ip name, COUNT(*) n FROM events '
+            f"WHERE {flood_clause} AND COALESCE(source_ip,'')<>'' "
+            'GROUP BY source_ip ORDER BY n DESC, source_ip LIMIT 5',
+            flood_params)
+        peak_ip_rate = talkers[0]['n'] if talkers else 0
+        flood_base = analytics.flood_baseline(c, scope, now=now)
+        adaptive_threshold = flood_base['adaptive_threshold']
         flood_state = ('flood' if peak_target_rate
-                       >= detection.FLOOD_TARGET_PER_MIN
+                       >= adaptive_threshold
                        or peak_ip_rate >= detection.FLOOD_IP_PER_MIN
                        else 'elevated' if peak_target_rate
-                       >= detection.FLOOD_TARGET_PER_MIN // 2
+                       >= adaptive_threshold // 2
                        else 'normal')
         flood = {
             'state': flood_state,
-            'rate_per_min': len(last_min_http),
+            'rate_per_min': flood_tot['n'] or 0,
             'peak_target_rate': peak_target_rate,
             'peak_ip_rate': peak_ip_rate,
             'target_threshold': detection.FLOOD_TARGET_PER_MIN,
+            'adaptive_threshold': adaptive_threshold,
+            'baseline_per_min': flood_base['baseline_per_min'],
+            'baseline_note': flood_base['note'],
             'ip_threshold': detection.FLOOD_IP_PER_MIN,
-            'distinct_ips': len(per_ip_rate),
-            'top_talkers': [{'name': k, 'n': v,
-                             'pct': _pct(v, len(last_min_http)),
-                             'width': round(100 * v / peak_ip_rate)
+            'distinct_ips': flood_tot['ips'] or 0,
+            'top_talkers': [{'name': r['name'], 'n': r['n'],
+                             'pct': _pct(r['n'], flood_tot['n'] or 0),
+                             'width': round(100 * r['n'] / peak_ip_rate)
                              if peak_ip_rate else 0}
-                            for k, v in sorted(
-                                per_ip_rate.items(),
-                                key=lambda kv: -kv[1])[:5]],
-            'incidents_window': sum(
-                1 for i in inc
-                if (i.get('category') or '') == 'DDoS'),
+                            for r in talkers],
+            'incidents_window': category_counts.get('DDoS', 0),
         }
 
-        # ---- Part B services panel -------------------------------------
+        # ---- monitored services panel -------------------------------------
         # Health is honest: NO_LOG_SOURCE until a connector actually
         # sends events for that service; Connected/LOST by last event.
         asset_rows = cases.list_assets(c, scope)
@@ -2100,35 +2959,44 @@ def create_app(config=None):
             if not asset['confirmed']:
                 unconfirmed_by_service[asset['service']] = \
                     unconfirmed_by_service.get(asset['service'], 0) + 1
+        svc_ev = {r['service']: r['n'] for r in rows(
+            'SELECT service, COUNT(*) n FROM events '
+            f'WHERE {ev_win} GROUP BY service', ev_win_params)}
+        svc_inc = {r['service']: r for r in rows(
+            'SELECT service, COUNT(*) n, '
+            f"SUM({status_expr} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING')) open_n "
+            f'FROM incidents WHERE {inc_win} GROUP BY service',
+            inc_win_params)}
+        svc_last = {r['service']: r['m'] for r in rows(
+            'SELECT service, MAX(received_at) m FROM events '
+            f'WHERE {clause} GROUP BY service', params)}
         service_rows = []
         for key, (label, description) in services.SERVICES.items():
-            svc_ev = [e for e in ev if (e.get('service') or '') == key]
-            svc_inc = [i for i in inc if (i.get('service') or '') == key]
-            all_svc = [e for e in events
-                       if (e.get('service') or '') == key]
-            last = max([e['_at'] for e in all_svc if e['_at']],
-                       default=None)
+            last = _parse_ts(svc_last.get(key))
             if last is None:
                 state = 'NO_LOG_SOURCE'
             elif (now - last).total_seconds() <= 120:
                 state = 'Connected'
             else:
                 state = 'LOST'
+            inc_row = svc_inc.get(key)
             service_rows.append({
                 'key': key, 'label': label,
                 'description': description, 'state': state,
-                'events': len(svc_ev),
-                'events_pct': _pct(len(svc_ev), total_ev),
-                'incidents': len(svc_inc),
-                'incidents_pct': _pct(len(svc_inc), total_inc),
-                'open_incidents': sum(
-                    1 for i in svc_inc
-                    if i['disposition'] in ('OPEN', 'INVESTIGATING')),
+                'events': svc_ev.get(key, 0),
+                'events_pct': _pct(svc_ev.get(key, 0), total_ev),
+                'incidents': inc_row['n'] if inc_row else 0,
+                'incidents_pct': _pct(
+                    inc_row['n'] if inc_row else 0, total_inc),
+                'open_incidents': (inc_row['open_n'] or 0)
+                if inc_row else 0,
                 'last_event_age': _age_label(
                     (now - last).total_seconds()) if last else 'never',
                 'unconfirmed_assets': unconfirmed_by_service.get(
                     key, 0),
-                'width': min(100, len(svc_ev)) if svc_ev else 0})
+                'width': min(100, svc_ev.get(key, 0))
+                if svc_ev.get(key) else 0})
         services_panel = {'rows': service_rows,
                           'connected': sum(
                               1 for r in service_rows
@@ -2143,23 +3011,175 @@ def create_app(config=None):
             ai_status = ai_anomaly.model_status(app.config['AI_MODEL_PATH'])
         except Exception as exc:
             ai_error = str(exc)
-        ai_incidents = [i for i in inc if i['method'] == 'ai_anomaly']
+        ai_row = one(
+            'SELECT COUNT(*) n, '
+            f"SUM({status_expr} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING')) open_n "
+            f"FROM incidents WHERE {inc_win} AND method='ai_anomaly'",
+            inc_win_params)
         ai_panel = {
             'trained': ai_status is not None,
             'sklearn_available': ai_anomaly.sklearn_available(),
             'error': ai_error,
             'status': ai_status,
-            'incidents_window': len(ai_incidents),
-            'incidents_pct': _pct(len(ai_incidents), total_inc),
-            'open': sum(1 for i in ai_incidents
-                        if i['disposition'] in ('OPEN', 'INVESTIGATING')),
+            'health': training.model_health(
+                c, ai_status, scope=scope, now=now),
+            'rule_mode': detection.rule_mode(c, 'ai_anomaly'),
+            'rule_state': detection.rule_state_label(
+                detection.rule_mode(c, 'ai_anomaly')),
+            'incidents_window': ai_row['n'] or 0,
+            'incidents_pct': _pct(ai_row['n'] or 0, total_inc),
+            'open': ai_row['open_n'] or 0,
         }
 
+        # ---- security visibility + detection health -----------------------
+        # Blindness must never read as safety: with no (or stale)
+        # telemetry the headline is an explicit insufficient-
+        # visibility state, separate from incident risk.
+        last_age_s = ((now - last_event).total_seconds()
+                      if last_event else None)
+        stale_after_s = 15 * 60
+        if targets_n == 0:
+            visibility = {
+                'state': 'insufficient',
+                'label': 'Insufficient Security Visibility',
+                'detail': 'No monitored targets are registered in '
+                          'your scope, so there is no telemetry to '
+                          'judge safety from. A risk score of 0 here '
+                          'means "not watching", not "safe".'}
+        elif last_event is None:
+            visibility = {
+                'state': 'insufficient',
+                'label': 'Insufficient Security Visibility',
+                'detail': 'Targets are registered but no events '
+                          'have ever arrived. Check the connector; '
+                          'until telemetry flows, absence of '
+                          'incidents proves nothing.'}
+        elif last_age_s > stale_after_s and connected == 0:
+            visibility = {
+                'state': 'insufficient',
+                'label': 'Insufficient Security Visibility',
+                'detail': f'No target has sent an event in the '
+                          f'last {stale_after_s // 60} minutes '
+                          f'(last event {ingest["last_event_age"]}). '
+                          'Telemetry may be down; treat the quiet '
+                          'as blindness, not safety.'}
+        elif connected < targets_n:
+            visibility = {
+                'state': 'partial',
+                'label': 'Partial Security Visibility',
+                'detail': f'{connected} of {targets_n} target(s) '
+                          'sent an event in the last 2 minutes. '
+                          'Silent targets are not covered right now.'}
+        else:
+            visibility = {
+                'state': 'good',
+                'label': 'Security Visibility: Good',
+                'detail': f'All {targets_n} target(s) sent an event '
+                          'in the last 2 minutes.'}
+        visibility.update({
+            'targets': targets_n, 'connected': connected,
+            'connected_pct': stats['connected_pct'],
+            'last_event_age': ingest['last_event_age'],
+            'events_per_min': ingest['events_per_min'],
+            'services_connected': services_panel['connected'],
+            'services_total': services_panel['total'],
+            'score': analytics.visibility_score(
+                targets_n, connected, last_age_s),
+            'formula': 'round(100 x (0.7 x connected targets / '
+                       'targets + 0.3 x recency)); recency 1.0 '
+                       'if newest event <= 2 min, 0.5 if '
+                       '<= 15 min, else 0. No targets or no '
+                       'events ever: 0 and insufficient.',
+            'factors': [
+                f"{connected}/{targets_n} target(s) connected "
+                '(event in last 2 minutes)',
+                f"newest event {ingest['last_event_age']}",
+                f"{services_panel['connected']}/"
+                f"{services_panel['total']} generic services "
+                'connected (shown, not in the score)'],
+        })
+        # Detection health: are the detectors themselves alive?
+        try:
+            rule_rows = detection.list_rules(
+                c, scope=scope, availability=availability)
+        except Exception:
+            rule_rows = []
+        enforce_rules = sum(1 for r in rule_rows
+                            if r.get('mode') == 'enforce')
+        monitor_rules = sum(1 for r in rule_rows
+                            if r.get('mode') == 'monitor')
+        disabled_rules = sum(1 for r in rule_rows
+                             if r.get('mode') == 'disabled')
+        blind_rules = sum(
+            1 for r in rule_rows
+            if r.get('mode') == 'enforce'
+            and r.get('telemetry_state') == 'insufficient')
+        enforce_with_telemetry = sum(
+            1 for r in rule_rows
+            if r.get('mode') == 'enforce'
+            and r.get('telemetry_state') != 'insufficient')
+        monitor_with_telemetry = sum(
+            1 for r in rule_rows
+            if r.get('mode') == 'monitor'
+            and r.get('telemetry_state') != 'insufficient')
+        detection_health = {
+            'score': analytics.detection_health_score(
+                len(rule_rows), enforce_with_telemetry,
+                monitor_with_telemetry, ai_error=bool(ai_error)),
+            'formula': 'round(100 x (enabled rules with '
+                       'telemetry + 0.5 x monitor rules with '
+                       'telemetry) / total rules); disabled and '
+                       'blind rules earn nothing; a refused AI '
+                       'artifact caps the score at 50.',
+            'factors': [
+                f'{enforce_with_telemetry} enabled rule(s) with '
+                'telemetry',
+                f'{monitor_with_telemetry} monitor rule(s) with '
+                'telemetry (half weight)',
+                f'{blind_rules} enabled but blind '
+                '(Insufficient Telemetry)',
+                f'{disabled_rules} disabled rule(s)',
+                'AI model ' + ('refused (score capped at 50)'
+                               if ai_error else
+                               'trained' if ai_panel['trained']
+                               else 'not trained')],
+            'rules_enforce_with_telemetry':
+                enforce_with_telemetry,
+            'rules_monitor_with_telemetry':
+                monitor_with_telemetry,
+            'rules_total': len(rule_rows),
+            'rules_enforce': enforce_rules,
+            'rules_monitor': monitor_rules,
+            'rules_disabled': disabled_rules,
+            'rules_insufficient_telemetry': blind_rules,
+            'ai_trained': ai_panel['trained'],
+            'ai_error': ai_error,
+            'ai_open': ai_panel['open'],
+            'state': ('degraded' if ai_error else
+                      'monitor-only' if rule_rows
+                      and enforce_rules == 0 else 'active'),
+            'label': ('Detection degraded' if ai_error else
+                      'Detection in monitor mode only'
+                      if rule_rows and enforce_rules == 0 else
+                      'Detection active'),
+        }
+
+        posture = analytics.overall_posture(
+            risk_score, visibility['state'], visibility['score'],
+            detection_health['score'])
+        posture['factors'] = [
+            f"incident risk {risk_score}/100",
+            f"security visibility {visibility['score']}/100 "
+            f"({visibility['label']})",
+            f"detection health {detection_health['score']}/100 "
+            f"({detection_health['label']})"]
         return {'window': window, 'window_label': window_label,
                 'scope_admin': scope is None,
                 'scope_targets': (None if scope is None
                                   else len(scope)),
                 'generated_at': now.isoformat(timespec='seconds'),
+                'heat_tz': heat_tz,
                 'kpis': kpis, 'stats': stats, 'chart': chart,
                 'sev_trend': sev_trend, 'donut': donut,
                 'donut_total': total_inc, 'bars': bars, 'recent': recent,
@@ -2172,7 +3192,22 @@ def create_app(config=None):
                 'ingest': ingest, 'ticker': ticker, 'owasp': owasp,
                 'ai': ai_panel, 'cases': cases.metrics(c, scope,
                                                        now=now),
-                'flood': flood, 'services': services_panel}
+                'flood': flood, 'services': services_panel,
+                'visibility': visibility,
+                'detection_health': detection_health,
+                'posture': posture}
+
+    def _heat_tz():
+        # 'utc' (default) or a fixed offset like '+02:00' for the
+        # activity heatmap; anything else falls back to UTC.
+        raw = (request.args.get('heat_tz') or 'utc').strip()
+        if raw == 'utc':
+            return 'utc'
+        match = re.fullmatch(r'([+-])(\d{2}):(\d{2})', raw)
+        if match and int(match.group(2)) <= 14 \
+                and int(match.group(3)) < 60:
+            return raw
+        return 'utc'
 
     @app.route('/')
     @login_required
@@ -2180,17 +3215,19 @@ def create_app(config=None):
         window = request.args.get('window', '24h')
         if window not in WINDOWS:
             window = '24h'
-        soc = _soc_stats(conn(), window, _scope())
+        soc = _soc_stats(conn(), window, _scope(),
+                         heat_tz=_heat_tz())
         # Phase 5 leaderboard: decayed entity risk, scoped, with
         # shadow (monitor-mode) points shown separately.
         soc['risk_entities'] = risk.top_risky_entities(
             conn(), _scope())
-        return render_template('index.html', soc=soc, window=window,
-                               windows=('15m', '1h', '24h', 'all'),
-                               **{k: soc[k] for k in (
-                                   'kpis', 'recent', 'health', 'chart',
-                                   'stats', 'donut', 'donut_total',
-                                   'bars')})
+        return render_template(
+            'index.html', soc=soc, window=window,
+            refresh_seconds=app.config['OVERVIEW_REFRESH_SECONDS'],
+            windows=('15m', '1h', '24h', 'all'),
+            **{k: soc[k] for k in (
+                'kpis', 'recent', 'health', 'chart',
+                'stats', 'donut', 'donut_total', 'bars')})
 
     @app.route('/api/stats')
     @login_required
@@ -2198,7 +3235,8 @@ def create_app(config=None):
         window = request.args.get('window', '24h')
         if window not in WINDOWS:
             window = '24h'
-        soc = _soc_stats(conn(), window, _scope())
+        soc = _soc_stats(conn(), window, _scope(),
+                         heat_tz=_heat_tz())
         return {'window': window, 'window_label': soc['window_label'],
                 'risk_entities': risk.top_risky_entities(
                     conn(), _scope()),
@@ -2206,6 +3244,13 @@ def create_app(config=None):
                 'events': soc['kpis']['events'],
                 'events_all': soc['kpis']['events_all'],
                 'open_incidents': soc['kpis']['open_incidents'],
+                'active_incidents': soc['kpis']['active_incidents'],
+                'critical_active': soc['kpis']['critical_active'],
+                'visibility': soc['visibility'],
+                'detection_health': soc['detection_health'],
+                'posture': soc['posture'],
+                'chart_previous_total':
+                    soc['chart']['previous_total'],
                 'incidents_window': soc['donut_total'],
                 'targets': soc['kpis']['targets'],
                 'risk': soc['risk'], 'auth': soc['auth'],
@@ -2226,7 +3271,8 @@ def create_app(config=None):
         c = conn()
         filters = {k: request.args.get(k, '').strip()
                    for k in ('username', 'source_ip', 'severity',
-                             'target_id', 'q', 'category', 'service')}
+                             'target_id', 'q', 'category', 'service',
+                             'disposition', 'status', 'mitre')}
         filters['q'] = filters['q'][:512]
         page = max(1, request.args.get('page', 1, type=int))
         per_page = 20
@@ -2276,7 +3322,29 @@ def create_app(config=None):
         if filters['service'] in services.SERVICES:
             clauses.append('i.service=?')
             params.append(filters['service'])
+        if filters['disposition'] in ('OPEN', 'INVESTIGATING',
+                                      'CONTAINED',
+                                      'FALSE_POSITIVE'):
+            clauses.append('i.disposition=?')
+            params.append(filters['disposition'])
+        if filters['status'] in cases.STATUSES:
+            clauses.append(f"{cases.status_sql('i.')} = ?")
+            params.append(filters['status'])
+        if re.fullmatch(r'T\d{4}(\.\d{3})?', filters['mitre']):
+            # Technique drill-down: mitre is a comma list, so match
+            # the technique as a whole list element.
+            clauses.append(
+                "(',' || REPLACE(COALESCE(i.mitre,''),' ','') "
+                "|| ',') LIKE ?")
+            params.append(f"%,{filters['mitre']},%")
         where = 'WHERE ' + ' AND '.join(clauses)
+        # Keyset pagination (v4 Phase 5): cursor = last id of the
+        # previous page; trail carries earlier cursors for prev.
+        # Old ?page=N URLs still work via a one-off OFFSET fallback.
+        cursor = request.args.get('cursor', '', type=str)
+        trail = request.args.get('trail', '', type=str)[:512]
+        next_cursor = prev_cursor = prev_trail = ''
+        has_next = False
         if query_error:
             total, rows = 0, []
         else:
@@ -2284,13 +3352,29 @@ def create_app(config=None):
                 f'SELECT COUNT(*) n FROM incidents i '
                 f'LEFT JOIN targets t ON t.id=i.target_id {where}',
                 params).fetchone()['n']
+            if cursor.isdigit():
+                page_where = where + ' AND i.id<?'
+                page_params = params + [int(cursor)]
+                offset = 0
+            else:
+                page_where, page_params = where, params
+                offset = (page - 1) * per_page
             rows = [dict(r) for r in c.execute(
                 f"""SELECT i.*, t.name AS target_name,
                     u.username AS assignee_name FROM incidents i
                     LEFT JOIN targets t ON t.id=i.target_id
-                    LEFT JOIN users u ON u.id=i.assignee_id {where}
+                    LEFT JOIN users u ON u.id=i.assignee_id
+                    {page_where}
                     ORDER BY i.id DESC LIMIT ? OFFSET ?""",
-                params + [per_page, (page - 1) * per_page])]
+                page_params + [per_page + 1, offset])]
+            has_next = len(rows) > per_page
+            rows = rows[:per_page]
+            if rows and has_next:
+                next_cursor = str(rows[-1]['id'])
+            if page > 1:
+                parts = [t for t in trail.split(',') if t]
+                prev_cursor = parts[-1] if parts else ''
+                prev_trail = ','.join(parts[:-1])
             for row in rows:
                 row['sla'] = cases.sla_state(row)
                 row['priority'] = row.get('priority') or \
@@ -2307,6 +3391,9 @@ def create_app(config=None):
         return render_template(
             'incidents.html', rows=rows, filters=filters,
             page=page, total=total, per_page=per_page,
+            cursor=cursor, trail=trail, next_cursor=next_cursor,
+            prev_cursor=prev_cursor, prev_trail=prev_trail,
+            has_next=has_next,
             targets=targets, query_error=query_error,
             saved_searches=entities.list_saved_searches(
                 c, g.user, _scope(c), kind='incidents'),
@@ -2374,6 +3461,11 @@ def create_app(config=None):
             clauses.append('e.received_at<=?')
             params.append(filters['until'])
         where = 'WHERE ' + ' AND '.join(clauses)
+        # Keyset pagination on (received_at, id); see incidents.
+        cursor = request.args.get('cursor', '', type=str)[:128]
+        trail = request.args.get('trail', '', type=str)[:1024]
+        next_cursor = prev_cursor = prev_trail = ''
+        has_next = False
         if query_error:
             total, rows = 0, []
         else:
@@ -2381,12 +3473,32 @@ def create_app(config=None):
                 f'SELECT COUNT(*) n FROM events e '
                 f'LEFT JOIN targets t ON t.id=e.target_id {where}',
                 params).fetchone()['n']
+            page_where, page_params = where, list(params)
+            offset = (page - 1) * per_page
+            if '|' in cursor:
+                cur_ts, _sep, cur_id = cursor.rpartition('|')
+                if cur_id.isdigit() and cur_ts:
+                    page_where = (where + ' AND (e.received_at<? '
+                                  'OR (e.received_at=? AND e.id<?))')
+                    page_params = params + [cur_ts, cur_ts,
+                                            int(cur_id)]
+                    offset = 0
             rows = c.execute(
                 f"""SELECT e.*, t.name AS target_name FROM events e
-                    LEFT JOIN targets t ON t.id=e.target_id {where}
+                    LEFT JOIN targets t ON t.id=e.target_id
+                    {page_where}
                     ORDER BY e.received_at DESC, e.id DESC
                     LIMIT ? OFFSET ?""",
-                params + [per_page, (page - 1) * per_page]).fetchall()
+                page_params + [per_page + 1, offset]).fetchall()
+            has_next = len(rows) > per_page
+            rows = rows[:per_page]
+            if rows and has_next:
+                next_cursor = (f"{rows[-1]['received_at']}|"
+                               f"{rows[-1]['id']}")
+            if page > 1:
+                parts = [t for t in trail.split(',') if t]
+                prev_cursor = parts[-1] if parts else ''
+                prev_trail = ','.join(parts[:-1])
         t_clause, t_params = scopemod.clause('id', _scope(c))
         targets = c.execute(
             f'SELECT id,name FROM targets WHERE {t_clause} '
@@ -2399,6 +3511,9 @@ def create_app(config=None):
         return render_template(
             'events.html', rows=rows, filters=filters,
             page=page, total=total, per_page=per_page,
+            cursor=cursor, trail=trail, next_cursor=next_cursor,
+            prev_cursor=prev_cursor, prev_trail=prev_trail,
+            has_next=has_next,
             targets=targets, event_types=sorted(EVENT_TYPES),
             query_error=query_error,
             saved_searches=entities.list_saved_searches(
@@ -2449,6 +3564,156 @@ def create_app(config=None):
     @login_required
     def entity_service(key):
         return _entity_page('service', key)
+
+    # --------------------------------- grouped-nav landing pages (v4)
+    # Monitor / Investigate / Detect / Manage / System groups in
+    # the sidebar map onto these plus the existing pages; URLs of
+    # existing pages are unchanged. Every read below is scoped
+    # exactly like the Overview aggregates.
+    @app.route('/entities')
+    @login_required
+    def entities_index():
+        c = conn()
+        scope = _scope(c)
+        entity_type = request.args.get('type', '').strip()
+        key = request.args.get('key', '').strip()[:128]
+        if entity_type in ('user', 'ip', 'service') and key:
+            return redirect(url_for(f'entity_{entity_type}', key=key))
+        clause, params = scopemod.clause('target_id', scope)
+        clause += (' AND COALESCE(target_id,-1) NOT IN '
+                   '(SELECT id FROM targets WHERE is_selftest=1)')
+
+        def top(column):
+            return [dict(r) for r in c.execute(
+                f'SELECT {column} name, COUNT(*) n FROM events '
+                f"WHERE {clause} AND COALESCE({column},'')<>'' "
+                f'GROUP BY {column} ORDER BY n DESC, name LIMIT 10',
+                params)]
+
+        return render_template(
+            'entities.html',
+            risk_entities=risk.top_risky_entities(c, scope),
+            top_users=top('username'), top_ips=top('source_ip'),
+            service_options=[(k, v[0]) for k, v in
+                             services.SERVICES.items()])
+
+    @app.route('/cases')
+    @login_required
+    def cases_page():
+        c = conn()
+        scope = _scope(c)
+        clause, params = scopemod.clause('i.target_id', scope)
+        rows = [dict(r) for r in c.execute(
+            'SELECT i.id, i.title, i.severity, i.priority, '
+            'i.disposition, i.status, i.category, i.owasp_state, '
+            'i.risk_score, i.username, i.source_ip, '
+            'i.first_seen, i.synthetic, i.assignee_id, '
+            't.name AS target_name, u.username AS assignee_name, '
+            'i.sla_ack_due, i.sla_resolve_due, i.acked_at, '
+            'i.resolved_at FROM incidents i '
+            'LEFT JOIN targets t ON t.id=i.target_id '
+            'LEFT JOIN users u ON u.id=i.assignee_id '
+            f'WHERE {clause} '
+            'AND COALESCE(i.target_id,-1) NOT IN '
+            '(SELECT id FROM targets WHERE is_selftest=1) '
+            f"AND {cases.status_sql('i.')} IN "
+            "('NEW','ACKNOWLEDGED','INVESTIGATING') "
+            'ORDER BY CASE i.priority '
+            "WHEN 'P1' THEN 0 WHEN 'P2' THEN 1 "
+            "WHEN 'P3' THEN 2 ELSE 3 END, i.first_seen, i.id "
+            'LIMIT 50', params)]
+        for row in rows:
+            row['sla'] = cases.sla_state(row)
+            row['priority'] = row.get('priority') or \
+                cases.priority_for_severity(row['severity'])
+        return render_template(
+            'cases.html', cases=rows,
+            metrics=cases.metrics(c, scope))
+
+    @app.route('/threat-intelligence')
+    @login_required
+    def threat_intelligence_page():
+        c = conn()
+        scope = _scope(c)
+        clause, params = scopemod.clause('target_id', scope)
+        clause += (' AND COALESCE(target_id,-1) NOT IN '
+                   '(SELECT id FROM targets WHERE is_selftest=1)')
+        since = (datetime.now(timezone.utc)
+                 - timedelta(days=7)).isoformat(timespec='seconds')
+        techniques = {}
+        synthetic_techniques = {}
+        for r in c.execute(
+                'SELECT mitre, synthetic, COUNT(*) n FROM incidents '
+                f"WHERE {clause} AND first_seen>=? "
+                "AND COALESCE(mitre,'')<>'' "
+                'GROUP BY mitre, synthetic',
+                params + [since]):
+            bucket = synthetic_techniques if r['synthetic'] \
+                else techniques
+            for tech in [t.strip() for t in r['mitre'].split(',')
+                         if t.strip()]:
+                bucket[tech] = bucket.get(tech, 0) + r['n']
+        web_patterns = [dict(r) for r in c.execute(
+            'SELECT web_category, COUNT(*) n FROM events '
+            f"WHERE {clause} AND received_at>=? "
+            "AND COALESCE(web_category,'')<>'' "
+            'GROUP BY web_category ORDER BY n DESC, web_category',
+            params + [since])]
+        categories = [dict(r) for r in c.execute(
+            'SELECT category, COUNT(*) n FROM incidents '
+            f"WHERE {clause} AND first_seen>=? "
+            "AND COALESCE(category,'')<>'' "
+            'GROUP BY category ORDER BY n DESC, category',
+            params + [since])]
+        try:
+            enrich_status = enrich.status(c)
+        except Exception:
+            enrich_status = {'available': False, 'stale': False,
+                             'reputation_external': False}
+        reputation = None
+        if scope is None:
+            # Global cache counters are Admin-only, like the
+            # global ingest counters (DECISIONS #13).
+            try:
+                row = c.execute(
+                    'SELECT COUNT(*) n, '
+                    'SUM(COALESCE(score,0)>0) positive '
+                    'FROM ip_reputation').fetchone()
+                reputation = {'cached': row['n'] or 0,
+                              'positive': row['positive'] or 0}
+            except Exception:
+                reputation = {'cached': 0, 'positive': 0}
+        return render_template(
+            'threat_intelligence.html',
+            techniques=sorted(techniques.items(),
+                              key=lambda kv: (-kv[1], kv[0]))[:15],
+            synthetic_techniques=sorted(
+                synthetic_techniques.items(),
+                key=lambda kv: (-kv[1], kv[0]))[:15],
+            web_patterns=web_patterns, categories=categories,
+            enrich_available=enrich_status.get('available'),
+            enrich_stale=enrich_status.get('stale'),
+            reputation_external=enrich_status.get(
+                'reputation_external'),
+            reputation=reputation)
+
+    @app.route('/mitre')
+    @login_required
+    def mitre_page():
+        window = request.args.get('window', '24h')
+        if window not in WINDOWS:
+            window = '24h'
+        soc = _soc_stats(conn(), window, _scope())
+        return render_template(
+            'mitre.html', soc=soc, window=window,
+            coverage=catalog.mitre_coverage(conn(), _scope()),
+            windows=('15m', '1h', '24h', 'all'))
+
+    @app.route('/data-sources')
+    @login_required
+    def data_sources_page():
+        soc = _soc_stats(conn(), '24h', _scope())
+        return render_template('data_sources.html', soc=soc)
 
     def _saved_redirect(kind):
         return redirect(url_for(
@@ -2550,10 +3815,12 @@ def create_app(config=None):
                ON ie.event_id=e.id WHERE ie.incident_id=?
                AND {ev_clause} ORDER BY e.ts""",
             [incident_id] + ev_params).fetchall()
-        history = c.execute(
-            'SELECT * FROM triage_history WHERE incident_id=? ORDER BY id DESC',
-            (incident_id,)).fetchall()
-        lang = 'ar' if request.args.get('lang') == 'ar' else 'en'
+        history = [dict(r) for r in c.execute(
+            'SELECT * FROM triage_history WHERE incident_id=? '
+            'ORDER BY id DESC', (incident_id,))]
+        for row in history:
+            if row['analyst'] == 'system':
+                row['notes'] = detection.present_text(row['notes'])
         assignee_name = None
         if incident['assignee_id']:
             row = c.execute('SELECT username FROM users WHERE id=?',
@@ -2578,6 +3845,14 @@ def create_app(config=None):
                 c, incident, _scope(c)),
             evidence=cases.evidence_view(c, incident),
             case_timeline=cases.incident_timeline(c, incident_id),
+            incident_status=cases.incident_status(incident),
+            allowed_transitions=cases.TRANSITIONS.get(
+                cases.incident_status(incident), ()),
+            audit_history=cases.incident_audit(c, incident_id),
+            rule_catalog=catalog.get(incident['rule_id'])
+            if 'rule_id' in incident.keys() else None,
+            detection_kind=detection.detection_kind(
+                incident['method']),
             # Phase 5: "why this score" contributors on risk
             # incidents (None for other incidents), scoped.
             risk_detail=risk.incident_risk_detail(
@@ -2585,63 +3860,112 @@ def create_app(config=None):
             enrichment=enrich.incident_enrichment(c, incident,
                                                   timeline),
             explanation=llm_guardrails.explain(
-                incident, [e['evidence'] for e in timeline], lang),
-            lang=lang)
+                incident, [e['evidence'] for e in timeline]))
 
-    @app.route('/incidents/<int:incident_id>/triage', methods=['POST'])
+    @app.route('/incidents/<int:incident_id>/triage',
+               methods=['POST'])
     @role_required('Admin', 'Analyst')
     @csrf_protect
     def triage(incident_id):
-        disposition = request.form.get('disposition', '')
-        notes = request.form.get('notes', '')[:2000]
-        if disposition not in ('OPEN', 'INVESTIGATING', 'CONTAINED',
-                               'FALSE_POSITIVE'):
-            abort(400, 'bad disposition')
         c = conn()
         row = c.execute('SELECT * FROM incidents WHERE id=?',
                         (incident_id,)).fetchone()
         if row is None or not scopemod.can_see(_scope(c),
                                                row['target_id']):
             abort(404)
-        # Phase 7: stamps acked/contained/resolved, counts
-        # reopens, writes triage history + audit (same as before).
-        cases.apply_disposition(c, row, disposition,
-                                g.user['username'], notes=notes)
-        c.commit()
-        flash('Triage decision saved. CONTAINED documents a human action; '
-              'the system blocked nothing.')
-        return redirect(url_for('incident_detail', incident_id=incident_id))
+        notes = request.form.get('notes', '')[:2000]
+        status = request.form.get('status', '').strip().upper()
+        try:
+            if status:
+                result = cases.apply_transition(
+                    c, row, status, g.user['username'],
+                    classification=request.form.get(
+                        'classification', ''),
+                    explanation=request.form.get(
+                        'explanation', '')[:2000],
+                    notes=notes)
+                flash(
+                    f"Incident {cases.STATUS_LABELS[result['status']]}. "
+                    'The system blocked nothing; this records a '
+                    'human decision.')
+            else:
+                disposition = request.form.get('disposition', '')
+                if disposition not in ('OPEN', 'INVESTIGATING',
+                                       'CONTAINED',
+                                       'FALSE_POSITIVE'):
+                    abort(400, 'bad disposition')
+                cases.apply_disposition(
+                    c, row, disposition, g.user['username'],
+                    notes=notes)
+                flash('Triage decision saved. This records a '
+                      'human action; the system blocked nothing.')
+            c.commit()
+        except cases.CaseError as exc:
+            c.rollback()
+            flash(str(exc))
+        return redirect(url_for('incident_detail',
+                                incident_id=incident_id))
 
     @app.route('/export/incidents.csv')
     @role_required('Admin', 'Analyst')
     def export_csv():
         c = conn()
-        clause, params = scopemod.clause('target_id', _scope(c))
+        scope = _scope(c)
+        clause, params = scopemod.clause('target_id', scope)
         clause += (' AND COALESCE(target_id,-1) NOT IN '
                    '(SELECT id FROM targets WHERE is_selftest=1)')
-        rows = c.execute(
-            f'SELECT * FROM incidents WHERE {clause} ORDER BY id',
-            params).fetchall()
-        out = io.StringIO()
-        writer = csv.writer(out)
-        writer.writerow(['id', 'title', 'severity', 'risk_score', 'username',
-                         'source_ip', 'disposition', 'first_seen', 'last_seen',
-                         'synthetic'])
+        cap = app.config['EXPORT_MAX_ROWS']
+        total = c.execute(
+            f'SELECT COUNT(*) n FROM incidents WHERE {clause}',
+            params).fetchone()['n']
+        if total > cap:
+            return {'error': (
+                f'export too large: {total} incidents exceeds '
+                f'the {cap}-row cap (SIEM_EXPORT_MAX_ROWS); '
+                'narrow the scope or raise the cap')}, 413
+        dbmod.audit(c, g.user['username'], 'export_incidents_csv',
+                    f'rows={total}')
+        c.commit()
+        fields = ('id', 'title', 'severity', 'risk_score',
+                  'username', 'source_ip', 'disposition', 'status',
+                  'resolution_classification', 'category',
+                  'owasp_state', 'first_seen', 'last_seen',
+                  'closed_at', 'synthetic')
 
         def safe(value):
             text = redact_text(str(value))
-            return "'" + text if text[:1] in ('=', '+', '-', '@') else text
+            return "'" + text if text[:1] in ('=', '+', '-', '@') \
+                else text
 
-        for r in rows:
-            writer.writerow([safe(r[k]) for k in (
-                'id', 'title', 'severity', 'risk_score', 'username',
-                'source_ip', 'disposition', 'first_seen', 'last_seen',
-                'synthetic')])
-        c2 = conn()
-        dbmod.audit(c2, g.user['username'], 'export_incidents_csv')
-        c2.commit()
-        return Response(out.getvalue(), mimetype='text/csv', headers={
-            'Content-Disposition': 'attachment; filename=incidents.csv'})
+        def generate():
+            # Streamed in batches from a dedicated connection;
+            # the whole export is never held in memory.
+            stream_conn = dbmod.connect(app.config['DB_PATH'])
+            try:
+                out = io.StringIO()
+                writer = csv.writer(out)
+                writer.writerow(list(fields))
+                yield out.getvalue()
+                cursor = stream_conn.execute(
+                    f'SELECT * FROM incidents WHERE {clause} '
+                    'ORDER BY id LIMIT ?', params + [cap])
+                while True:
+                    batch = cursor.fetchmany(500)
+                    if not batch:
+                        break
+                    out = io.StringIO()
+                    writer = csv.writer(out)
+                    for r in batch:
+                        writer.writerow([safe(
+                            r[k] if k in r.keys() else '')
+                            for k in fields])
+                    yield out.getvalue()
+            finally:
+                stream_conn.close()
+
+        return Response(generate(), mimetype='text/csv', headers={
+            'Content-Disposition':
+                'attachment; filename=incidents.csv'})
 
     @app.route('/export/incidents.pdf')
     @role_required('Admin', 'Analyst')
@@ -2650,14 +3974,23 @@ def create_app(config=None):
         clause, params = scopemod.clause('target_id', _scope(c))
         clause += (' AND COALESCE(target_id,-1) NOT IN '
                    '(SELECT id FROM targets WHERE is_selftest=1)')
+        cap = app.config['EXPORT_MAX_ROWS']
         rows = c.execute(
-            f'SELECT * FROM incidents WHERE {clause} ORDER BY id',
-            params).fetchall()
-        dbmod.audit(c, g.user['username'], 'export_incidents_pdf')
+            f'SELECT * FROM incidents WHERE {clause} '
+            'ORDER BY id LIMIT ?', params + [cap + 1]).fetchall()
+        if len(rows) > cap:
+            return {'error': (
+                f'export too large: more than {cap} incidents '
+                '(SIEM_EXPORT_MAX_ROWS); narrow the scope or '
+                'raise the cap')}, 413
+        dbmod.audit(c, g.user['username'], 'export_incidents_pdf',
+                    f'rows={len(rows)}')
         c.commit()
-        return Response(incidents_pdf(rows), mimetype='application/pdf',
+        return Response(incidents_pdf(rows),
+                        mimetype='application/pdf',
                         headers={'Content-Disposition':
-                                 'attachment; filename=incidents.pdf'})
+                                 'attachment; '
+                                 'filename=incidents.pdf'})
 
     # ------------------------------------------- cases + assets
     # Phase 7: notes/assignment/priority/links/exports on the
@@ -2683,9 +4016,7 @@ def create_app(config=None):
             cases.add_note(c, incident_id, g.user,
                            request.form.get('body', ''))
             c.commit()
-            flash('Note added. Notes are append-only; correct a '
-                  'mistake with a new note. / أُضيفت الملاحظة؛ '
-                  'الملاحظات لا تُعدَّل، صحّح بملاحظة جديدة.')
+            flash('Note added. Notes are append-only; correct a mistake with a new note.')
         except cases.CaseError as exc:
             c.rollback()
             flash(str(exc))
@@ -2704,7 +4035,7 @@ def create_app(config=None):
                 c, incident, request.form.get('assignee_id', ''),
                 g.user['username'])
             c.commit()
-            flash('Assignee updated. / حُدّث المسؤول عن الحالة.')
+            flash('Assignee updated.')
         except cases.CaseError as exc:
             c.rollback()
             flash(str(exc))
@@ -2723,7 +4054,7 @@ def create_app(config=None):
                                request.form.get('priority', ''),
                                g.user['username'])
             c.commit()
-            flash('Priority updated. / حُدّثت الأولوية.')
+            flash('Priority updated.')
         except cases.CaseError as exc:
             c.rollback()
             flash(str(exc))
@@ -2742,7 +4073,7 @@ def create_app(config=None):
                 c, incident, request.form.get('other_id', ''),
                 g.user['username'], _scope(c))
             c.commit()
-            flash('Incidents linked. / رُبطت الحادثتان.')
+            flash('Incidents linked.')
         except cases.CaseError as exc:
             c.rollback()
             flash(str(exc))
@@ -2759,7 +4090,7 @@ def create_app(config=None):
         cases.unlink_incidents(c, incident, other_id,
                                g.user['username'])
         c.commit()
-        flash('Link removed. / أُزيل الربط.')
+        flash('Link removed.')
         return redirect(url_for('incident_detail',
                                 incident_id=incident_id))
 
@@ -2829,10 +4160,7 @@ def create_app(config=None):
                 daily_budget_cost=request.form.get(
                     'daily_budget_cost', ''))
             c.commit()
-            flash('Asset saved. Only confirmed assets affect '
-                  'risk points, severity floors and silence '
-                  'detection. / حُفظ الأصل؛ الأصول المؤكدة فقط '
-                  'تؤثر في النقاط وكشف الصمت.')
+            flash('Asset saved. Only confirmed assets affect risk points, severity floors and silence detection.')
         except cases.CaseError as exc:
             c.rollback()
             flash(str(exc))
@@ -2858,9 +4186,7 @@ def create_app(config=None):
                 reason=request.form.get('reason', ''),
                 actor=g.user['username'])
             c.commit()
-            flash('Maintenance window saved; silence detection '
-                  'is suppressed inside it. / حُفظت نافذة '
-                  'الصيانة؛ كشف الصمت متوقف داخلها.')
+            flash('Maintenance window saved; silence detection is suppressed inside it.')
         except cases.CaseError as exc:
             c.rollback()
             flash(str(exc))
@@ -2876,7 +4202,7 @@ def create_app(config=None):
         cases.delete_maintenance_window(c, window_id,
                                         g.user['username'])
         c.commit()
-        flash('Maintenance window deleted. / حُذفت نافذة الصيانة.')
+        flash('Maintenance window deleted.')
         return redirect(url_for('assets_page'))
 
     # ------------------------------------------------------------- targets
@@ -3040,9 +4366,33 @@ def create_app(config=None):
     @login_required
     def stream():
         """Authenticated SSE: snapshot, then new events/incidents as they
-        land, with heartbeats. ?once=1 returns one snapshot (tests)."""
+        land, with heartbeats. ?once=1 returns one snapshot (tests).
+
+        Concurrent streams are capped per user and globally
+        (pre-push audit; each stream holds a server thread).
+        Over the cap: 503 with a poll fallback message. The
+        session is revalidated on every poll, so disabling a
+        user or bumping their session_version ends live streams
+        within one poll interval."""
         once = bool(request.args.get('once'))
         stream_user = {'id': g.user['id'], 'role': g.user['role']}
+        stream_session_version = session.get('session_version')
+        registry = app.extensions['sse_registry']
+        _released = []
+
+        def _release_stream():
+            # Idempotent: generator finally + response close may
+            # both fire; a never-iterated generator still frees
+            # its slot via call_on_close below.
+            if not _released:
+                _released.append(True)
+                registry.release(stream_user['id'])
+
+        if not registry.acquire(stream_user['id']):
+            return {'error': 'too many live streams; close a '
+                             'dashboard tab or poll '
+                             '/api/stats instead',
+                    'fallback': 'poll'}, 503
 
         def _stream_scope(c):
             # Re-read assignments on every poll so an unassignment
@@ -3064,7 +4414,8 @@ def create_app(config=None):
                     params).fetchone()['n'],
                 'open_incidents': c.execute(
                     'SELECT COUNT(*) n FROM incidents '
-                    f"WHERE disposition='OPEN' AND {clause}",
+                    f"WHERE {cases.status_sql()}='NEW' "
+                    f"AND {clause}",
                     params).fetchone()['n'],
                 'last_event_id': c.execute(
                     'SELECT COALESCE(MAX(id),0) n FROM events '
@@ -3076,6 +4427,12 @@ def create_app(config=None):
             }
 
         def gen():
+            # Bounded stream (v4 Phase 5): one gunicorn thread per
+            # client, polling with id-cursor queries only, for at
+            # most SSE_MAX_SECONDS; EventSource reconnects after
+            # the server closes, so thread lifetime is capped.
+            deadline = time.time() + app.config['SSE_MAX_SECONDS']
+            poll = app.config['SSE_POLL_SECONDS']
             c = dbmod.connect(app.config['DB_PATH'])
             try:
                 snap = snapshot(c)
@@ -3085,8 +4442,18 @@ def create_app(config=None):
                 last_event, last_incident = (snap['last_event_id'],
                                              snap['last_incident_id'])
                 idle = 0
-                while True:
-                    time.sleep(2)
+                while time.time() < deadline:
+                    time.sleep(poll)
+                    # Revalidate the session (disabled user /
+                    # session_version bump ends the stream).
+                    row = c.execute(
+                        'SELECT disabled, session_version '
+                        'FROM users WHERE id=?',
+                        (stream_user['id'],)).fetchone()
+                    if row is None or row['disabled'] or \
+                            row['session_version'] != \
+                            stream_session_version:
+                        return
                     clause, params = scopemod.clause(
                         'target_id', _stream_scope(c))
                     clause += (' AND COALESCE(target_id,-1) '
@@ -3129,14 +4496,18 @@ def create_app(config=None):
                         yield f'event: update\ndata: {json.dumps(payload)}\n\n'
                     else:
                         idle += 1
-                        if idle >= 7:  # ~15s heartbeat
+                        if idle * poll >= 15:  # ~15s heartbeat
                             idle = 0
                             yield ': heartbeat\n\n'
             finally:
                 c.close()
+                _release_stream()
 
-        return Response(gen(), mimetype='text/event-stream', headers={
-            'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+        response = Response(gen(), mimetype='text/event-stream',
+                            headers={'Cache-Control': 'no-cache',
+                                     'X-Accel-Buffering': 'no'})
+        response.call_on_close(_release_stream)
+        return response
 
     # ------------------------------------------- training + rule modes
     # Production (not lab): Admin-only, CSRF on every state change,
@@ -3149,9 +4520,28 @@ def create_app(config=None):
             app.config['AI_MODEL_PATH'])
         stat_info, stat_error = training.statistical_status(
             app.config['MODEL_PATH'])
+        lab_ai_info, lab_ai_error = training.ai_status(
+            _lab_model_path('ai'))
+        lab_stat_info, lab_stat_error = \
+            training.statistical_status(_lab_model_path(
+                'statistical'))
+        gates = training.effective_gates(
+            app.config['TRAIN_MIN_EVENTS'],
+            app.config['TRAIN_MIN_SPAN_DAYS'])
         return render_template(
             'training.html', ai_model=ai_info, ai_error=ai_error,
             stat_model=stat_info, stat_error=stat_error,
+            lab_ai_model=lab_ai_info, lab_ai_error=lab_ai_error,
+            lab_stat_model=lab_stat_info,
+            lab_stat_error=lab_stat_error,
+            ai_health=training.model_health(c, ai_info),
+            stat_health=training.model_health(c, stat_info),
+            ai_rule_state=detection.rule_state_label(
+                detection.rule_mode(c, 'ai_anomaly')),
+            stat_rule_state=detection.rule_state_label(
+                detection.rule_mode(c, 'statistical_baseline')),
+            gates=gates,
+            contamination=ai_anomaly.contamination_from_env(),
             sklearn_available=ai_anomaly.sklearn_available(),
             targets=c.execute(
                 'SELECT id,name FROM targets WHERE '
@@ -3160,8 +4550,8 @@ def create_app(config=None):
                 scopemod.clause('id', _scope(c))[1]).fetchall(),
             runs=training.recent_runs(c),
             default_window=training.DEFAULT_WINDOW_DAYS,
-            min_events=app.config['TRAIN_MIN_EVENTS'],
-            min_span_days=app.config['TRAIN_MIN_SPAN_DAYS'])
+            min_events=gates['min_events'],
+            min_span_days=gates['min_span_days'])
 
     def _training_form():
         try:
@@ -3185,17 +4575,26 @@ def create_app(config=None):
     @app.route('/training/ai', methods=['POST'])
     @role_required('Admin')
     @csrf_protect
+    @stepup_required
     def training_ai():
         try:
             result = training.train_ai(
                 conn(), actor=g.user['username'],
                 model_path=app.config['AI_MODEL_PATH'],
                 **_training_form())
+            mode = detection.rule_mode(conn(), 'ai_anomaly')
             flash(f"AI model (Isolation Forest) trained on "
                   f"{result['events_used']} live events "
                   f"({result['events_excluded']} excluded as tied to "
-                  f"open/contained incidents). It now scores new "
-                  f"events in production; nothing is blocked.")
+                  f"open/contained incidents), version "
+                  f"{result['model_version']}. The ai_anomaly rule "
+                  f"is {detection.rule_state_label(mode)}"
+                  + ('; flags are shadow hits until an Admin '
+                     'promotes the rule on the Rules page after '
+                     'the monitor period.'
+                     if mode == 'monitor' else
+                     '; it scores new events in production.')
+                  + ' Nothing is blocked.')
         except training.TrainingRefused as exc:
             flash(f'Training refused: {exc}')
         return redirect(url_for('training_page'))
@@ -3203,6 +4602,7 @@ def create_app(config=None):
     @app.route('/training/statistical', methods=['POST'])
     @role_required('Admin')
     @csrf_protect
+    @stepup_required
     def training_statistical():
         try:
             result = training.train_statistical(
@@ -3218,6 +4618,65 @@ def create_app(config=None):
         except training.TrainingRefused as exc:
             flash(f'Training refused: {exc}')
         return redirect(url_for('training_page'))
+
+    def _promote_lab(kind):
+        production = (app.config['AI_MODEL_PATH'] if kind == 'ai'
+                      else app.config['MODEL_PATH'])
+        try:
+            result = training.promote_lab_model(
+                conn(), actor=g.user['username'], kind=kind,
+                lab_path=_lab_model_path(kind),
+                production_path=production,
+                confirmed=request.form.get(
+                    'confirm_promotion') == 'yes',
+                min_count=app.config['TRAIN_MIN_EVENTS'],
+                min_span=app.config['TRAIN_MIN_SPAN_DAYS'])
+            flash(f"Lab {kind} model promoted to production "
+                  f"(version {result['model_version']}). The "
+                  'rule state is unchanged; promote the rule '
+                  'separately on the Rules page if it is still '
+                  'in Monitor. Recorded in the audit log.')
+        except training.TrainingRefused as exc:
+            flash(f'Promotion refused: {exc}')
+        return redirect(url_for('training_page'))
+
+    @app.route('/training/promote-lab-ai', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def training_promote_lab_ai():
+        return _promote_lab('ai')
+
+    @app.route('/training/promote-lab-statistical',
+               methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def training_promote_lab_statistical():
+        return _promote_lab('statistical')
+
+    @app.route('/analytics')
+    @role_required('Admin', 'Analyst')
+    def analytics_page():
+        c = conn()
+        scope = _scope(c)
+        ai_info, ai_error = training.ai_status(
+            app.config['AI_MODEL_PATH'])
+        stat_info, stat_error = training.statistical_status(
+            app.config['MODEL_PATH'])
+        return render_template(
+            'analytics.html',
+            detection=analytics.detection_quality(c, scope),
+            data=analytics.data_quality(c, scope),
+            weights=risk.load_weights(),
+            risk_cfg=risk.resolve_config(),
+            ai_model=ai_info, ai_error=ai_error,
+            ai_health=training.model_health(
+                c, ai_info, scope=scope),
+            stat_model=stat_info, stat_error=stat_error,
+            stat_health=training.model_health(
+                c, stat_info, scope=scope),
+            scope_admin=scope is None)
 
     @app.route('/rules')
     @role_required('Admin')
@@ -3270,6 +4729,29 @@ def create_app(config=None):
             flash(f'Demotion refused: {exc}')
         return redirect(url_for('rules_page'))
 
+    @app.route('/rules/<rule_id>/state', methods=['POST'])
+    @role_required('Admin')
+    @csrf_protect
+    @stepup_required
+    def rule_state(rule_id):
+        c = conn()
+        try:
+            result = detection.set_rule_state(
+                c, rule_id, request.form.get('state', ''),
+                g.user['username'],
+                days=app.config['RULE_MONITOR_DAYS'])
+            c.commit()
+            flash(f"Rule {rule_id} is now "
+                  f"{result['state_label']}. Recorded in the "
+                  'audit log.')
+        except ValueError as exc:
+            c.rollback()
+            dbmod.audit(c, g.user['username'],
+                        'rule_state_refused', str(exc))
+            c.commit()
+            flash(f'State change refused: {exc}')
+        return redirect(url_for('rules_page'))
+
     # ------------------------------------------------- notifications
     # Phase 3: channel management + delivery log. Scoped like every
     # other data page: global channels are Admin-only, target
@@ -3285,9 +4767,19 @@ def create_app(config=None):
         if channel is None or not notify.channel_visible(
                 channel, _scope(c)):
             abort(404)
-        if not scopemod.is_admin(g.user) \
-                and channel['created_by'] != g.user['username']:
-            abort(403)
+        if not scopemod.is_admin(g.user):
+            # Owner identity by user id when present (pre-push
+            # audit): usernames can be renamed/reused, ids
+            # cannot. Legacy rows without owner_user_id fall
+            # back to the creator username.
+            owner_id = (channel['owner_user_id']
+                        if 'owner_user_id' in channel.keys()
+                        else None)
+            if owner_id is not None:
+                if owner_id != g.user['id']:
+                    abort(403)
+            elif channel['created_by'] != g.user['username']:
+                abort(403)
         return channel
 
     @app.route('/notifications')
@@ -3482,10 +4974,7 @@ def create_app(config=None):
                 key=request.form.get('key', ''),
                 actor=g.user['username'])
             c.commit()
-            flash('Honeytoken saved. A match raises an immediate '
-                  'critical (P1) incident; nothing is blocked '
-                  'automatically. / حُفظ الطُعم؛ لمسه يرفع حادثة '
-                  'حرجة فورية P1.')
+            flash('Honeytoken saved. A match raises an immediate critical (P1) incident; nothing is blocked automatically.')
         except phase10.Phase10Error as exc:
             c.rollback()
             flash(str(exc))
@@ -3547,9 +5036,7 @@ def create_app(config=None):
             flash(str(exc))
             return redirect(url_for('selftest_page'))
         if result['status'] == 'passed':
-            flash('Pipeline self-test passed: signed synthetic '
-                  'event ingested, incident created, notification '
-                  'outbox row written. / نجح اختبار خط الأنابيب.')
+            flash('Pipeline self-test passed: signed synthetic event ingested, incident created, notification outbox row written.')
         else:
             flash('Pipeline self-test FAILED: '
                   f"{result['checks']} {result['error']} "
@@ -3601,8 +5088,7 @@ def create_app(config=None):
             flash('This week’s digest was already sent to '
                   'your channels; it is not sent twice.')
         elif result['channels']:
-            flash(f"Digest queued to {result['channels']} of "
-                  'your channel(s). / أُرسل الملخص إلى قنواتك.')
+            flash(f"Digest queued to {result['channels']} of your channel(s).")
         else:
             flash('You have no enabled notification channel of '
                   'your own yet, so nothing was queued. The PDF '
@@ -3715,19 +5201,16 @@ def create_app(config=None):
             if not app.config['LAB_MODE']:
                 abort(404)
             return view(*a, **kw)
+        wrapped._policy_roles = ('Admin',)
+        if getattr(view, '_policy_csrf', None) is not None:
+            wrapped._policy_csrf = view._policy_csrf
         return wrapped
 
     def _lab_context(c):
-        model_info, model_error = None, None
-        if os.path.exists(app.config['MODEL_PATH']):
-            try:
-                m = anomaly.load_model(app.config['MODEL_PATH'])
-                model_info = {k: m[k] for k in (
-                    'version', 'method', 'features', 'trained_at',
-                    'training_window', 'training_events', 'window_start',
-                    'window_end', 'threshold')}
-            except Exception as exc:  # tampered/corrupt: fail closed, say so
-                model_error = str(exc)
+        # Lab artifacts only (isolated files); production status
+        # is shown read-only so the separation is visible.
+        model_info, model_error = training.statistical_status(
+            _lab_model_path('statistical'))
         runs = c.execute('SELECT * FROM lab_runs ORDER BY id DESC '
                          'LIMIT 10').fetchall()
         last_eval = None
@@ -3738,11 +5221,12 @@ def create_app(config=None):
                 except ValueError:
                     last_eval = None
                 break
-        ai_info, ai_error = None, None
-        try:
-            ai_info = ai_anomaly.model_status(app.config['AI_MODEL_PATH'])
-        except Exception as exc:
-            ai_error = str(exc)
+        ai_info, ai_error = training.ai_status(
+            _lab_model_path('ai'))
+        prod_ai_info, prod_ai_error = training.ai_status(
+            app.config['AI_MODEL_PATH'])
+        prod_stat_info, prod_stat_error = \
+            training.statistical_status(app.config['MODEL_PATH'])
         last_ai_eval = None
         for run in runs:
             if run['action'] == 'evaluate_ai':
@@ -3753,6 +5237,10 @@ def create_app(config=None):
                 break
         return {'model': model_info, 'model_error': model_error,
                 'ai_model': ai_info, 'ai_error': ai_error,
+                'prod_ai_model': prod_ai_info,
+                'prod_ai_error': prod_ai_error,
+                'prod_stat_model': prod_stat_info,
+                'prod_stat_error': prod_stat_error,
                 'sklearn_available': ai_anomaly.sklearn_available(),
                 'runs': runs, 'last_eval': last_eval,
                 'last_ai_eval': last_ai_eval}
@@ -3786,16 +5274,43 @@ def create_app(config=None):
             abort(404)
         c = conn()
         actor = g.user['username']
+
+        def lab_validation(rows):
+            synthetic = sum(1 for r in rows if r.get('synthetic'))
+            ids = [r['id'] for r in rows if r.get('id') is not None]
+            tied = 0
+            # Chunked: a large lab dataset must not exceed the
+            # SQLite bound-variable limit.
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ','.join('?' for _ in chunk)
+                tied += c.execute(
+                    'SELECT COUNT(DISTINCT ie.event_id) n FROM '
+                    'incident_events ie JOIN incidents i '
+                    'ON i.id=ie.incident_id '
+                    f'WHERE ie.event_id IN ({marks}) AND '
+                    "(COALESCE(NULLIF(i.status,''),'NEW') IN "
+                    "('NEW','ACKNOWLEDGED','INVESTIGATING') OR "
+                    'i.resolution_classification='
+                    "'confirmed_security_incident')",
+                    chunk).fetchone()['n']
+            return training.validate_dataset(
+                rows, synthetic_events=synthetic,
+                incident_tied_events=tied)
+
         if action == 'retrain':
             if request.form.get('confirm_poison_warning') != 'yes' and \
                     request.args.get('confirm') != 'yes':
                 return ({'error': 'confirm the baseline-poisoning warning '
                                   'first'}, 400)
             rows = [dict(r) for r in c.execute(
-                'SELECT username,source_ip,event_type,ts,received_at '
-                'FROM events ORDER BY received_at')]
-            model = anomaly.train(rows, window_label='all stored events')
-            anomaly.save_model(model, app.config['MODEL_PATH'])
+                'SELECT id,username,source_ip,event_type,service,'
+                'outcome,ts,received_at,synthetic FROM events '
+                'ORDER BY received_at')]
+            model = anomaly.train(
+                rows, window_label='all stored events (lab)',
+                origin='lab', validation=lab_validation(rows))
+            anomaly.save_model(model, _lab_model_path('statistical'))
             detail = (f"version={model['version']} "
                       f"events={model['training_events']} "
                       f"window={model['window_start']}.."
@@ -3805,9 +5320,12 @@ def create_app(config=None):
                       'VALUES(?,?,?,?)',
                       ('retrain', actor, detail, dbmod.now_iso()))
             c.commit()
-            return (f"Baseline retrained on {model['training_events']} "
-                    f"stored events ({model['version']}). Recorded in the "
-                    f"audit log with who/when/window.")
+            return (f"Lab baseline retrained on "
+                    f"{model['training_events']} stored events "
+                    f"({model['version']}) into the isolated lab "
+                    'artifact; the production model was not '
+                    'touched. Promotion is explicit and validated '
+                    'on the AI Anomaly Detection page.')
 
         if action in ('retrain_ai', 'evaluate_ai'):
             if action == 'retrain_ai':
@@ -3819,13 +5337,16 @@ def create_app(config=None):
                     'SELECT * FROM events ORDER BY received_at')]
                 try:
                     artifact = ai_anomaly.train(
-                        rows, window_label='all stored events')
+                        rows,
+                        window_label='all stored events (lab)',
+                        origin='lab',
+                        validation=lab_validation(rows))
                 except ai_anomaly.SklearnMissing as exc:
                     return ({'error': str(exc)}, 409)
                 except ValueError as exc:
                     return ({'error': str(exc)}, 409)
                 ai_anomaly.save_model(artifact,
-                                      app.config['AI_MODEL_PATH'])
+                                      _lab_model_path('ai'))
                 detail = (f"version={artifact['version']} "
                           f"events={artifact['training_events']} "
                           f"window={artifact['window_start']}.."
@@ -3836,16 +5357,20 @@ def create_app(config=None):
                           'created_at) VALUES(?,?,?,?)',
                           ('retrain_ai', actor, detail, dbmod.now_iso()))
                 c.commit()
-                return (f"AI model (Isolation Forest) trained on "
-                        f"{artifact['training_events']} stored events. "
-                        f"Recorded in the audit log with who/when/window.")
+                return (f"Lab AI model (Isolation Forest) trained "
+                        f"on {artifact['training_events']} stored "
+                        'events into the isolated lab artifact; '
+                        'the production model was not touched. '
+                        'Promotion is explicit and validated on '
+                        'the AI Anomaly Detection page.')
             # evaluate_ai
             try:
-                model = ai_anomaly.load_model(app.config['AI_MODEL_PATH'])
+                model = ai_anomaly.load_model(_lab_model_path('ai'))
             except FileNotFoundError:
-                return ({'error': 'AI model not trained yet; retrain '
-                                  'the AI model first. The statistical '
-                                  'detector remains available.'}, 409)
+                return ({'error': 'Lab AI model not trained yet; '
+                                  'retrain the lab AI model first. '
+                                  'Lab evaluation never uses the '
+                                  'production artifact.'}, 409)
             except ai_anomaly.ModelIntegrityError as exc:
                 dbmod.audit(c, actor, 'lab_evaluate_ai_refused', str(exc))
                 c.commit()
@@ -3864,9 +5389,14 @@ def create_app(config=None):
                        'flagged_pct': round(
                            100 * len(flagged) / len(rows), 1) if rows else 0,
                        'incidents_created_or_updated': len(incident_ids),
-                       'note': 'AI flags for analyst review; unusual is '
-                               'not proof of attack and nothing was '
-                               'blocked.'}
+                       'rule_state': detection.rule_state_label(
+                           detection.rule_mode(c, 'ai_anomaly')),
+                       'note': 'Lab AI flags for analyst review; '
+                               'unusual is not proof of attack '
+                               'and nothing was blocked. While '
+                               'the ai_anomaly rule is in Monitor, '
+                               'flags are shadow hits, not '
+                               'incidents.'}
             dbmod.audit(c, actor, 'lab_evaluate_ai',
                         f"evaluated={len(rows)} flagged={len(flagged)} "
                         f"incidents={len(incident_ids)}")
@@ -3878,9 +5408,12 @@ def create_app(config=None):
             return payload
         if action == 'evaluate':
             try:
-                model = anomaly.load_model(app.config['MODEL_PATH'])
+                model = anomaly.load_model(_lab_model_path('statistical'))
             except FileNotFoundError:
-                return ({'error': 'no model yet; retrain first'}, 409)
+                return ({'error': 'no lab model yet; retrain the '
+                                  'lab baseline first (lab '
+                                  'evaluation never uses the '
+                                  'production artifact)'}, 409)
             except anomaly.ModelIntegrityError as exc:
                 dbmod.audit(c, actor, 'lab_evaluate_refused', str(exc))
                 c.commit()
@@ -3925,15 +5458,106 @@ def create_app(config=None):
             return {'status': 'ok', 'action': action, 'message': result}
         return result
 
+    @app.errorhandler(403)
+    @app.errorhandler(404)
+    @app.errorhandler(500)
+    def error_page(error):
+        code = getattr(error, 'code', 500) or 500
+        if request.path.startswith('/api/'):
+            return {'error': {403: 'forbidden', 404: 'not found',
+                              500: 'internal error'}.get(
+                                  code, 'error')}, code
+        messages = {
+            403: ('Forbidden',
+                  'Your role cannot open this page. Nothing was '
+                  'changed.'),
+            404: ('Not found',
+                  'This page does not exist, or it is outside '
+                  'your assigned target scope.'),
+            500: ('Something went wrong',
+                  'The dashboard hit an internal error. The '
+                  'incident data is untouched; try again, and '
+                  'check System Health if it persists.'),
+        }
+        title, detail = messages.get(code, messages[500])
+        return render_template('error.html', code=code, title=title,
+                               detail=detail), code
+
     @app.errorhandler(413)
     def too_large(_e):
-        c = dbmod.connect(app.config['DB_PATH'])
-        try:
-            dbmod.bump(c, 'dropped_events')
-            c.commit()
-        finally:
-            c.close()
+        # Same per-IP coalescing as unauthenticated ingest
+        # failures: an oversized-body flood must not force a
+        # counter write per request (pre-push audit).
+        bucket = app.extensions.get('ingest_failure_bucket')
+        if bucket is None or bucket.should_record(client_ip()):
+            c = dbmod.connect(app.config['DB_PATH'])
+            try:
+                dbmod.bump(c, 'dropped_events')
+                try:
+                    analytics.record(c, 0, 'dropped_too_large')
+                except Exception:
+                    pass
+                c.commit()
+            finally:
+                c.close()
         return {'error': 'request body too large'}, 413
+
+    # Retry detections queued by a previous crash (bounded).
+    try:
+        _drain_conn = dbmod.connect(app.config['DB_PATH'])
+        try:
+            _drain_detection_queue(_drain_conn, limit=20)
+        finally:
+            _drain_conn.close()
+    except Exception:
+        pass
+
+    # Periodic detection-queue drain (pre-push audit): without
+    # it, a queued detection only retried on the next ingest or
+    # restart, so a quiet target could sit undetected. Lease-
+    # guarded with the scheduler lease pattern (exactly one
+    # worker drains); never started in tests. There is
+    # deliberately no ingest backpressure/429 when the queue
+    # grows: accepting and durably queueing the event is safer
+    # than refusing telemetry; depth is visible on /status and
+    # /api/v2/status (detection_queue pending/failed).
+    app.extensions['detection_drain_thread'] = None
+    if not app.config.get('TESTING') and \
+            _ops_cfg['scheduler_enabled']:
+        _drain_owner = f"{os.getpid()}:detection-drain"
+        _drain_stop = threading.Event()
+        app.extensions['detection_drain_stop'] = _drain_stop
+
+        def _detection_drain_loop():
+            while not _drain_stop.wait(
+                    app.config['DETECTION_DRAIN_SECONDS']):
+                conn_d = dbmod.connect(app.config['DB_PATH'])
+                try:
+                    if not scheduler.acquire_named_lease(
+                            conn_d, 'detection_drain',
+                            _drain_owner, seconds=120):
+                        continue
+                    try:
+                        for _ in range(5):
+                            results = _drain_detection_queue(
+                                conn_d, limit=50)
+                            if len(results) < 50:
+                                break
+                    finally:
+                        scheduler.release_named_lease(
+                            conn_d, 'detection_drain',
+                            _drain_owner)
+                except Exception:
+                    app.logger.exception(
+                        'detection queue drain failed; will retry')
+                finally:
+                    conn_d.close()
+
+        _thread = threading.Thread(
+            target=_detection_drain_loop,
+            name='detection-drain', daemon=True)
+        _thread.start()
+        app.extensions['detection_drain_thread'] = _thread
 
     return app
 
@@ -3954,7 +5578,7 @@ def _bootstrap_admin(app):
             c.execute(
                 'INSERT INTO users(username,password_hash,role,created_at) '
                 'VALUES(?,?,?,?)',
-                (username, generate_password_hash(password), 'Admin',
+                (username, hash_password(password), 'Admin',
                  dbmod.now_iso()))
             dbmod.audit(c, username, 'bootstrap_admin_created')
             c.commit()
@@ -3979,7 +5603,7 @@ def create_user(db_path, username, password, role):
             raise ValueError('username already exists')
         c.execute('INSERT INTO users(username,password_hash,role,created_at) '
                   'VALUES(?,?,?,?)',
-                  (username, generate_password_hash(password), role,
+                  (username, hash_password(password), role,
                    dbmod.now_iso()))
         dbmod.audit(c, username, 'user_created', role)
         c.commit()

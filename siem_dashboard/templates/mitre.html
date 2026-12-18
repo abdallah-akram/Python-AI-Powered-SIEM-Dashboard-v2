@@ -1,0 +1,40 @@
+{% extends 'base.html' %}{% block title %}MITRE ATT&amp;CK{% endblock %}{% block content %}
+<section class="card reveal reveal-3">
+<div class="panelhead"><h1>MITRE ATT&amp;CK</h1><span class="panelnote">observed, rule coverage and tested coverage are three different things</span></div>
+<div class="controlgroup" role="group" aria-label="Time window">
+<span class="controllabel">Window</span>
+{% for w in windows %}<a class="chip {{ 'active' if w == window else '' }}" href="{{ url_for('mitre_page', window=w) }}">{{ w }}</a>{% endfor %}
+<span class="panelnote">{{ soc.donut_total }} incident(s) in {{ soc.window_label }}</span>
+</div>
+<p class="muted">The heatmap counts <b>non-synthetic</b> incidents observed in the window; synthetic fixtures are counted separately in the table below and never merged into observed numbers. A tactic with 0 observed may mean no attacker used it, or that the telemetry to see it never arrived — the coverage table says which.</p>
+<div class="mitre">
+{% for m in soc.mitre %}<div class="mitrecell lvl{{ m.level }}" title="{{ m.tactic }}: {{ m.n }} non-synthetic incident(s), {{ m.synthetic_n }} synthetic, in window">
+<b>{{ m.n }}</b><span>{{ m.tactic }}</span><small>{{ m.pct }}%{% if m.synthetic_n %} · {{ m.synthetic_n }} synthetic{% endif %}</small></div>{% endfor %}
+</div>
+{% if soc.top_techniques %}<h2>Top techniques observed</h2>
+<ul class="toplist">
+{% for tech, n in soc.top_techniques %}<li><span class="topname"><a href="{{ url_for('incidents', mitre=tech) }}">{{ tech }}</a></span><b>{{ n }}</b></li>{% endfor %}
+</ul>
+<p class="panelnote">Open a technique to see the incidents tagged with it in your scope.</p>
+{% else %}<p class="empty">No non-synthetic MITRE-tagged incidents in this window. That is an observation about your telemetry, not proof that no attacker used these tactics.</p>{% endif %}
+</section>
+
+<section class="card reveal reveal-4">
+<div class="panelhead"><h2>Coverage by technique</h2><span class="panelnote">your scope, all time</span></div>
+<p class="muted"><b>Rule coverage</b> lists catalog rules mapping to the technique and whether their required telemetry has ever been received. <b>Observed</b> counts non-synthetic incidents (synthetic shown separately) with the last observed time. <b>Tested</b> comes only from pipeline self-test evidence; anything else says so instead of inventing tested coverage.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Technique</th><th>Tactic</th><th>Coverage</th><th>Rules · required telemetry</th><th>Observed</th><th>Synthetic</th><th>Last observed</th><th>Tested</th></tr></thead>
+<tbody>
+{% for c in coverage %}<tr>
+<td><a href="{{ url_for('incidents', mitre=c.technique) }}">{{ c.technique }}</a><br><small>{{ c.name }}</small></td>
+<td>{{ c.tactic }}</td>
+<td>{% if c.coverage.startswith('gap') %}<span class="tag warn">{{ c.coverage }}</span>{% elif c.coverage == 'partial telemetry' %}<span class="tag warn">{{ c.coverage }}</span>{% else %}<span class="tag state-connected">{{ c.coverage }}</span>{% endif %}</td>
+<td><small>{% for r in c.rules %}{{ r.name }} <span class="mono-cell">({{ r.rule_id }})</span>{% if r.telemetry_state == 'insufficient' %} <span class="tag warn">Insufficient Telemetry</span>{% endif %}<br>needs: {% if r.telemetry_types %}{{ r.telemetry_types|join(', ') }}{% else %}any event{% endif %}{% if r.required_fields %} · fields: {{ r.required_fields|join(', ') }}{% endif %}{% if not loop.last %}<br>{% endif %}{% else %}no rule maps to this technique{% endfor %}</small></td>
+<td>{{ c.observed }}</td>
+<td>{{ c.synthetic_observed }}</td>
+<td class="mono-cell">{{ c.last_observed or 'never' }}</td>
+<td>{% if c.tested %}<span class="tag state-connected">{{ c.tested_label }}</span>{% else %}<small>{{ c.tested_label }}</small>{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table></div>
+</section>
+{% endblock %}

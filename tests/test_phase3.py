@@ -84,6 +84,9 @@ class Phase3Test(unittest.TestCase):
         self.app = create_app({
             'DB_PATH': self.db, 'SECRET_KEY': 't', 'TESTING': True,
             'SIEM_ENCRYPTION_KEY': self.key,
+            # v4 Phase 5: MFA defaults to required for Admin when
+            # a key is set; notifications tests opt out.
+            'SIEM_REQUIRE_MFA': 'off',
             'SIEM_PUBLIC_URL': 'https://siem.example.com'})
         self.cfg = notify.resolve_config({
             'TESTING': True, 'NOTIFY_ALLOW_PRIVATE': True,
@@ -211,8 +214,10 @@ class Phase3Test(unittest.TestCase):
         body = json.loads(req['body'])
         self.assertEqual(body['severity'], 'high')
         self.assertEqual(body['target'], 'AlphaSite')
-        self.assertIn('EN:', body['text'])
-        self.assertIn('AR:', body['text'])
+        self.assertIn('New incident needs analyst review.',
+                      body['text'])
+        self.assertNotIn('EN:', body['text'])
+        self.assertNotIn('AR:', body['text'])
         expected = 'sha256=' + hmac.new(
             b'signing-secret-value', req['body'],
             hashlib.sha256).hexdigest()

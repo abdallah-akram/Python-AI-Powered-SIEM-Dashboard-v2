@@ -8,7 +8,6 @@ opens one **risk incident** per entity that lists exactly which
 signals produced the number. Nothing is ever blocked automatically;
 the score informs, the analyst decides.
 
-Arabic version: [RISK_SCORING_AR.md](RISK_SCORING_AR.md).
 
 ## How points are awarded
 
@@ -37,8 +36,18 @@ service 0.25 (one service aggregates many actors, so it earns a
 reduced share); per-rule overrides for the honeytoken rule (0.8 — nearly crosses alone; any second signal tips it),
 the login-to-data story (1.25), `ai_anomaly` (0.75) and
 `statistical_baseline` (0.5). One high incident (risk ~80) is worth
-~32 user/IP points, so a single incident never crosses the default
-threshold alone — accumulation does. A rule weight of `0` disables
+~32 user/IP points. **Single-story cap:** one detection's points per
+entity are capped at **99** after all multipliers (including asset
+criticality), and creation + severity-escalation delta for the same
+incident/entity cannot exceed 99 either. That cap is what makes the
+claim true: at the default threshold of 100 a single story alone
+never crosses — accumulation across stories does. (Before the cap,
+the login story at critical severity computed 92 x 1.25 x 1.25,
+about 144, and crossed alone.) Contributor tables on incident and
+entity pages render the weights behind every award (incident risk
+input, rule weight, severity multiplier, entity factor, criticality
+multiplier, cap note), and the Analytics page renders the current
+weights, threshold, half-life and window. A rule weight of `0` disables
 that rule's points. The criticality multiplier is a hook for the
 future assets feature: it is 1.0 until an assets table exists.
 
@@ -117,7 +126,7 @@ without a restart.
 
 Points live in the additive `risk_events` table (target, entity
 type/key, rule, points, primary MITRE technique, timestamp,
-incident link or NULL for shadow, bilingual explanation JSON,
+incident link or NULL for shadow, English explanation JSON,
 shadow flag, story dedup key). The retention purge deletes expired
 points with the incidents they reference. Explanations carry the
 signal title and the arithmetic inputs (weights/multipliers) so an
@@ -137,3 +146,34 @@ stored.
 - Risk incidents are not demotable to monitor mode: they aggregate
   already-enforced detections. Tune them via the threshold/weights
   instead.
+
+
+## The four overview scores (separate, documented)
+
+These are triage indicators, **never probabilities**. Formulas are
+shown in the UI with their factors, and implemented in
+`siem_dashboard/analytics.py` / the overview stats:
+
+- **Incident Risk** =
+  `round(0.6 x highest active incident risk + 0.4 x mean active
+  incident risk)`, 0 when nothing is active (New / Acknowledged /
+  Investigating). Incident risk only; it says nothing about
+  visibility or detection health.
+- **Security Visibility** =
+  `round(100 x (0.7 x connected targets / targets + 0.3 x recency))`
+  where recency is 1.0 if the newest event is at most 2 minutes old,
+  0.5 if at most 15 minutes, else 0. No targets or no events ever:
+  score 0, state insufficient. Connected services are shown as a
+  factor but are not in the score.
+- **Detection Health** =
+  `round(100 x (enabled rules with telemetry + 0.5 x monitor rules
+  with telemetry) / total rules)`. Disabled and blind
+  (Insufficient Telemetry) rules earn nothing; a refused AI artifact
+  caps the score at 50.
+- **Overall Posture** =
+  `round(0.5 x (100 - incident risk) + 0.3 x security visibility +
+  0.2 x detection health)`, higher is better. When visibility is
+  insufficient the posture score is **withheld** and labelled
+  **Insufficient Security Visibility** — a number there would look
+  like safety and would be invented. Partial visibility keeps a
+  score but keeps the Partial Security Visibility label.

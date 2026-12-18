@@ -1,8 +1,7 @@
 {% extends 'base.html' %}{% block content %}
 <section class="card reveal reveal-4">
 <div class="panelhead"><h1>Pipeline self-test</h1><span class="tag">Admin only · synthetic</span></div>
-<p class="muted">Sends a signed synthetic event through the <b>real ingest path</b> (key auth, HMAC, redaction, detection, incident, notification outbox) using an internal target labelled “Pipeline self-test (synthetic)”. Its key is rotated for each run, stored only as a hash, and revoked afterwards. Self-test data is excluded from KPIs, exports and user scopes. A real test message goes <b>only</b> to channels marked selftest-enabled on the Notifications page.<br>
-يرسل حدثاً اصطناعياً موقّعاً عبر مسار الاستقبال الحقيقي بهدف داخلي موسوم؛ بياناته مستبعدة من المؤشرات والتصدير ونطاقات المستخدمين.</p>
+<p class="muted">Sends a signed synthetic event through the <b>real ingest path</b> (key auth, HMAC, redaction, detection, incident, notification outbox) using an internal target labelled “Pipeline self-test (synthetic)”. Its key is rotated for each run, stored only as a hash, and revoked afterwards. Self-test data is excluded from KPIs, exports and user scopes. A real test message goes <b>only</b> to channels marked selftest-enabled on the Notifications page.</p>
 {% if not cfg.selftest_enabled %}<p class="error">Self-test is disabled by <code>SIEM_SELFTEST_ENABLED=0</code>.</p>{% endif %}
 <p class="panelnote">Daily schedule: {% if cfg.selftest_schedule_enabled %}on, at {{ cfg.selftest_hour }}:00 server time{% else %}off (set <code>SIEM_SELFTEST_SCHEDULE_ENABLED=1</code>){% endif %} · retention {{ cfg.selftest_retention_days }} day(s)</p>
 <form method="post" action="{{ url_for('selftest_run') }}">

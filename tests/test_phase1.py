@@ -3,6 +3,7 @@ production training guardrails, shadow/monitor rule mode.
 All data below is synthetic fixture data."""
 import json
 import os
+import random
 import sqlite3
 import sys
 import tempfile
@@ -50,23 +51,35 @@ class Phase1AppTest(DashboardTest):
         spread over the last `span_days` days."""
         users = ['sara', 'omar', 'mona', 'karim']
         now = datetime.now(timezone.utc)
+        # Deterministic pseudo-random benign baseline. The old
+        # perfectly correlated pattern (user/IP/hour/type locked
+        # together) made baseline rows themselves look anomalous
+        # to the Isolation Forest, so the 98th-percentile
+        # threshold drifted with the calendar and intermittently
+        # sat above the rare event the AI test must flag.
+        rng = random.Random(7)
         conn = sqlite3.connect(self.db)
         try:
             for i in range(n):
-                ts = now - timedelta(
-                    days=(i % (span_days + 1)),
-                    hours=-(9 + (i % 8)) + 12, minutes=(i * 7) % 60)
+                ts = (now - timedelta(
+                    days=rng.randrange(span_days + 1))).replace(
+                        hour=rng.randrange(9, 17),
+                        minute=rng.randrange(60), second=0,
+                        microsecond=0)
+                if ts > now:
+                    ts -= timedelta(days=1)
                 stamp = ts.isoformat(timespec='seconds')
                 conn.execute(
                     'INSERT INTO events(event_id,target_id,ts,'
                     'received_at,username,source_ip,event_type,outcome,'
                     'http_status,bytes_out,duration_ms,synthetic,'
                     'service) VALUES(?,1,?,?,?,?,?,?,?,?,?,?,?)',
-                    (f'{prefix}-{i}', stamp, stamp, users[i % 4],
-                     f'10.0.0.{11 + (i % 4)}',
-                     'page_view' if i % 5 else 'login_success',
-                     'success', 200, 2000 + (i % 7) * 300,
-                     80 + (i % 5) * 20, synthetic, 'frontend'))
+                    (f'{prefix}-{i}', stamp, stamp, rng.choice(users),
+                     rng.choice(['10.0.0.11', '10.0.0.12',
+                                 '10.0.0.13', '10.0.0.14']),
+                     rng.choice(['page_view'] * 4 + ['login_success']),
+                     'success', 200, rng.randrange(1000, 5000),
+                     rng.randrange(50, 200), synthetic, 'frontend'))
             conn.commit()
         finally:
             conn.close()
@@ -122,6 +135,33 @@ class Phase1AppTest(DashboardTest):
         resp = self.ingest(api_key, {
             'event_id': 'p1-rare', 'event_type': 'data_export',
             'username': 'never_seen_user', 'source_ip': '203.0.113.77',
+            'bytes_out': 90_000_000, 'duration_ms': 45000,
+            'rows_returned': 50000,
+            'timestamp': '2026-12-16T03:12:00+00:00'})
+        self.assertEqual(resp.status_code, 202)
+        # v4 Phase 4: ai_anomaly defaults to Monitor on a fresh
+        # deployment, so inference runs on ingest but records a
+        # shadow hit, not an incident.
+        self.assertEqual(self.db_rows(
+            "SELECT method,title FROM incidents "
+            "WHERE method='ai_anomaly'"), [])
+        hits = self.db_rows(
+            "SELECT * FROM rule_hits WHERE rule_id='ai_anomaly'")
+        self.assertEqual(len(hits), 1)
+        # Backdate the monitor period and promote (Admin), then
+        # the same kind of rare event creates an incident.
+        conn = sqlite3.connect(self.db)
+        conn.execute(
+            "UPDATE rule_modes SET since=datetime('now','-8 days') "
+            "WHERE rule_id='ai_anomaly'")
+        conn.commit()
+        conn.close()
+        self.client.post('/rules/ai_anomaly/promote',
+                         data={'csrf_token': self.csrf(self.client)})
+        resp = self.ingest(api_key, {
+            'event_id': 'p1-rare2', 'event_type': 'data_export',
+            'username': 'never_seen_user2',
+            'source_ip': '203.0.113.78',
             'bytes_out': 90_000_000, 'duration_ms': 45000,
             'rows_returned': 50000,
             'timestamp': '2026-12-16T03:12:00+00:00'})
@@ -389,13 +429,18 @@ class Phase1AppTest(DashboardTest):
         try:
             for rule_id in ('brute_force_login_burst',
                             'web_injection_pattern_sqli',
-                            'database_privilege_grant', 'ai_anomaly'):
+                            'database_privilege_grant'):
                 self.assertEqual(
                     detection.rule_mode(conn, rule_id), 'enforce',
                     rule_id)
             self.assertEqual(
                 detection.rule_mode(conn, 'statistical_baseline'),
                 'monitor')
+            # v4 Phase 4: the ML rule also defaults to Monitor
+            # on a fresh deployment (existing production models
+            # are grandfathered at startup).
+            self.assertEqual(
+                detection.rule_mode(conn, 'ai_anomaly'), 'monitor')
             # An unregistered rule is a new rule: monitor.
             self.assertEqual(
                 detection.rule_mode(conn, 'some_future_rule'),

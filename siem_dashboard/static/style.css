@@ -368,6 +368,8 @@ body{font-variant-numeric:tabular-nums}
 .chart-line.s2{stroke:var(--violet);filter:drop-shadow(0 0 6px rgba(167,139,250,.6))}
 .chart-line.s3{stroke:var(--blue);filter:drop-shadow(0 0 6px rgba(96,165,250,.6))}
 .chart-dot.s1{fill:var(--teal)} .chart-dot.s2{fill:var(--violet)} .chart-dot.s3{fill:var(--blue)}
+.chart-line.s4{stroke:var(--faint);stroke-dasharray:5 4;stroke-width:1.8}
+.chart-dot.s4{fill:var(--faint)}
 .sev-area{fill-opacity:.45}
 .sev-line{fill:none;stroke-width:2}
 /* failed-login wave + event-type bars */
@@ -378,3 +380,121 @@ body{font-variant-numeric:tabular-nums}
 
 .stackform{display:flex;flex-direction:column;gap:16px;margin:16px 0 24px}
 .stackform button{align-self:flex-start}
+
+/* ---------- v4 colors + restored v3 card design (owner request 2026-12-18) ----------
+   Shape language restored from v3: radii 10/16/20/26, card padding 20/18,
+   KPI hover lift + corner glow, gradient icon tiles with shadows, glowing
+   charts, gradient buttons/chips, deeper shadows, blur(22px) saturate(160%).
+   Palette stays v4 charcoal/cyan-teal; grouped nav and all v4 pages kept.
+   ---------- v4 Phase 2: charcoal Aurora glass, grouped SOC shell ----------
+   DESIGN.md tokens updated first: near-black charcoal field, subtle
+   transparent surfaces, controlled blur, thin borders, cyan/teal signal,
+   red critical, amber warning, green healthy. Glow/gradients reduced. */
+:root{
+  --bg-base:#07090c; --bg-navy:#0b0f14;
+  --glass:rgba(148,184,205,.045); --glass-strong:rgba(148,184,205,.075);
+  --glass-shell:rgba(120,160,180,.04);
+  --border:rgba(180,220,230,.16); --border-soft:rgba(180,220,230,.10);
+  --highlight:rgba(255,255,255,.07);
+  --text:#f2f7f7; --muted:#b7c5c9; --faint:#8fa3a8;
+  --teal:#2dd4bf; --teal-bright:#5eead4; --blue:#67b7dc; --violet:#9db8c8;
+  --green:#4ade80; --amber:#fbbf24; --red:#fb7185; --coral:#fb8a6b;
+  --r-sm:10px; --r-md:16px; --r-lg:20px; --r-xl:26px;
+  --shadow:0 30px 80px rgba(0,0,0,.55),0 6px 24px rgba(0,0,0,.4);
+  --blur:blur(22px) saturate(160%);
+}
+body{background:radial-gradient(900px 560px at 92% -12%,rgba(20,184,166,.16),transparent 62%),
+  radial-gradient(820px 620px at -16% 32%,rgba(56,130,160,.12),transparent 60%),
+  linear-gradient(180deg,#0a0e12,var(--bg-base) 55%,#080a0d);padding:22px}
+.blob{opacity:.75;filter:blur(70px)}
+.b1{background:radial-gradient(circle at 35% 35%,rgba(45,212,191,.34),rgba(20,100,110,.10) 62%,transparent 74%)}
+.b2{background:radial-gradient(circle at 40% 40%,rgba(80,150,180,.28),rgba(40,80,100,.08) 64%,transparent 76%)}
+.b3{background:radial-gradient(circle at 40% 40%,rgba(70,130,150,.24),rgba(30,60,80,.08) 64%,transparent 76%)}
+.b4{background:radial-gradient(circle at 40% 40%,rgba(45,212,191,.18),transparent 72%)}
+.sidebar{flex-basis:218px;gap:22px;padding:26px 16px;background:rgba(148,184,205,.035)}
+.brandmark,.avatar{background:radial-gradient(circle at 32% 28%,#99f6e4,#14b8a6 48%,#155e63);
+  box-shadow:0 0 14px rgba(45,212,191,.28),inset 0 -5px 12px rgba(0,0,0,.32)}
+.sidenav{gap:14px;overflow-y:auto;padding-right:2px}
+.navgroup{display:flex;flex-direction:column;gap:3px}
+.navgroup-label{padding:0 12px 3px;color:var(--faint);font-size:.66rem;font-weight:800;
+  letter-spacing:.13em;text-transform:uppercase}
+.sidenav a{padding:11px 14px;border-radius:13px}
+.sidenav a svg{width:21px;height:21px}
+.sidenav a:hover{background:rgba(148,184,205,.08)}
+.sidenav a.active{color:#ecfeff;background:rgba(45,212,191,.16);
+  border-color:rgba(94,234,212,.38);box-shadow:inset 0 1px 0 var(--highlight)}
+.maincol{padding:20px 24px 24px;gap:16px}
+.card{padding:20px}.kpi{padding:18px}
+.card,.kpi{box-shadow:0 18px 44px rgba(0,0,0,.38),inset 0 1px 0 var(--highlight)}
+.kpi:hover{transform:translateY(-4px)}
+.kpi::after{opacity:.5;filter:blur(38px)}
+.icontile.teal{background:linear-gradient(140deg,#2dd4bf,#0d9488);box-shadow:0 8px 22px rgba(45,212,191,.45)}
+.icontile.blue{background:linear-gradient(140deg,#67b7dc,#2f7ea8);box-shadow:0 8px 22px rgba(103,183,220,.45)}
+.icontile.violet{background:linear-gradient(140deg,#9db8c8,#5b7d8f);box-shadow:0 8px 22px rgba(157,184,200,.45)}
+.icontile.coral{background:linear-gradient(140deg,#fb8a6b,#f43f5e);box-shadow:0 8px 22px rgba(251,113,133,.45)}
+.kpi>b{font-size:2.35rem}
+.donut{filter:drop-shadow(0 0 18px rgba(45,212,191,.35))}
+.barsvg{filter:drop-shadow(0 0 10px rgba(45,212,191,.45))}
+.kpi .spark path,.chart-line,.gauge-fill,.wave-line{filter:drop-shadow(0 0 6px rgba(45,212,191,.35))}
+button,.button{background:linear-gradient(120deg,#2dd4bf,#67b7dc);box-shadow:0 10px 26px rgba(45,212,191,.38)}
+button:hover,.button:hover{transform:translateY(-1px);box-shadow:0 14px 32px rgba(45,212,191,.5)}
+.chip.active{color:#fff;background:linear-gradient(120deg,rgba(45,212,191,.55),rgba(103,183,220,.5));border-color:rgba(94,234,212,.45);box-shadow:0 8px 22px rgba(45,212,191,.35)}
+.hero h1{text-shadow:0 2px 30px rgba(45,212,191,.35)}
+.brandline{margin:0;font:800 1.35rem var(--font-display)}
+.glassfoot{padding:9px 14px;border-radius:var(--r-md);text-align:left}
+.kind-fields{border:1px solid var(--border-soft);border-radius:var(--r-md);
+  padding:14px;display:flex;flex-direction:column;gap:14px;background:rgba(148,184,205,.035)}
+.kind-fields legend{padding:0 6px;color:var(--muted);font-weight:750}
+.kind-fields[hidden]{display:none}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+@media (max-width:860px){
+  .sidenav{flex-direction:row;flex-wrap:wrap;overflow:visible}
+  .navgroup{flex-direction:row;flex-wrap:wrap;align-items:center}
+  .navgroup-label{width:100%;padding:4px 2px 0}
+  .sidenav a span{display:none}
+}
+
+/* Old (v3) card shape for stat boxes too (owner request 2026-12-18):
+   the SOC-priority / analytics stat boxes are cards, so they take the same
+   shape as the old KPI cards — large radius, glass surface, deep shadow,
+   corner glow, hover lift, big number — in v4 charcoal/cyan colors. */
+.minigrid{gap:16px}
+.ministat{position:relative;overflow:hidden;padding:18px;border-radius:var(--r-lg);
+  background:var(--glass);border:1px solid var(--border);
+  box-shadow:0 18px 44px rgba(0,0,0,.38),inset 0 1px 0 var(--highlight);
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+  transition:transform .25s var(--ease),box-shadow .25s}
+.ministat:hover{transform:translateY(-4px)}
+.ministat::after{content:"";position:absolute;width:170px;height:170px;border-radius:50%;
+  right:-70px;bottom:-90px;filter:blur(38px);opacity:.5;pointer-events:none;
+  background:#14b8a6}
+.ministat:nth-child(4n+2)::after{background:#2f7ea8}
+.ministat:nth-child(4n+3)::after{background:#5b7d8f}
+.ministat:nth-child(4n+4)::after{background:#f43f5e}
+.ministat>*{position:relative;z-index:1}
+.ministat b{font:800 2.1rem/1.15 var(--font-display);margin:2px 0 6px;overflow-wrap:anywhere}
+.ministat small{font-size:.78rem;line-height:1.45}
+.mitrecell{border-radius:var(--r-lg);padding:16px 12px;background:var(--glass);
+  border-color:var(--border);
+  box-shadow:0 18px 44px rgba(0,0,0,.38),inset 0 1px 0 var(--highlight);
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur)}
+
+/* Exact v3 design incl. icons, v4 colors only (owner request 2026-12-18):
+   hero + pill row + banner + footer restored in base.html; old nav glyphs
+   restored (digest list, honeytokens target, self-test pulse); SOC stat
+   cards carry old KPI icon tiles. Sidebar geometry back to v3 values. */
+.sidebar{flex-basis:196px;gap:26px}
+.sidenav{gap:14px}
+.glassfoot{text-align:center;padding:16px 20px}
+.ministat .kpihead{margin-bottom:10px}
+
+/* Organized text (owner request 2026-12-18): aligned side by side or
+   stacked cleanly, never scattered. */
+table td,table th{vertical-align:top;text-align:left}
+table td small{display:block;margin-top:4px;line-height:1.45}
+.tag,.pill,.chip{white-space:nowrap}
+.panelhead{align-items:baseline}
+.kpi,.ministat{text-align:left}
+.kpihead{align-items:center}
+.ministat small{margin-top:4px}
+.controlbar .controlgroup{align-items:center}

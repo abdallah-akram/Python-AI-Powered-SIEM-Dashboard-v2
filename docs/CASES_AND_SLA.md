@@ -1,4 +1,34 @@
-# Cases, SLA, assets and silence detection (v3 Phase 7)
+# Cases, SLA, assets and silence detection (v3 Phase 7, lifecycle v4 Phase 3)
+
+## Lifecycle (v4 Phase 3)
+
+New → Acknowledged → Investigating → Resolved → Closed, with
+guarded transitions (same-state and invalid jumps are refused).
+The acknowledgement timestamp is separate from status: it records
+first touch and is kept across reopens, so MTTA is not polluted by
+later state changes. Resolving or closing requires a
+classification — False Positive, Benign True Positive, or
+Confirmed Security Incident — plus a written resolution
+explanation. Reopening (Resolved/Closed → Investigating) requires
+a reason, clears resolved/closed stamps and the stored verdict,
+and restarts the resolve SLA clock. A repeat detection matching a
+Resolved incident reopens it; a repeat matching a Closed incident
+opens a fresh incident so the closed verdict stands (silence
+incidents are the documented exception for the same silence
+period). Assignment notifies through the existing notification
+outbox. The incident page shows one merged timeline (events,
+notes, triage) and a per-incident audit history.
+
+Legacy migration mapping: OPEN without ack → New; OPEN with ack →
+Acknowledged; INVESTIGATING → Investigating; CONTAINED → Closed +
+Confirmed Security Incident; FALSE_POSITIVE → Closed + False
+Positive; legacy `closed_at` comes from the known `resolved_at`;
+no resolution explanation is fabricated for legacy rows. The old
+`disposition` column remains as a synced mirror for compatibility
+filters/exports, and the legacy triage values map onto the
+lifecycle. Quality metrics: TP = confirmed, FP = false positive,
+benign true positive counted separately; the FP rate needs at
+least 5 decided TP/FP incidents.
 
 An incident is also a **case**: it can be assigned, prioritised,
 noted, linked, exported and measured against an SLA. Assets are
@@ -20,17 +50,21 @@ alike) is created with:
 | `assignee_id` | Optional owner. The assignee must be an Admin or an Analyst assigned to the incident's target; assigning to someone who cannot open the case is refused. |
 | `first_evidence_at` | Received time of the triggering event (else detection time). |
 | `detected_at` | When the incident was created. |
-| `acked_at` | First disposition leaving OPEN. |
-| `contained_at` | Latest entry into CONTAINED (cleared on reopen). |
-| `resolved_at` | Entry into CONTAINED / FALSE_POSITIVE (cleared on reopen). |
+| `acked_at` | First touch: first transition out of New (kept across reopens). |
+| `contained_at` | Latest confirmed resolution (cleared on reopen). |
+| `resolved_at` | Entry into Resolved (cleared on reopen). |
+| `closed_at` | Entry into Closed (cleared on reopen). |
+| `status` | Lifecycle state (authoritative; `disposition` is a synced legacy mirror). |
+| `resolution_classification` / `resolution_explanation` | Verdict and required explanation on resolve/close. |
+| `grouping_explanation` | Why repeats group into this incident (rule grouping, actor, session/request when supplied). |
 | `sla_ack_due`, `sla_resolve_due` | Frozen at creation from the severity window below; a later severity escalation does not move them. Reopening restarts only the resolve clock. |
 | `reopened_count` | Closed → OPEN/INVESTIGATING transitions. |
 | `evidence_snapshot` | JSON captured at creation: event ids, safe event fields, redacted evidence excerpt and enrichment (country/ASN/hosting) at that moment. Later events never rewrite it. Pre-Phase-7 incidents have no snapshot and show their **current** evidence, labelled as such. |
 | `asset_id` | Set on silence incidents (the silent asset). |
 
-The existing disposition flow (OPEN / INVESTIGATING / CONTAINED /
-FALSE_POSITIVE + `triage_history`) is unchanged; transitions now
-also stamp the fields above.
+Transitions are guarded and recorded in `triage_history` with
+status and classification; the legacy disposition mirror is kept
+in sync.
 
 **Backfill on upgrade** (inside the pre-migration backup):
 `detected_at = first_seen`; `first_evidence_at` = earliest linked
@@ -61,7 +95,7 @@ from services already present in stored events.
   Admin/Analyst, scoped, audited) contains case fields, SLA
   state, notes, the merged timeline, linked incidents and the
   evidence snapshot (or labelled current evidence). Secrets are
-  redacted. The stdlib PDF font is ASCII-only, so Arabic is
+  redacted. The stdlib PDF font is ASCII-only, so non-ASCII text is
   replaced there; the JSON export preserves it exactly.
 
 ## SLA windows and breaches
@@ -82,7 +116,7 @@ carry a visible **SLA breached** badge on the list and detail
 pages. The periodic check (`cases.check_all`, run by the
 notification worker tick and the `cases-check` CLI) enqueues one
 `sla_breach` notification per breached clock (primary +
-secondary channels, deduped by due time, Arabic+English). This
+secondary channels, deduped by due time, English). This
 complements the Phase 3 ack escalation, which keeps re-notifying
 critical/high every interval; the SLA breach is the one-shot
 record for every severity. Low-severity breach notifications
@@ -137,7 +171,7 @@ service — for longer than
 (default multiplier 3) opens a **Source silent — a monitored
 service stopped sending logs (Security Logging and Monitoring
 Failures)** incident (category A09, MITRE T1562.001, severity
-high at criticality ≥4 else medium, Arabic+English reasons)
+high at criticality ≥4 else medium, plain-English reasons)
 through the normal detection choke point, so notifications,
 risk points and case fields behave like any rule. One open
 silence incident per asset; a manually closed silence incident
@@ -182,5 +216,5 @@ python -m siem_dashboard.cli cases-check
 - Silence detection is only as good as the confirmed asset
   inventory and heartbeat expectations; unconfirmed assets
   never alert.
-- The case PDF replaces Arabic (ASCII stdlib font); use JSON
+- The case PDF replaces non-ASCII text (ASCII stdlib font); use JSON
   for exact text.

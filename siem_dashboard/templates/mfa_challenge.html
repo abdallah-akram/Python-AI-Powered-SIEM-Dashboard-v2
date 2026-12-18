@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% block title %}Two-factor check{% endblock %}{% block content %}
 <div class="loginwrap"><section class="card logincard reveal reveal-3">
 <h1>Two-factor check</h1>
-<p class="sub">Password accepted, {{ username }}. Enter the 6-digit code from your authenticator app, or one unused recovery code, to finish signing in. / أدخل رمز تطبيق المصادقة أو أحد رموز الاسترداد لإنهاء تسجيل الدخول.</p>
+<p class="sub">Password accepted, {{ username }}. Enter the 6-digit code from your authenticator app, or one unused recovery code, to finish signing in.</p>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 <form method="post">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

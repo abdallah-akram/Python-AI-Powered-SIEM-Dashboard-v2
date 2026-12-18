@@ -1,28 +1,28 @@
 ---
 version: alpha
-name: Aurora Glass, human type (v6)
+name: Aurora Glass, charcoal SOC (v4 Phase 2)
 description: The v4 Aurora Glass Shell restored at the user request (2026-12-16, the dry solid v5 surface was rejected) with the v5 human touches kept where they do not fight the glass: bundled IBM Plex Sans/Mono instead of a generic AI font, and plain sentence-case copy. One big frosted-glass shell over dark-navy aurora blobs; glass sidebar, icon KPI cards with honest percentages, glowing charts, donut and bars, all from real DB data.
 # Source v3: user reference image 2026-12-16 (glass shell, sidebar, KPI
 # icon tiles, multi-line chart, donut, bars) + old-dashboard screenshot. All color/size values below are APPROXIMATE, read from that image
 # at the user's explicit request for this look; they are not measured from
 # the old code (unavailable) and may be corrected by the user.
 colors:
-  bg-base: "#05070f"
-  bg-navy: "#0a1020"
-  glow-teal: "#0f766e"
-  glow-violet: "#4c1d95"
-  glass-fill: "rgba(150, 190, 255, 0.045)"
-  glass-fill-strong: "rgba(150, 190, 255, 0.085)"
-  glass-shell: "rgba(120, 165, 255, 0.055)"
-  glass-border: "rgba(190, 225, 255, 0.22)"
-  glass-highlight: "rgba(255, 255, 255, 0.10)"
-  text: "#f2f6ff"
-  text-muted: "#a7b6cf"
-  text-faint: "#7e90b0"
+  bg-base: "#07090c"
+  bg-navy: "#0b0f14"
+  glow-teal: "#134e4a"
+  glow-slate: "#164e63"
+  glass-fill: "rgba(148, 184, 205, 0.045)"
+  glass-fill-strong: "rgba(148, 184, 205, 0.075)"
+  glass-shell: "rgba(120, 160, 180, 0.04)"
+  glass-border: "rgba(180, 220, 230, 0.16)"
+  glass-highlight: "rgba(255, 255, 255, 0.07)"
+  text: "#f2f7f7"
+  text-muted: "#b7c5c9"
+  text-faint: "#8fa3a8"
   teal: "#2dd4bf"
   teal-bright: "#5eead4"
-  blue: "#60a5fa"
-  violet: "#a78bfa"
+  blue: "#67b7dc"
+  violet: "#9db8c8"
   green: "#4ade80"
   amber: "#fbbf24"
   red: "#fb7185"
@@ -55,7 +55,8 @@ typography:
 rounded:
   sm: 10px
   md: 16px
-  lg: 22px
+  lg: 20px
+  xl: 26px
   pill: 999px
 spacing:
   xs: 6px
@@ -273,3 +274,53 @@ that do not fight the glass:
 
 Research that informed the kept parts: docs/HUMAN_DESIGN_NOTES.md.
 Competitor widget research: docs/COMPETITOR_NOTES.md.
+
+
+## v4 Phase 2 — charcoal Aurora glass, grouped SOC shell (2026-12-18)
+
+User-approved refinement of the restored glass system, implemented in
+`style.css` and reflected in the tokens above: dark charcoal/near-black
+field (`#07090c`/`#0b0f14`), subtle transparent surfaces, controlled blur
+(`blur(14px) saturate(125%)`), thin borders, cyan/teal accents, red for
+critical, amber for warning, green for healthy. Excessive glow,
+gradients and oversized cards are removed: KPI hover lift and icon-tile
+shadows are gone, chart/donut/bar drop-shadows are gone, aurora blobs are
+dimmer and more blurred, radii are tighter (8/12/16/20px), and cards use
+17px padding. Glass remains glass — translucent panels over the aurora
+field — it is simply quieter, so severity colour reads first.
+
+Shell: grouped sidebar navigation (Monitor, Investigate, Detect,
+Manage, System) with accessible names on every link, including the
+icon-only narrow layout; no per-page hero, banner or footer duplication
+(only the no-targets-assigned notice, flash messages, lab-mode pill and
+required geo attribution remain). The Overview leads with separate SOC
+indicators — critical/active incidents, total events, ingestion rate,
+AI anomaly alerts, incident risk, security visibility and detection
+health — and an explicit "Insufficient Security Visibility" state when
+telemetry is missing, so blindness never reads as safety. English-only
+UI and user-facing docs from this phase; historical bilingual stored
+records are presented English-only without modifying stored data.
+
+## Restored v3 card design, v4 colors kept (2026-12-18)
+
+Owner request after reviewing before/after screenshots: card shapes and
+design like the old v3 version, colors stay the new v4 charcoal palette.
+Restored shape language (tokens above updated): radii 10/16/20/26px, card
+padding 20px (KPI 18px), KPI hover lift `translateY(-4px)` with corner
+glow, gradient icon tiles with colored shadows, glowing donut/bars/chart
+lines, gradient primary buttons and active chips with hover lift, deeper
+panel shadows, `blur(22px) saturate(160%)` glass, roomier sidebar/main
+padding and 21px nav icons. Kept from v4: charcoal/near-black field,
+cyan/teal accents, red/amber/green semantics, grouped sidebar navigation
+(Monitor, Investigate, Detect, Manage, System), English-only UI, and all
+v4 pages/functionality. This supersedes the "quieter glass" shape notes in
+the v4 Phase 2 section above; its color and shell decisions still stand.
+Follow-up (same day): the stat boxes (SOC priority, analytics, cases,
+training, lab) also take the old KPI card shape — `rounded.lg`, 18px
+padding, glass surface, deep shadow, corner glow in v4 hues, hover lift,
+big display number — instead of the flat small-radius boxes, which read
+as a different card shape next to the KPI row.
+
+## Exact v3 design parity (2026-12-18)
+
+Owner request: the design and icons are exactly the old v3 design; only the colors differ (v4 charcoal/cyan-teal palette above). Hero, pill row, banner, footer, sidebar geometry (196px), old nav glyphs, and KPI icon tiles on every stat card are v3. Grouped nav content and English-only text remain; new pages use the same v3 icon family and card shapes.

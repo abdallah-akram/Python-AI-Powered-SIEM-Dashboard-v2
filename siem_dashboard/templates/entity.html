@@ -2,29 +2,26 @@
 <section class="card reveal reveal-4">
 <div class="panelhead"><h1>{{ summary.entity_type }} · {{ summary.entity_key }}</h1>
 <span class="tag">entity page</span></div>
-<p class="muted">Everything known about this {{ summary.entity_type }} inside your assigned targets: risk, open incidents, peers and one timeline. Every value pivots into a pre-filtered Events or Incidents view. Nothing was blocked automatically; an analyst decides.<br>
-كل ما هو معروف عن هذا الكيان داخل الأهداف المخصصة لك: المخاطرة والحوادث المفتوحة والكيانات المرتبطة وخط زمني واحد. كل قيمة تنقلك إلى عرض مُصفّى مسبقاً. لم يتم حظر أي شيء تلقائياً؛ القرار للمحلل.</p>
+<p class="muted">Everything known about this {{ summary.entity_type }} inside your assigned targets: risk, open incidents, peers and one timeline. Every value pivots into a pre-filtered Events or Incidents view. Nothing was blocked automatically; an analyst decides.</p>
 {% if not summary.has_data %}
-<p class="empty">No data for this {{ summary.entity_type }} in your assigned targets. That is the whole answer this page can give: it looks exactly the same whether the entity was never seen or was only seen on targets you cannot access, so this page never confirms another target's data.<br>
-لا توجد بيانات لهذا الكيان داخل أهدافك المخصصة، ويظهر هذا بنفس الشكل سواء لم يُرَ الكيان أبداً أو رُئي فقط على أهداف لا يمكنك الوصول إليها.</p>
+<p class="empty">No data for this {{ summary.entity_type }} in your assigned targets. That is the whole answer this page can give: it looks exactly the same whether the entity was never seen or was only seen on targets you cannot access, so this page never confirms another target's data.</p>
 {% else %}
 <div class="meta">
 <span>First seen <span class="mono-cell">{{ summary.first_seen }}</span></span>
 <span>Last seen <span class="mono-cell">{{ summary.last_seen }}</span></span>
 <span><a href="{{ url_for('events', q=summary.entity_type ~ ':' ~ summary.entity_key) if summary.entity_type != 'user' else url_for('events', q='user:' ~ summary.entity_key) }}">{{ summary.event_count }} event(s)</a></span>
 <span><a href="{{ url_for('incidents', q=(summary.entity_type if summary.entity_type != 'user' else 'user') ~ ':' ~ summary.entity_key) }}">{{ summary.incident_count }} incident(s)</a></span>
-<span>{{ summary.open_incident_count }} open (OPEN or INVESTIGATING)</span>
+<span>{{ summary.open_incident_count }} active (New/Acknowledged/Investigating)</span>
 </div>
 
 <h2>Risk — why this score</h2>
 <div class="story">
-<p><b>{{ summary.risk.score }}</b> decayed risk points (threshold {{ summary.risk.threshold|int }}, half-life {{ summary.risk.half_life_hours|int }}h, window {{ summary.risk.window_days|int }} days), {{ summary.risk.techniques_24h|length }} distinct MITRE technique(s) in 24h{% if summary.risk.techniques_24h %} ({{ summary.risk.techniques_24h|join(', ') }}){% endif %}. Shadow (monitor-mode) points: <b>{{ summary.risk.shadow_score }}</b> — shown for tuning only, they never count toward alerting. Risk-Based Alerting means many small warning signs for one entity can open one incident; a single sign usually cannot.<br>
-نقاط مخاطرة متراكمة تتناقص مع الوقت؛ علامات تحذير صغيرة كثيرة لنفس الكيان قد تفتح حادثاً واحداً، والنقاط الظلّية لا تُحسب في التنبيه أبداً.</p>
+<p><b>{{ summary.risk.score }}</b> decayed risk points (threshold {{ summary.risk.threshold|int }}, half-life {{ summary.risk.half_life_hours|int }}h, window {{ summary.risk.window_days|int }} days), {{ summary.risk.techniques_24h|length }} distinct MITRE technique(s) in 24h{% if summary.risk.techniques_24h %} ({{ summary.risk.techniques_24h|join(', ') }}){% endif %}. Shadow (monitor-mode) points: <b>{{ summary.risk.shadow_score }}</b> — shown for tuning only, they never count toward alerting. Risk-Based Alerting means many small warning signs for one entity can open one incident; a single sign usually cannot.</p>
 {% if summary.risk.contributors %}<div class="tablewrap"><table>
-<thead><tr><th>Signal</th><th>Points</th><th>Decayed now</th><th>When (UTC)</th><th>MITRE</th><th>Target</th><th>Incident</th></tr></thead>
+<thead><tr><th>Signal</th><th>Points</th><th>Weights behind the award</th><th>Decayed now</th><th>When (UTC)</th><th>MITRE</th><th>Target</th><th>Incident</th></tr></thead>
 <tbody>
 {% for c in summary.risk.contributors %}<tr><td>{{ c.title }} <span class="tag">{{ c.rule_id }}</span></td>
-<td>+{{ c.points }}</td><td>{{ c.decayed }}</td><td class="mono-cell">{{ c.ts }}</td><td>{{ c.mitre or '—' }}</td>
+<td>+{{ c.points }}</td><td class="mono-cell">risk {{ c.explanation.risk_score }} x rule weight {{ c.explanation.rule_weight }} x severity {{ c.explanation.severity_multiplier }} x entity {{ c.explanation.entity_factor }} x criticality {{ c.explanation.criticality_multiplier }} (capped at 99/story)</td><td>{{ c.decayed }}</td><td class="mono-cell">{{ c.ts }}</td><td>{{ c.mitre or '—' }}</td>
 <td>{% if c.target_id %}<a href="{{ url_for('events', q='target:' ~ c.target_id) }}">{{ c.target_name or c.target_id }}</a>{% else %}—{% endif %}</td>
 <td>{% if c.incident_id %}<a href="{{ url_for('incident_detail', incident_id=c.incident_id) }}">INC-{{ c.incident_id }}</a>{% else %}—{% endif %}</td></tr>{% endfor %}
 </tbody></table></div>
@@ -56,9 +53,9 @@
 </div>
 {% endif %}
 
-<h2>Open incidents</h2>
+<h2>Active incidents</h2>
 {% if summary.open_incidents %}<div class="tablewrap"><table>
-<thead><tr><th>ID</th><th>Title</th><th>Attack type</th><th>Severity</th><th>Risk</th><th>User / IP</th><th>Service</th><th>Target</th><th>Disposition</th><th>Last seen</th></tr></thead>
+<thead><tr><th>ID</th><th>Title</th><th>Attack type</th><th>Severity</th><th>Risk</th><th>User / IP</th><th>Service</th><th>Target</th><th>Status</th><th>Last seen</th></tr></thead>
 <tbody>
 {% for r in summary.open_incidents %}<tr><td><a href="{{ url_for('incident_detail', incident_id=r.id) }}">INC-{{ r.id }}</a></td>
 <td>{{ r.title }}{% if r.synthetic %} <span class="tag warn">synthetic fixture</span>{% endif %}</td>
@@ -68,10 +65,10 @@
 <td>{% if r.username %}<a href="{{ url_for('entity_user', key=r.username) }}">{{ r.username }}</a>{% endif %}<span class="sub">{% if r.source_ip %}<a href="{{ url_for('entity_ip', key=r.source_ip) }}">{{ r.source_ip }}</a>{% endif %}</span></td>
 <td>{% if r.service %}<a class="tag" href="{{ url_for('entity_service', key=r.service) }}">{{ dict(service_options).get(r.service, r.service) }}</a>{% endif %}</td>
 <td>{% if r.target_name %}{{ r.target_name }}{% endif %}</td>
-<td><a class="disp" href="{{ url_for('incidents', q='disposition:' ~ r.disposition) }}">{{ r.disposition }}</a></td>
+<td><a class="disp" href="{{ url_for('incidents', q='status:' ~ r.status) }}">{{ r.status|status_label }}</a></td>
 <td class="mono-cell">{{ r.last_seen }}</td></tr>{% endfor %}
 </tbody></table></div>
-{% else %}<p class="empty">No open incidents for this entity in your scope.</p>{% endif %}
+{% else %}<p class="empty">No active incidents for this entity in your scope.</p>{% endif %}
 
 <h2>Peers — seen together in your events</h2>
 {% for peer_type, rows in peers.items() %}
@@ -93,7 +90,7 @@
 <td>{% if item.kind == 'incident' %}<a href="{{ url_for('incident_detail', incident_id=item.id) }}">INC-{{ item.id }} — {{ item.title }}</a>
 <span class="tag sev-{{ item.severity }}">{{ item.severity }}</span>
 {% if item.category %}<a class="tag" href="{{ url_for('incidents', q='category:' ~ item.category) }}">{{ item.category|category_label }}</a>{% endif %}
-<a class="disp" href="{{ url_for('incidents', q='disposition:' ~ item.disposition) }}">{{ item.disposition }}</a>
+<a class="disp" href="{{ url_for('incidents', q='status:' ~ item.status) }}">{{ item.status|status_label }}</a>
 {% elif item.kind == 'note' %}Case note by {{ item.author }} on <a href="{{ url_for('incident_detail', incident_id=item.incident_id) }}">INC-{{ item.incident_id }}</a>: {{ item.title }}
 {% elif item.kind == 'event' %}<a href="{{ url_for('events', q='type:' ~ item.title) }}">{{ item.title }}</a>
 {% if item.web_category %}<a class="tag warn" href="{{ url_for('events', q='category:' ~ item.web_category) }}">{{ item.web_category|web_category_label }} · {{ item.web_pattern|pattern_label }}</a>{% endif %}

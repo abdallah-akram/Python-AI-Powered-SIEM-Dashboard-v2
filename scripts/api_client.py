@@ -17,6 +17,7 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -42,6 +43,41 @@ def build_request(base_url, api_key, event, timestamp=None):
     })
 
 
+_LOCAL_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
+
+
+def validate_base_url(base_url):
+    """HTTPS required, except exact loopback hosts over http.
+
+    The host is parsed properly (urllib.parse), so lookalikes
+    such as https://localhost.evil.example, http://127.0.0.1.evil
+    or a localhost string hiding in the path/query/userinfo do
+    not pass. Returns the URL unchanged; raises RuntimeError."""
+    parsed = urllib.parse.urlsplit(str(base_url or ''))
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme == 'https' and host:
+        return base_url
+    if parsed.scheme == 'http' and host in _LOCAL_HOSTS:
+        return base_url
+    raise RuntimeError(
+        'SIEM_BASE_URL must be HTTPS (http is allowed only for '
+        'exact loopback hosts 127.0.0.1/localhost/::1)')
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects with the API key attached: a 3xx
+    from a compromised/misconfigured endpoint must not forward
+    X-API-Key/X-Signature to another origin. The redirect
+    response itself is returned so the caller sees the status."""
+
+    def redirect_request(self, req, fp, code, msg, headers,
+                         newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 def send_event(event, base_url=None, api_key=None, timeout=10):
     """Send one event; return (status_code, parsed_json_or_text)."""
     base_url = base_url or os.environ.get('SIEM_BASE_URL', '')
@@ -49,12 +85,10 @@ def send_event(event, base_url=None, api_key=None, timeout=10):
     if not base_url or not api_key:
         raise RuntimeError(
             'SIEM_BASE_URL and SIEM_API_KEY must be set in the environment')
-    if not base_url.startswith('https://') and \
-            '127.0.0.1' not in base_url and 'localhost' not in base_url:
-        raise RuntimeError('SIEM_BASE_URL must be HTTPS outside localhost')
+    validate_base_url(base_url)
     req = build_request(base_url, api_key, event)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode('utf-8', 'replace')

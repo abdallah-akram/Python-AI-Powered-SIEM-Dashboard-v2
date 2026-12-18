@@ -1,0 +1,38 @@
+{% extends 'base.html' %}{% block title %}Entities{% endblock %}{% block content %}
+<section class="card reveal reveal-3">
+<div class="panelhead"><h1>Entities</h1><span class="panelnote">users, source IPs and services inside your assigned targets</span></div>
+<p class="muted">Open an entity page to see its risk, open incidents, peers and one timeline. An entity with no data in your scope looks exactly like one that was never seen, so this page never confirms another target's data.</p>
+<form method="get" action="{{ url_for('entities_index') }}" class="filters" role="search">
+<label>Type <select name="type">
+<option value="user">User</option>
+<option value="ip">Source IP</option>
+<option value="service">Service</option>
+</select></label>
+<label>Value <input name="key" required maxlength="128" placeholder="username, IP address, or service name"></label>
+<button type="submit">Open entity</button>
+</form>
+<p class="panelnote">Services: {% for key, label in service_options %}<a class="tag" href="{{ url_for('entity_service', key=key) }}">{{ label }}</a> {% endfor %}</p>
+</section>
+
+<div class="grid-3 reveal reveal-4">
+<section class="card">
+<div class="panelhead"><h2>Top risky entities</h2><span class="panelnote">decayed risk points; shadow = monitor mode, never alerting</span></div>
+{% if risk_entities %}<ul class="toplist entitylist">
+{% for r in risk_entities %}<li><span class="topname" title="{{ r.entity_key }}"><span class="tag">{{ r.entity_type }}</span> <a href="{{ url_for('entity_' ~ r.entity_type, key=r.entity_key) }}">{{ r.entity_key }}</a>{% if r.target_name %} <small>{{ r.target_name }}</small>{% endif %}</span>
+<b>{{ r.score }}</b></li>{% endfor %}
+</ul>{% else %}<p class="empty">No entity carries risk points yet. Points appear here as detections fire.</p>{% endif %}
+</section>
+<section class="card">
+<div class="panelhead"><h2>Most active users</h2><span class="panelnote">events, all time, your scope</span></div>
+{% if top_users %}<ul class="toplist">
+{% for r in top_users %}<li><span class="topname"><a href="{{ url_for('entity_user', key=r.name) }}">{{ r.name }}</a></span><b>{{ r.n }}</b></li>{% endfor %}
+</ul>{% else %}<p class="empty">No user activity in your scope yet. That means no telemetry has arrived, not that all is well.</p>{% endif %}
+</section>
+<section class="card">
+<div class="panelhead"><h2>Most active source IPs</h2><span class="panelnote">events, all time, your scope</span></div>
+{% if top_ips %}<ul class="toplist">
+{% for r in top_ips %}<li><span class="topname mono-cell"><a href="{{ url_for('entity_ip', key=r.name) }}">{{ r.name }}</a></span><b>{{ r.n }}</b></li>{% endfor %}
+</ul>{% else %}<p class="empty">No source IP activity in your scope yet.</p>{% endif %}
+</section>
+</div>
+{% endblock %}

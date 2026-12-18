@@ -11,16 +11,19 @@ using target API keys + HMAC, unchanged.
    notification-channel secrets; generate with
    `python -m siem_dashboard.cli notify-keygen`) and restart.
    Without it, enrolment is refused — the MFA secret is never
-   stored in plaintext — and a required user would be stuck at
-   the enrolment page. The app logs a loud warning if MFA is
-   required while the key is missing/invalid.
+   stored in plaintext — and the MFA requirement is **not
+   enforced** (nobody is locked out) until the key is set. The
+   app logs a loud warning while that is the case.
 2. Enrol your own Admin account first (Account security in the
    sidebar), save the recovery codes, and test a full
    logout/login with the authenticator code.
-3. Then set `SIEM_REQUIRE_MFA` and restart:
-   - `off` (default) — nobody is forced; voluntary enrolment
-     still challenges at login. Upgrading changes nothing.
-   - `admin` — Admins must enrol.
+3. `SIEM_REQUIRE_MFA` defaults to `admin` (v4 Phase 5): once
+   the encryption key is set, an Admin who has not enrolled is
+   forced through enrolment after password success — never
+   locked out. Set it explicitly to change that:
+   - `off` — nobody is forced; voluntary enrolment still
+     challenges at login.
+   - `admin` (default) — Admins must enrol.
    - `admin_analyst` — Admins and Analysts must enrol.
      **Recommended** for a real deployment.
    - `all` — every role, including Viewers.
@@ -139,7 +142,7 @@ reset.
 
 | Variable | Meaning |
 |---|---|
-| `SIEM_REQUIRE_MFA` | `off` (default) / `admin` / `admin_analyst` (recommended) / `all`. Invalid values fall back to `off` with a startup warning. |
+| `SIEM_REQUIRE_MFA` | `admin` (default) / `off` / `admin_analyst` (recommended) / `all`. Enforced only when `SIEM_ENCRYPTION_KEY` is set. Invalid values are a startup/config error (fail closed); they never silently disable the requirement. |
 | `SIEM_ENCRYPTION_KEY` | Required for enrolment (shared with notification secrets). Set it **before** requiring MFA. |
 | `SIEM_STEPUP_MINUTES` | How long a second-factor proof stays fresh for sensitive actions. Default `10`. |
 | `SIEM_MFA_MAX_ATTEMPTS` / `SIEM_MFA_WINDOW_MINUTES` | Failed-code budget per user and per IP. Defaults `5` / `15`. |

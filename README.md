@@ -8,8 +8,9 @@ triages. **Nothing is blocked automatically — the analyst decides.**
 This is a fresh implementation of the dashboard + SIEM-side ingest contract
 (Part A) for the Python AI-Powered SIEM project; the original
 `Python-AI-Powered-SIEM` repository is untouched. Stack: Python, Flask,
-SQLite (WAL), scikit-learn, gunicorn/waitress, Docker. Arabic guides live in
-`docs/` (deployment checklist, API access, persistence, always-on hosting).
+SQLite (WAL), scikit-learn, gunicorn/waitress, Docker. English guides live in
+`docs/` (API access, operations, always-on hosting). The application
+and user-facing documentation are English-only.
 
 > Only monitor sites you own or have written permission to monitor.
 
@@ -28,7 +29,7 @@ service and target; CSV/PDF export.
 ![Incidents](docs/images/incidents.png)
 
 **Incident detail** — what happened, explained risk score, MITRE label,
-Arabic/English explanation, event timeline, triage with history.
+plain-English explanation, event timeline, triage with history.
 
 ![Incident detail](docs/images/incident-detail.png)
 
@@ -53,8 +54,10 @@ your website / service
   └─ connector (scripts/website_connector.py template, or your own code)
        └─ POST /api/v2/ingest   (API key + HMAC signature + timestamp)
             └─ dashboard: authenticate → redact secrets → classify
-               web/service patterns → store event → run detection
-               → create/update incident → analyst triages in the UI
+               web/service patterns → store event durably (with a
+               detection-queue row) → run detection in its own
+               transaction → create/update incident → analyst
+               triages in the UI
 ```
 
 1. An Admin registers a **target** (a site/service) and gets an API key,
@@ -68,10 +71,15 @@ your website / service
    (JSON secrets, JWTs, Bearer/Basic, URL credentials, cookies, session
    IDs; raw SQL and raw query values are never stored), classifies
    web-attack and service patterns, and stores the event.
-4. **Detection** runs synchronously: explained rules, login-story
-   correlation, OWASP/flood patterns, a statistical baseline detector and
-   an Isolation Forest AI anomaly model. Matches become incidents with a
-   risk score, MITRE label and a plain Arabic/English explanation.
+4. **Detection** runs after the event is durably stored (the
+   accept transaction commits the event plus a detection-queue
+   row; detection then runs in its own transaction, model
+   scoring outside the writer lock, and a crash in between is
+   retried from the queue instead of losing the incident):
+   explained rules, login-story correlation, OWASP/flood
+   patterns, a statistical baseline detector and an Isolation
+   Forest AI anomaly model. Matches become incidents with a risk
+   score, MITRE label and a plain English explanation.
 5. An **analyst triages** each incident (open / investigating / contained /
    false positive) with notes and history. Every action lands in an
    append-only audit log.
@@ -116,7 +124,9 @@ from the authenticated key. Passwords are never sent or stored.
   ciphertext under `SIEM_ENCRYPTION_KEY`, confirmed with a code before
   it activates) with 10 single-use recovery codes (salted hashes,
   shown once). `SIEM_REQUIRE_MFA=off|admin|admin_analyst|all`
-  (default `off`, so upgrading never locks anyone out;
+  (default `admin` since v4 Phase 5, enforced only when
+  `SIEM_ENCRYPTION_KEY` is set, with forced enrolment so an
+  existing Admin is never locked out;
   `admin_analyst` recommended) forces required users to enrol after
   password success — the pending state reaches only enrolment/logout —
   and users with MFA must pass the code challenge to complete login.
@@ -128,8 +138,7 @@ from the authenticated key. Passwords are never sent or stored.
   MFA or regenerating recovery codes always needs password + fresh
   code. Admin MFA reset (Users page) and a local-shell break-glass
   `mfa-reset` CLI cover lockouts. No QR code (manual secret /
-  `otpauth://` URI instead, no extra dependency). See `docs/MFA.md` /
-  `docs/MFA_AR.md`.
+  `otpauth://` URI instead, no extra dependency). See `docs/MFA.md`.
 - **Operational hardening** — scheduled daily backups (on by
   default, `SIEM_BACKUP_HOUR` server local time, catch-up on
   start) via the SQLite backup API with metadata sidecars and
@@ -149,7 +158,7 @@ from the authenticated key. Passwords are never sent or stored.
   accepting, drain outbox, checkpoint WAL), and daily batched
   per-data-class retention with optional JSONL.gz archive export
   (audit rows and noted incidents never deleted). See
-  `docs/OPERATIONS.md` / `docs/OPERATIONS_AR.md`.
+  `docs/OPERATIONS.md`.
 - **Per-user target scoping** — Admins see every target. Analyst and
   Viewer users see **only the targets an Admin assigns to them** on
   the Users page: events, incidents, statistics/KPIs, search and
@@ -185,7 +194,7 @@ from the authenticated key. Passwords are never sent or stored.
   (failed burst → success → privilege change / data export) into one
   incident; database rules (failed DB login, GRANT/REVOKE, DROP/ALTER,
   bulk export, injection pattern, honeytoken access). Explained risk
-  score, MITRE labels, detection-method label, Arabic/English deterministic
+  score, MITRE labels, detection-method label, deterministic plain-English
   explanation with a severity-floor guardrail (`llm_guardrails.py`:
   untrusted-telemetry delimiting, sanitisation, output validation; **no
   external LLM is called**). An OWASP + flood pack (`webdetect.py`,
@@ -208,23 +217,40 @@ from the authenticated key. Passwords are never sent or stored.
   window/counts/threshold in `training_runs` plus the audit log. No
   label column, label-leaking fields excluded, SHA-256-verified artifact
   (tamper = refused and audited), threshold at the 98th percentile of
-  baseline scores. Once trained, the model scores every ingested event
-  in production and raises deduped `ai_anomaly` incidents with plain
-  Arabic/English reasons. A stdlib statistical baseline detector
-  (`anomaly.py`) trains the same way (`train-statistical`); its rule is
-  new as an incident producer, so it starts in monitor mode (below).
+  baseline scores, contamination `SIEM_AI_CONTAMINATION` (default
+  0.02, bounded 0.001-0.25) shown separately. Training gates have an
+  absolute floor (100 events / 1 day) that no environment value can go
+  below, with loud warnings when lowered. Each run gets a unique model
+  version; validation metadata, drift/staleness and heuristic
+  explanations are shown in the UI. Lab training uses isolated lab
+  artifacts only and can never overwrite production; promotion is
+  explicit and validated. The `ai_anomaly` rule defaults to Monitor
+  on a fresh deployment (existing production models grandfathered
+  once) until an Admin promotes it. A stdlib statistical baseline
+  detector (`anomaly.py`) trains the same way (`train-statistical`)
+  and also starts in monitor mode. The **Analytics** page (Admin
+  global, Analyst assigned-scope) shows detection quality by rule and
+  data quality from ingest counters; precision/recall/F1 are marked
+  unavailable without ground truth (`docs/ANALYTICS.md`).
   If a model is not trained the dashboard says so — AI results are
   never faked.
-- **Shadow/monitor rule mode** — every rule is either **enforce**
-  (creates incidents) or **monitor** (records a shadow `rule_hits` row
-  with the explanation it would have raised; no incident, no
-  notification). Rules that existed before this feature stay enforce;
-  new rules start in monitor for `SIEM_RULE_MONITOR_DAYS` (default 7)
-  and an Admin promotes them on the **Rules** page — promotion is
-  explicit, audited, and never automatic. Admins can also move a noisy
-  enforce rule back to monitor.
+- **Rule states + catalog** — every one of the 73 rules is
+  **Enabled** (creates incidents), **Monitor** (records a shadow
+  `rule_hits` row with the explanation it would have raised; no
+  incident, no notification), or **Disabled** (does not fire at
+  all). The Rules page shows the full catalog entry per rule
+  (description, severity, OWASP/MITRE, required telemetry,
+  thresholds, window, correlation, false-positive notes) and
+  labels a rule **Insufficient Telemetry** when its required event
+  types/fields have never been received — blind, not safe. New
+  rules start in Monitor for `SIEM_RULE_MONITOR_DAYS` (default 7);
+  state changes are Admin-only, step-up confirmed, audited, and
+  never automatic. Incidents follow New → Acknowledged →
+  Investigating → Resolved → Closed with a required resolution
+  classification (False Positive / Benign True Positive /
+  Confirmed Security Incident) and explanation.
 - **Notifications + escalation** — `telegram` / `webhook` / `email`
-  (SMTP) channels receive a short Arabic+English summary + deep link
+  (SMTP) channels receive a short English summary + deep link
   when an incident is created, its severity escalates, or a
   critical/high incident stays unacknowledged past its ack SLA
   (default 15/60 min; secondary escalation-only channels are then
@@ -239,8 +265,7 @@ from the authenticated key. Passwords are never sent or stored.
   dedup and rate caps; a broken channel never blocks ingest, and
   every attempt lands in the delivery log. Webhook URLs must be
   https and resolve only to public addresses, re-checked at send
-  time (SSRF guard). See `docs/NOTIFICATIONS.md` /
-  `docs/NOTIFICATIONS_AR.md`.
+  time (SSRF guard). See `docs/NOTIFICATIONS.md`.
 - **Geo/ASN enrichment + IP reputation** — optional local MMDB
   database files under `<data dir>/geoip/` (refreshed by the
   `geoip-update` CLI, credentials from the environment only,
@@ -260,8 +285,7 @@ from the authenticated key. Passwords are never sent or stored.
   (`SIEM_REPUTATION_EXTERNAL`, default off) consulted only on
   incident creation or analyst refresh — only the actor IP is
   sent, timeout capped at 3s, hard daily budget (default 900),
-  fail-open so ingest never blocks. See `docs/ENRICHMENT.md` /
-  `docs/ENRICHMENT_AR.md`.
+  fail-open so ingest never blocks. See `docs/ENRICHMENT.md`.
 - **Entity risk scoring (Risk-Based Alerting)** — every detection
   adds risk points to its user, IP and service entities
   (`points = round(risk_score × rule weight × severity multiplier ×
@@ -279,8 +303,7 @@ from the authenticated key. Passwords are never sent or stored.
   entities** leaderboard and each risk incident's **Why this
   score** contributor list show exactly which signals produced the
   number, scoped to assigned targets. Nothing is blocked
-  automatically. See `docs/RISK_SCORING.md` /
-  `docs/RISK_SCORING_AR.md`.
+  automatically. See `docs/RISK_SCORING.md`.
 - **Entity pages, pivoting, saved searches** — one page per
   user/IP/service entity (`/entities/user/...`, `/entities/ip/...`,
   `/entities/service/...`) with first/last seen, decayed risk +
@@ -297,7 +320,7 @@ from the authenticated key. Passwords are never sent or stored.
   can be shared within scope: visible only where scopes
   intersect, and always run under the viewer's own scope, so
   sharing never widens access. See
-  `docs/ENTITIES_AND_SEARCH.md` / `docs/ENTITIES_AND_SEARCH_AR.md`.
+  `docs/ENTITIES_AND_SEARCH.md`.
 - **Cases, SLA, assets, silence detection** — every incident is
   also a case: priority P1–P4 derived from severity (editable),
   assignee (must be able to see the target), lifecycle stamps
@@ -326,8 +349,7 @@ from the authenticated key. Passwords are never sent or stored.
   resumes, suppressed by Admin maintenance windows. Periodic
   checks run in the notification worker and via
   `python -m siem_dashboard.cli cases-check`. Nothing is
-  blocked automatically. See `docs/CASES_AND_SLA.md` /
-  `docs/CASES_AND_SLA_AR.md`.
+  blocked automatically. See `docs/CASES_AND_SLA.md`.
 - **Differentiators: cost-abuse, self-test, rule quality, audit
   chain, honeytokens, weekly digest** — optional usage fields
   (`usage_units`/`usage_unit_kind`/`cost_estimate`, numbers only,
@@ -347,12 +369,11 @@ from the authenticated key. Passwords are never sent or stored.
   report. Admin-managed **web honeytokens** (decoy paths/keys,
   keys hashed only) raise an immediate critical P1 on touch —
   zero false positives by construction. A scoped **weekly
-  digest** (Arabic+English, own targets only, own channels, PDF
+  digest** (English, own targets only, own channels, PDF
   download; schedule off by default) summarises severity, MTTA/
   MTTR, top risky entities, silent sources and backup/model
   health. Each item is env-toggleable; nothing blocks
-  automatically. See `docs/DIFFERENTIATORS.md` /
-  `docs/DIFFERENTIATORS_AR.md`.
+  automatically. See `docs/DIFFERENTIATORS.md`.
 - **Dashboard** — dark glass SOC identity, Live overview with KPIs and
   per-target connection health, unified incidents with server-side
   search/filter + pagination, incident timeline + redacted evidence +
@@ -415,24 +436,55 @@ SIEM_SECRET_KEY=<set-in-shell> .venv/bin/python scripts/run_dashboard.py
 Linux you can also run gunicorn: `gunicorn --bind 127.0.0.1:5000
 siem_dashboard.wsgi:app`. For always-on hosting (Docker on a small
 VPS/cloud VM, Windows Scheduled Task, or systemd), see `docs/ALWAYS_ON.md`.
-Keep port 5000 off the public network; put HTTPS in front and set
-`SIEM_COOKIE_SECURE=1`.
+Keep port 5000 off the public network and put HTTPS in front.
+With `SIEM_DOMAIN` (or an https `SIEM_PUBLIC_URL`) set, the
+session cookie is Secure and HSTS is sent automatically;
+`SIEM_COOKIE_SECURE=0` is the explicit plain-http dev override
+and `=1` forces Secure on anywhere. Development (localhost,
+plain http, no domain) and production (domain + HTTPS) are
+separated by those variables alone — never reuse a production
+`SIEM_SECRET_KEY` or encryption key in development.
 
 ### First run checklist
+
+Server preparation (before the first start, see also
+`docs/ALWAYS_ON.md`): update the OS packages, use SSH key-only login
+(disable password SSH), install Docker (or Python + a process
+manager), and decide who owns DNS and backups — a named person, not
+"the team". Keep port 5000 off the public network; publish only
+80/443 through the HTTPS proxy once the domain is ready.
 
 1. Open the dashboard and create the first Admin at `/setup`
    (or bootstrap once from `SIEM_ADMIN_USERNAME` / `SIEM_ADMIN_PASSWORD`,
    only while no users exist; or via CLI:
    `SIEM_NEW_USER_PASSWORD=<set-in-shell> .venv/bin/python -m
    siem_dashboard.cli create-user --username <name> --role Admin`).
+   `/setup` is one-time: it exists only while zero users exist, is
+   CSRF-protected and rate-limited, and returns 404 forever after the
+   first account. Complete it immediately over HTTPS or an SSH
+   tunnel — whoever reaches it first owns the dashboard. The first
+   Admin password must be at least 12 characters using at least
+   three of lowercase/uppercase/numbers/symbols. If someone else
+   creates the account for you, hand the initial password over
+   through a secure channel (never chat/email in plaintext) and
+   change it at first login under Account settings.
 2. As Admin, register a target under **Targets** and copy its API key —
    it is shown once.
 3. Put the key in your connector's secret store (never in code or chat)
    and point the connector at `POST /api/v2/ingest`. Full contract and
-   examples: `docs/API_ACCESS.md`; full server-to-website sequence in
-   Arabic: `docs/DEPLOYMENT_CHECKLIST_AR.md`.
+   examples: `docs/API_ACCESS.md`; always-on hosting:
+   `docs/ALWAYS_ON.md`. Connector checks before go-live: its
+   `dead_letter` count is 0, the spool directory is writable only by
+   the connector's own user (it holds queued events), and no event
+   ever carries tokens, cookies, passwords or other secrets — send
+   only the documented fields.
 4. Send one test login and confirm the event and its actor `source_ip`
    appear under **Events**.
+5. **Owner-approval go-live gate:** production monitoring starts only
+   after the owner explicitly approves the deployment (host, domain,
+   volume attached and verified by login, `SIEM_SECRET_KEY` and
+   `SIEM_ENCRYPTION_KEY` set, backup + restore drill done). Until
+   that approval, keep it on staging/synthetic data.
 
 ### Try it with synthetic data
 
@@ -458,6 +510,27 @@ explicitly). It contains `siem_dashboard.db`, `models/` and `backups/`.
   With the volume attached, updates keep everything; the startup log
   prints the exact database path (`SIEM database: /data/...`) so you can
   verify the volume is really mounted.
+  Hosting-panel steps (generic; names vary by panel): open the
+  service/app settings, find **Volumes / Storage / Persistent disk**,
+  create a volume (1 GB is plenty to start) and mount it at exactly
+  `/data`, then redeploy/restart once so the mount takes effect.
+  **The first redeploy after attaching starts empty** if the data was
+  previously in the container filesystem: the volume begins blank, so
+  the dashboard comes up with zero users and `/setup` appears again —
+  that is expected, not data loss on the volume. Recreate the Admin
+  (or restore a backup into the volume) and re-link the connector
+  once; every later redeploy keeps the data. **Verify by login:**
+  after that first redeploy, sign in, redeploy once more, and sign in
+  again with the same account — if the second login works and your
+  target/events are still there, persistence is proven. If the panel
+  offers no volume at all (no-volume fallback), treat every redeploy
+  as a wipe: download a backup before redeploying and restore it
+  after, or move to a host with volumes — do not run production
+  monitoring on ephemeral storage. Note for older installs: a legacy
+  database file left in the project/container root is **not** read
+  once `SIEM_DATA_DIR=/data` is in effect; the startup log line shows
+  the exact path in use, and the old file can be restored from via
+  the CLI if it holds the real history.
 - The app refuses to start loudly if the data directory is not writable,
   instead of silently creating an empty database somewhere else.
 - Before any schema migration on startup it takes a safety backup via the
@@ -489,8 +562,7 @@ connector needs no re-linking. Retention deletes old events/incidents,
 never audit-log rows; with `SIEM_RETENTION_DAYS` set it now runs
 automatically once a day after the backup (per-class overrides
 `SIEM_RETENTION_*_DAYS`, optional `SIEM_ARCHIVE_DIR` JSONL.gz
-export). Full Arabic guides: `docs/PERSISTENCE_AR.md`,
-`docs/OPERATIONS_AR.md`.
+export). Full guide: `docs/OPERATIONS.md`.
 
 ## Configuration
 
@@ -500,7 +572,7 @@ export). Full Arabic guides: `docs/PERSISTENCE_AR.md`,
 | `SIEM_DATA_DIR` | Single persistent data directory (database, models, backups). `/data` in Docker, `./data` locally. |
 | `SIEM_DB_PATH` | Explicit database path; overrides `SIEM_DATA_DIR`. |
 | `SIEM_HOST` / `SIEM_PORT` | Bind address/port. Default `127.0.0.1:5000`; anything else logs a loud warning. |
-| `SIEM_COOKIE_SECURE=1` | Secure session cookie; set behind HTTPS. |
+| `SIEM_COOKIE_SECURE` | Secure session cookie. Auto-on when `SIEM_DOMAIN`/https `SIEM_PUBLIC_URL` is set; `0` = dev override, `1` = force on. |
 | `SIEM_DOMAIN` | Public hostname when deployed behind a domain. |
 | `SIEM_TRUSTED_PROXIES` | Comma-separated proxy IPs whose `X-Forwarded-For` on the ingest connection is honoured. |
 | `SIEM_INGEST_RATE_PER_MIN` | Per-API-key ingest rate limit. |
@@ -511,14 +583,17 @@ export). Full Arabic guides: `docs/PERSISTENCE_AR.md`,
 | `SIEM_BACKUP_ENABLED` / `SIEM_BACKUP_HOUR` | Scheduled daily backup. Defaults `1` (on) / `3` (server local time, catch-up on start). |
 | `SIEM_BACKUP_DIR` / `SIEM_BACKUP_DAILY_KEEP` / `SIEM_BACKUP_WEEKLY_KEEP` | Backup directory (default `<data dir>/backups`) and rotation. Defaults `7` daily + `4` weekly. |
 | `SIEM_BACKUP_ENCRYPTION_KEY` | Separate Fernet key encrypting backups (`.db.enc`). Store off-server; losing it loses encrypted backups. |
-| `SIEM_BACKUP_S3_ENDPOINT` / `_BUCKET` / `_ACCESS_KEY` / `_SECRET_KEY` / `_REGION` / `_PREFIX` | Optional off-box upload to S3-compatible object storage. Needs `pip install boto3` (optional, not in requirements); use a separate least-privilege write-only identity + bucket versioning. |
+| `SIEM_BACKUP_S3_ENDPOINT` / `_BUCKET` / `_ACCESS_KEY` / `_SECRET_KEY` / `_REGION` / `_PREFIX` | Optional off-box upload to S3-compatible object storage. The feature is optional (off unless configured), but its client library `boto3` is pinned in requirements and shipped in the image, so enabling it never needs a rebuild; use a separate least-privilege write-only identity + bucket versioning. Endpoint must be https and the backup encrypted unless explicitly waived (see `docs/OPERATIONS.md`). |
 | `SIEM_BACKUP_VERIFY_MAX_AGE_DAYS` | Verified-restore reminder age. Default `35`. |
 | `SIEM_OPS_SCHEDULER` / `SIEM_OPS_POLL_SECONDS` | Ops scheduler thread (backup/retention/checks). Defaults `1` / `60`; `0` = use `ops-run-once` CLI from cron. |
 | `SIEM_SHUTDOWN_DRAIN_SECONDS` | Outbox drain budget on SIGTERM. Default `10`. |
 | `SIEM_DISK_WARN_PCT` / `SIEM_DISK_CRIT_PCT` | Disk-usage alert thresholds. Defaults `70` / `85`. |
 | `SIEM_MODEL_PATH` / `SIEM_AI_MODEL_PATH` | Statistical / Isolation Forest model artifact paths (default under the data directory). |
-| `SIEM_TRAIN_MIN_EVENTS` | Minimum usable live events for production model training. Default `2000`; training refuses below it. |
-| `SIEM_TRAIN_MIN_SPAN_DAYS` | Minimum time span (days) the training events must cover. Default `7`; training refuses below it. |
+| `SIEM_TRAIN_MIN_EVENTS` | Minimum usable live events for production model training. Default `2000`; absolute floor `100` — lower values are raised to the floor and warned about. |
+| `SIEM_TRAIN_MIN_SPAN_DAYS` | Minimum time span (days) the training events must cover. Default `7`; absolute floor `1`. |
+| `SIEM_AI_CONTAMINATION` | Isolation Forest contamination (training parameter). Default `0.02`, bounded `0.001`-`0.25`; out-of-bounds falls back to `0.02`. |
+| `SIEM_LAB_MODEL_PATH` / `SIEM_LAB_AI_MODEL_PATH` | Isolated lab artifact paths. Default: `lab/` sibling of the production artifact. Lab training never writes production paths. |
+| `SIEM_MODEL_STALE_DAYS` | Model age (days) after which a staleness warning shows. Default `30`. |
 | `SIEM_RULE_MONITOR_DAYS` | Days a new detection rule stays in monitor (shadow) mode before an Admin may promote it to enforce. Default `7`; promotion is always an explicit Admin action, never automatic. |
 | `SIEM_ENCRYPTION_KEY` | Fernet key encrypting notification-channel secrets and MFA (TOTP) secrets. Required only when channels or MFA enrolment are used; saving/enrolment is refused without it. Generate: `python -m siem_dashboard.cli notify-keygen`. Keep stable across updates. |
 | `SIEM_PUBLIC_URL` | Public base URL for notification deep links. Falls back to `https://$SIEM_DOMAIN`, then to relative paths. |
@@ -550,7 +625,12 @@ export). Full Arabic guides: `docs/PERSISTENCE_AR.md`,
 | `SIEM_SILENCE_MULTIPLIER` | Silence threshold = expected heartbeat × this. Default `3`. |
 | `SIEM_ASSET_SEVERITY_FLOOR` | Severity floor for specified rules on very critical confirmed assets. Default `1`; `0` disables. |
 | `SIEM_ASSET_DEFAULT_HEARTBEAT_SECONDS` | Expected heartbeat for auto-discovered assets. Default `3600`. |
-| `SIEM_REQUIRE_MFA` | Who must enrol in TOTP MFA: `off` (default), `admin`, `admin_analyst` (recommended), `all`. Invalid values fall back to `off` with a startup warning. Set `SIEM_ENCRYPTION_KEY` first. |
+| `SIEM_REQUIRE_MFA` | Who must enrol in TOTP MFA: `admin` (default), `off`, `admin_analyst` (recommended), `all`. Enforced only when `SIEM_ENCRYPTION_KEY` is set (forced enrolment, never lockout). Invalid values fall back to `off` with a startup warning. |
+| `SIEM_ENCRYPTION_KEY_PREVIOUS` | Comma-separated retired encryption keys, decrypt-only, for rotation. |
+| `SIEM_SMTP_ALLOWED_HOSTS` | Exact SMTP hosts allowed to be internal/plaintext (deliberate relay exception). Default empty: SMTP must be public + TLS. |
+| `SIEM_LOGIN_IP_MAX_ATTEMPTS` | Per-IP login cap across usernames (spraying). Default `20` per 5 minutes. |
+| `SIEM_EXPORT_MAX_ROWS` | Incident CSV/PDF export row cap. Default `10000`; larger exports return 413. |
+| `SIEM_SSE_MAX_SECONDS` / `SIEM_SSE_POLL_SECONDS` | Live-stream lifetime cap / poll interval. Defaults `300` / `5`; clients reconnect. |
 | `SIEM_STEPUP_MINUTES` | Freshness window for the second-factor proof on sensitive actions. Default `10`. |
 | `SIEM_MFA_MAX_ATTEMPTS` / `SIEM_MFA_WINDOW_MINUTES` | Failed MFA code budget per user and per IP. Defaults `5` / `15`. |
 | `SIEM_MFA_PENDING_MINUTES` | Pending-login (password ok, code pending) lifetime. Default `10`. |
@@ -644,8 +724,8 @@ live stream.
   Admin promotes them. The audit hash chain is tamper-evident,
   not tamper-proof: keep signed checkpoints off-box. Honeytokens
   need the connector to send request paths. The weekly digest
-  PDF replaces Arabic (stdlib ASCII font); notification text
-  carries it exactly. There is no chat ack button by design —
+  PDF replaces non-ASCII text (stdlib ASCII font); notification text
+  is English. There is no chat ack button by design —
   acknowledgement happens in the dashboard with full auth.
 - MFA is TOTP only: one authenticator per account, no QR code
   (manual secret/`otpauth://` URI), no hardware-key support, and
@@ -659,7 +739,7 @@ live stream.
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-342 tests cover ingest authentication/replay/idempotency, actor
+411 tests cover ingest authentication/replay/idempotency, actor
 `source_ip` validation and fallback, persistence across a simulated
 redeploy (admin, target, API key and events survive; `/setup` stays
 closed), backup/restore safety, detection rules, OWASP patterns, service
@@ -711,48 +791,54 @@ unsigned checkpoints + CLI, honeytoken path/key P1 + disabled +
 hash-only storage, scoped digest send/dedup/PDF/CLI, scheduler
 checkpoint + digest-off-by-default, final populated-DB migration
 with backup/login/key-ingest/setup-closed),
+the v4 programme (English-only UI, grouped navigation, SQL overview
+aggregates, Insufficient Security Visibility, detection catalog and
+rule Enabled/Monitor/Disabled states, incident lifecycle, OWASP/MITRE
+honesty states, lab/production AI isolation and validated promotion,
+score formulas, Analytics/data-quality counters, SMTP SSRF guard,
+DB-backed rate limiting, durable detection queue, security-default
+cookies/MFA, key rotation, keyset pagination, export caps, and
+schema v11–v14 migrations on disposable copies),
 RBAC/CSRF and the audit log.
 
 ## Documentation
 
 - `docs/API_ACCESS.md` — connector contract: target key, signed ingest,
   `source_ip`, `scripts/api_client.py`, website connector template.
-- `docs/DEPLOYMENT_CHECKLIST_AR.md` — full server-to-real-website sequence
-  in Arabic.
-- `docs/PERSISTENCE_AR.md` — data directory, volumes, backup/restore, why
-  redeploys used to wipe data (Arabic).
 - `docs/ALWAYS_ON.md` — Docker/VPS, Windows Scheduled Task, systemd.
-- `docs/NOTIFICATIONS.md` / `docs/NOTIFICATIONS_AR.md` — notification
-  channels, encryption key, escalation, SSRF guard (English/Arabic).
-- `docs/ENRICHMENT.md` / `docs/ENRICHMENT_AR.md` — geo/ASN
+- `docs/NOTIFICATIONS.md` — notification
+  channels, encryption key, escalation, SSRF guard.
+- `docs/ENRICHMENT.md` — geo/ASN
   enrichment, geo login rules + allowlist, IP reputation, licence
-  and privacy notes (English/Arabic).
-- `docs/RISK_SCORING.md` / `docs/RISK_SCORING_AR.md` — entity risk
+  and privacy notes.
+- `docs/RISK_SCORING.md` — entity risk
   scoring (RBA-lite): points, decay, thresholds, shadow points,
-  weights tuning (English/Arabic).
-- `docs/ENTITIES_AND_SEARCH.md` / `docs/ENTITIES_AND_SEARCH_AR.md` —
+  weights tuning.
+- `docs/ENTITIES_AND_SEARCH.md` —
   entity pages, pivoting, mini query syntax, saved searches and
-  sharing rules, indexes (English/Arabic).
-- `docs/CASES_AND_SLA.md` / `docs/CASES_AND_SLA_AR.md` — case
+  sharing rules, indexes.
+- `docs/CASES_AND_SLA.md` — case
   fields, notes/links/export, SLA windows and breaches, assets,
   severity floor, silence detection and maintenance windows
-  (English/Arabic).
-- `docs/OPERATIONS.md` / `docs/OPERATIONS_AR.md` — scheduled
+ .
+- `docs/OPERATIONS.md` — scheduled
   backups + rotation, encryption, off-box upload, verify-backup
   restore drill, Status page/API, graceful shutdown, retention
-  + archive (English/Arabic).
-- `docs/MFA.md` / `docs/MFA_AR.md` — TOTP enrolment, recovery-code
+  + archive.
+- `docs/MFA.md` — TOTP enrolment, recovery-code
   safekeeping, `SIEM_REQUIRE_MFA` rollout, step-up actions,
-  Admin/CLI break-glass reset (English/Arabic).
-- `docs/DIFFERENTIATORS.md` / `docs/DIFFERENTIATORS_AR.md` —
+  Admin/CLI break-glass reset.
+- `docs/DIFFERENTIATORS.md` —
   cost-abuse, pipeline self-test, rule quality, tamper-evident
   audit chain + checkpoints, web honeytokens, weekly digest
-  (English/Arabic).
-- `docs/SCOPING_AR.md` — per-user target scoping model (Arabic).
+ .
+- `docs/PLAN_V4.md` — v4 improvement programme progress log.
 - `docs/SECURITY_REVIEW_V3.md` — every v3 route/table, authz
   policy, data leaving the system, residual risks.
 - `docs/OWASP_COVERAGE.md` — OWASP Top 10 mapping and exact thresholds.
 - `docs/AI_ANOMALY.md` — Isolation Forest detector design and limits.
+- `docs/ANALYTICS.md` — detection quality, data-quality counters,
+  scores and chart baselines.
 - `docs/PARTB_INTEGRATION.md` — service adapters, per-service enablement
   and hardening checklists.
 - `docs/PART1_COMPLIANCE.md` — phase-by-phase Part 1 audit

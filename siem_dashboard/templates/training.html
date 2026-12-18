@@ -1,11 +1,12 @@
 {% extends 'base.html' %}{% block content %}
 <section class="card reveal reveal-4">
-<div class="panelhead"><h1>Model training</h1>
+<div class="panelhead"><h1>AI Anomaly Detection</h1>
 <span class="tag">production · Admin only</span></div>
-<p class="muted">Train the anomaly detectors on live stored events — no lab mode needed. Training uses only live (non-synthetic) events from the chosen window and excludes events tied to incidents that are still open or contained. It refuses below {{ min_events }} usable events or a span under {{ min_span_days }} day(s). A trained model scores new events as they arrive and flags unusual activity for an analyst; it blocks nothing.</p>
+<p class="muted">Train the anomaly detectors on live stored events — no lab mode needed. Training uses only live (non-synthetic) events from the chosen window and excludes events tied to active or confirmed incidents. It refuses below {{ min_events }} usable events or a span under {{ min_span_days }} day(s) (defaults {{ gates.default_min_events }} / {{ gates.default_min_span_days }}; absolute floor {{ gates.floor_min_events }} / {{ gates.floor_min_span_days }} — environment values cannot go below the floor). Lab models live in isolated lab artifacts and can never overwrite production; promotion below is explicit and validated. Nothing is blocked.</p>
+{% if gates.lowered %}<p class="warn">{{ gates.warning }}</p>{% endif %}
 
 <h2>AI anomaly model — Isolation Forest</h2>
-<p class="muted">A real machine-learning model learns what normal activity looks like from stored events, then flags unusual combinations for review. It uses no label column, and fields that would leak the answer are excluded from its features.</p>
+<p class="muted">A real machine-learning model (ML, distinct from deterministic rules and from the statistical baseline below) learns what normal activity looks like from stored events, then flags unusual combinations for review. It uses no label column, and fields that would leak the answer are excluded from its features. The ai_anomaly rule is currently <b>{{ ai_rule_state }}</b>: fresh deployments start in Monitor (shadow hits only) until an Admin promotes the rule after the monitor period; deployments that already had a production AI model before this change kept Enabled. Explanations are heuristic post-hoc baseline comparisons, not model-internal attribution.</p>
 {% if ai_error %}<p class="warn">AI model artifact refused: {{ ai_error }}. It is not being used. Retrain to replace it.</p>
 {% elif ai_model %}
 <div class="minigrid">
@@ -14,7 +15,8 @@
 <div class="ministat"><b>{{ ai_model.trained_at }}</b><small>trained at (UTC)</small></div>
 <div class="ministat"><b>{{ ai_model.threshold }}</b><small>anomaly score threshold</small></div>
 </div>
-<p class="panelnote">Features: {{ ai_model.features|join(', ') }} · window {{ ai_model.window_start or '—' }} to {{ ai_model.window_end or '—' }} ({{ ai_model.training_window }}). Artifact hash is verified before the model is loaded; a tampered file is refused.</p>
+<p class="panelnote">Origin {{ ai_model.origin }} · contamination {{ ai_model.contamination }} (Isolation Forest training parameter; SIEM_AI_CONTAMINATION, bounded 0.001–0.25, currently {{ contamination }}) · threshold basis: {{ ai_model.threshold_basis }}. Features: {{ ai_model.features|join(', ') }} · training period {{ ai_model.window_start or '—' }} to {{ ai_model.window_end or '—' }} ({{ ai_model.training_window }}). Artifact SHA-256 <span class="mono-cell">{{ ai_model.sha256 }}</span> — verified before the model is loaded; a tampered file is refused. The hash is unkeyed: anyone who can write the artifact file can recompute it, and the artifact contains a pickle, so write access to the data directory is effectively code execution. Protect it accordingly.</p>
+<p class="panelnote">Age {{ ai_health.age_days }} day(s){% if ai_health.stale %} — <b>stale</b> (over {{ ai_health.stale_after_days }} days; consider retraining){% endif %}. Drift: {{ ai_health.drift_label }}{% if ai_health.drift is not none %} ({{ ai_health.drift }}){% endif %}. {{ ai_health.drift_note }}{% if ai_model.validation %} Dataset validation: {{ ai_model.validation.events }} events, span {{ ai_model.validation.span_days }} day(s), synthetic {{ ai_model.validation.synthetic_events }}, incident-tied in dataset {{ ai_model.validation.incident_tied_events }}.{% endif %}</p>
 {% elif not sklearn_available %}<p class="warn">scikit-learn is not installed in this environment, so the AI model cannot train here. The statistical detector below still works. Install requirements.txt to enable the AI model.</p>
 {% else %}<p class="empty">AI model not trained yet. Train it on a clean live baseline window first — until then no AI flags are produced, and the dashboard says so.</p>{% endif %}
 <form method="post" action="{{ url_for('training_ai') }}">
@@ -32,7 +34,7 @@ I understand training during an attack poisons the baseline, because attack traf
 </form>
 
 <h2>Statistical baseline</h2>
-<p class="muted">A plain statistical detector, not a trained ML model: it learns how common each user, source IP, event type and hour are in stored events, then flags rare combinations for review. Its rule starts in monitor mode (shadow hits only) until an Admin promotes it on the Rules page.</p>
+<p class="muted">A plain statistical detector, not a trained ML model: it learns how common each user, source IP, event type and hour are in stored events, then flags rare combinations for review. Its rule is currently <b>{{ stat_rule_state }}</b> and starts in Monitor (shadow hits only) until an Admin promotes it on the Rules page.</p>
 {% if stat_error %}<p class="warn">Statistical model artifact refused: {{ stat_error }}. It is not being used. Retrain to replace it.</p>
 {% elif stat_model %}
 <div class="minigrid">
@@ -41,7 +43,8 @@ I understand training during an attack poisons the baseline, because attack traf
 <div class="ministat"><b>{{ stat_model.trained_at }}</b><small>trained at (UTC)</small></div>
 <div class="ministat"><b>{{ stat_model.threshold }}</b><small>flag threshold</small></div>
 </div>
-<p class="panelnote">Features: {{ stat_model.features|join(', ') }} · window {{ stat_model.window_start or '—' }} to {{ stat_model.window_end or '—' }} ({{ stat_model.training_window }}). Artifact hash is verified on every load; a tampered file is refused.</p>
+<p class="panelnote">Origin {{ stat_model.origin }} · threshold basis: {{ stat_model.threshold_basis or 'baseline rarity threshold' }}. Features: {{ stat_model.features|join(', ') }} · training period {{ stat_model.window_start or '—' }} to {{ stat_model.window_end or '—' }} ({{ stat_model.training_window }}). Artifact SHA-256 <span class="mono-cell">{{ stat_model.sha256 }}</span> — verified on every load; a tampered file is refused.</p>
+<p class="panelnote">Age {{ stat_health.age_days }} day(s){% if stat_health.stale %} — <b>stale</b>{% endif %}. Drift: {{ stat_health.drift_label }}{% if stat_health.drift is not none %} ({{ stat_health.drift }}){% endif %}. {{ stat_health.drift_note }}</p>
 {% else %}<p class="empty">Statistical baseline not trained yet.</p>{% endif %}
 <form method="post" action="{{ url_for('training_statistical') }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -57,14 +60,37 @@ I understand training during an attack poisons the baseline, because attack traf
 <button type="submit">Train statistical baseline</button>
 </form>
 
+<h2>Lab model candidates — isolated, never auto-promoted</h2>
+<p class="muted">Lab training writes only isolated lab artifacts (origin lab). It cannot overwrite the production models above, whatever the lab dataset contains. Promotion replaces the production artifact only after validation proves the production gates: live-only dataset (zero synthetic, zero incident-tied events), at least {{ min_events }} events spanning at least {{ min_span_days }} day(s), matching features, verified hash. A lab model trained on synthetic or incident data will be refused — train in production instead. Promotion does not change the rule state.</p>
+{% if lab_ai_error %}<p class="warn">Lab AI artifact refused: {{ lab_ai_error }}.</p>
+{% elif lab_ai_model %}<p>Lab AI model <span class="mono-cell">{{ lab_ai_model.version }}</span> · {{ lab_ai_model.training_events }} events · trained {{ lab_ai_model.trained_at }} UTC · contamination {{ lab_ai_model.contamination }} · SHA-256 <span class="mono-cell">{{ lab_ai_model.sha256 }}</span>{% if lab_ai_model.validation %} · validation: synthetic {{ lab_ai_model.validation.synthetic_events }}, incident-tied {{ lab_ai_model.validation.incident_tied_events }}, span {{ lab_ai_model.validation.span_days }} day(s){% endif %}.</p>
+<form method="post" action="{{ url_for('training_promote_lab_ai') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label><input type="checkbox" name="confirm_promotion" value="yes" required>
+I understand this validated lab model will replace the production AI model and score live events (rule state unchanged).</label>
+<button type="submit">Promote lab AI model to production</button>
+</form>
+{% else %}<p class="empty">No lab AI model. Lab training (Lab mode) creates one in isolation.</p>{% endif %}
+{% if lab_stat_error %}<p class="warn">Lab statistical artifact refused: {{ lab_stat_error }}.</p>
+{% elif lab_stat_model %}<p>Lab statistical baseline <span class="mono-cell">{{ lab_stat_model.version }}</span> · {{ lab_stat_model.training_events }} events · trained {{ lab_stat_model.trained_at }} UTC · SHA-256 <span class="mono-cell">{{ lab_stat_model.sha256 }}</span>{% if lab_stat_model.validation %} · validation: synthetic {{ lab_stat_model.validation.synthetic_events }}, incident-tied {{ lab_stat_model.validation.incident_tied_events }}, span {{ lab_stat_model.validation.span_days }} day(s){% endif %}.</p>
+<form method="post" action="{{ url_for('training_promote_lab_statistical') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label><input type="checkbox" name="confirm_promotion" value="yes" required>
+I understand this validated lab baseline will replace the production statistical baseline (rule state unchanged).</label>
+<button type="submit">Promote lab statistical baseline to production</button>
+</form>
+{% else %}<p class="empty">No lab statistical baseline.</p>{% endif %}
+
 <h2>Recent training runs</h2>
 {% if runs %}<div class="tablewrap"><table>
-<thead><tr><th>Trained at (UTC)</th><th>Method</th><th>By</th><th>Window</th><th>Events used</th><th>Excluded</th><th>Threshold</th></tr></thead>
+<thead><tr><th>Trained at (UTC)</th><th>Method</th><th>By</th><th>Window</th><th>Events used</th><th>Excluded</th><th>Threshold</th><th>Model version</th><th>Origin</th><th>Artifact SHA-256</th></tr></thead>
 <tbody>
 {% for r in runs %}<tr><td class="mono-cell">{{ r.trained_at }}</td><td>{{ r.method }}</td>
 <td>{{ r.actor }}</td><td>{{ r.window_days }} day(s){% if r.target_id %} · target {{ r.target_id }}{% endif %}</td>
 <td>{{ r.events_used }} of {{ r.events_considered }}</td><td>{{ r.events_excluded }}</td>
-<td class="mono-cell">{{ r.threshold }}</td></tr>{% endfor %}
+<td class="mono-cell">{{ r.threshold }}</td><td class="mono-cell">{{ r.model_version }}</td>
+<td>{{ r.origin if r.origin is defined and r.origin else 'production' }}</td>
+<td class="mono-cell">{{ r.artifact_sha256[:12] if r.artifact_sha256 else '—' }}…</td></tr>{% endfor %}
 </tbody></table></div>
 {% else %}<p class="empty">No production training runs yet.</p>{% endif %}
 </section>

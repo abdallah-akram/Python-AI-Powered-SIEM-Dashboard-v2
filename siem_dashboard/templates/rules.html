@@ -1,47 +1,62 @@
 {% extends 'base.html' %}{% block content %}
 <section class="card reveal reveal-4">
-<div class="panelhead"><h1>Detection rules</h1>
+<div class="panelhead"><h1>Detection Rules</h1>
 <span class="tag">Admin only</span></div>
-<p class="muted"><b>Enforce</b> rules create incidents for an analyst. <b>Monitor</b> (shadow) rules only record what they would have raised — no incident, no notification — so a new rule can prove itself before it alerts. New rules start in monitor mode for {{ monitor_days }} day(s); after that an Admin may promote them here. Nothing promotes itself, and nothing is blocked automatically in either mode.</p>
+<p class="muted">Every rule has three states. <b>Enabled</b> rules create incidents for an analyst. <b>Monitor</b> (shadow) rules only record what they would have raised — no incident, no notification — so a new rule can prove itself before it alerts. <b>Disabled</b> rules do not fire at all. New rules start in Monitor for {{ monitor_days }} day(s); enabling one before that period ends is refused. State changes need step-up confirmation and are written to the audit log. Nothing changes state by itself, and nothing is blocked automatically in any state.</p>
+<p class="muted"><b>Insufficient Telemetry</b> means the event types, service tag or fields a rule needs have never been received (global view, self-test excluded), so the rule is blind even when Enabled. It is a statement about missing logs, not about attacks.</p>
 <div class="tablewrap"><table>
-<thead><tr><th>Rule</th><th>Mode</th><th>Since (UTC)</th><th>Shadow hits</th><th>Last hit</th><th>Promotion</th><th></th></tr></thead>
+<thead><tr><th>Rule</th><th>State</th><th>Telemetry</th><th>Severity / type</th><th>Needs</th><th>Threshold · window</th><th>Last fired</th><th>Change state</th></tr></thead>
 <tbody>
 {% for r in rules %}<tr>
-<td>{{ r.title }}<br><small class="mono-cell">{{ r.rule_id }}</small></td>
-<td>{% if r.mode == 'monitor' %}<span class="tag warn">monitor</span>{% else %}<span class="tag">enforce</span>{% endif %}</td>
-<td class="mono-cell">{{ r.since or 'before rule modes existed' }}</td>
-<td>{{ r.hit_total }}</td>
-<td class="mono-cell">{{ r.last_hit or '—' }}</td>
-<td>{% if r.mode == 'monitor' %}eligible {{ r.eligible_at or '—' }}{% elif r.promoted_by %}by {{ r.promoted_by }} · {{ r.promoted_at }}{% else %}—{% endif %}</td>
-<td>{% if r.mode == 'monitor' %}
-<form method="post" action="{{ url_for('rule_promote', rule_id=r.rule_id) }}" class="inline">
-<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-<button type="submit" class="small">Promote to enforce</button></form>
+<td><b>{{ r.title }}</b><br><small class="mono-cell">{{ r.rule_id }}</small>
+<br><small>{{ r.description }}</small>
+<details><summary>Details</summary>
+<small><b>Conditions:</b> {{ r.conditions }}<br>
+<b>Correlation:</b> {{ r.correlation }}<br>
+<b>Cooldown:</b> {{ r.cooldown }}<br>
+<b>False positives:</b> {{ r.fp_considerations }}</small></details></td>
+<td>{% if r.mode == 'monitor' %}<span class="tag warn">Monitor</span>{% elif r.mode == 'disabled' %}<span class="tag state-lost">Disabled</span>{% else %}<span class="tag state-connected">Enabled</span>{% endif %}
+<br><small>since {{ r.since or 'before rule modes existed' }}{% if r.mode == 'monitor' and r.eligible_at %}<br>eligible {{ r.eligible_at }}{% endif %}{% if r.state_changed_by %}<br>changed by {{ r.state_changed_by }} · {{ r.state_changed_at }}{% elif r.promoted_by %}<br>promoted by {{ r.promoted_by }} · {{ r.promoted_at }}{% endif %}</small></td>
+<td>{% if r.telemetry_state == 'insufficient' %}<span class="tag warn">Insufficient Telemetry</span><br><small>missing {{ r.telemetry_missing|join('; ') }}</small>{% else %}<span class="tag state-connected">telemetry received</span>{% endif %}</td>
+<td><span class="tag sev-{{ r.severity }}">{{ r.severity }}</span>
+{% if r.category %}<br><small>{{ r.category|category_label }} ({{ r.category }})</small>{% endif %}
+{% if r.mitre %}<br><small>MITRE {{ r.mitre }}</small>{% endif %}</td>
+<td><small>{% if r.telemetry_types %}{{ r.telemetry_types|join(', ') }}{% else %}any event{% endif %}{% if r.service %}<br>service: {{ r.service }}{% endif %}{% if r.required_fields %}<br>fields: {{ r.required_fields|join(', ') }}{% endif %}</small></td>
+<td><small>{{ r.thresholds }}<br>{{ r.window }}</small></td>
+<td class="mono-cell">{{ r.last_fired or 'never' }}<br><small>{{ r.hit_total }} shadow hit(s) in {{ r.hit_stories }} stor{{ 'y' if r.hit_stories == 1 else 'ies' }}</small></td>
+<td>{% if r.locked %}<small>Locked: aggregates enabled detections; tune its threshold instead.</small>
 {% else %}
-<form method="post" action="{{ url_for('rule_demote', rule_id=r.rule_id) }}" class="inline">
+<form method="post" action="{{ url_for('rule_state', rule_id=r.rule_id) }}" class="inline">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-<button type="submit" class="ghost small">Move to monitor</button></form>
+<label>State <select name="state">
+{% for state in ['Enabled','Monitor','Disabled'] %}<option {% if r.state_label == state %}selected{% endif %}>{{ state }}</option>{% endfor %}
+</select></label>
+<button type="submit" class="ghost small">Apply</button></form>
 {% endif %}</td>
 </tr>{% endfor %}
 </tbody></table></div>
 
 {% if quality %}
 <h2>Rule quality</h2>
-<p class="panelnote">Global statistics (Admin only; self-test data excluded). <b>TP</b> = analyst disposition CONTAINED, <b>FP</b> = FALSE_POSITIVE; open/investigating incidents are undecided and excluded from the FP rate. Suggestions are advice only — nothing auto-tunes, promotes or demotes. / إحصائيات عامة للمسؤول فقط؛ الاقتراحات نصيحة فقط.</p>
+<p class="panelnote">Global statistics (Admin only; self-test data excluded). <b>Fires</b> counts deduped stories on both sides (incidents + shadow-hit stories); raw shadow repeats are shown separately. <b>TP</b> = Confirmed Security Incident, <b>FP</b> = False Positive, <b>Benign</b> = Benign True Positive (counted separately, neither TP nor FP). The FP rate needs at least 5 decided TP/FP incidents before it is shown. Suggestions are advice only — nothing auto-tunes or changes state.</p>
 <div class="tablewrap"><table>
-<thead><tr><th>Rule</th><th>Mode</th><th>Fires</th><th>Incidents</th><th>Shadow hits</th><th>Last fired</th><th>TP</th><th>FP</th><th>FP rate</th><th>Undecided</th><th>Suggestion</th></tr></thead>
+<thead><tr><th>Rule</th><th>State</th><th>Fires (stories)</th><th>Incidents</th><th>Shadow stories / raw hits</th><th>Last fired</th><th>TP</th><th>FP</th><th>Benign</th><th>FP rate</th><th>Undecided</th><th>Suggestion</th></tr></thead>
 <tbody>
 {% for q in quality %}<tr>
 <td>{{ q.title }}<br><small class="mono-cell">{{ q.rule_id }}</small></td>
-<td>{{ q.mode }}</td><td>{{ q.fires }}</td><td>{{ q.incidents }}</td><td>{{ q.shadow_hits }}</td>
-<td class="mono-cell">{{ q.last_fired or 'never' }}</td><td>{{ q.true_positives }}</td><td>{{ q.false_positives }}</td>
-<td>{% if q.fp_rate is none %}not enough data{% else %}{{ q.fp_rate }}%{% endif %}</td><td>{{ q.undecided }}</td>
+<td>{{ q.state_label }}{% if q.telemetry_state == 'insufficient' %}<br><span class="tag warn">Insufficient Telemetry</span>{% endif %}</td>
+<td>{{ q.fires }}</td><td>{{ q.incidents }}</td>
+<td>{{ q.shadow_stories }} / {{ q.shadow_hits }}</td>
+<td class="mono-cell">{{ q.last_fired or 'never' }}</td>
+<td>{{ q.true_positives }}</td><td>{{ q.false_positives }}</td><td>{{ q.benign_true_positives }}</td>
+<td>{% if q.fp_rate is none %}{{ q.fp_rate_note }}{% else %}{{ q.fp_rate }}%{% endif %}</td>
+<td>{{ q.undecided }}</td>
 <td>{{ q.suggestion }}</td></tr>{% endfor %}
 </tbody></table></div>
 {% endif %}
 
 <h2>Recent shadow hits</h2>
-<p class="panelnote">What monitor-mode rules would have raised. Review these before promoting a rule; they never created incidents.</p>
+<p class="panelnote">What Monitor rules would have raised. Review these before enabling a rule; they never created incidents.</p>
 {% if hits %}<div class="tablewrap"><table>
 <thead><tr><th>Last seen (UTC)</th><th>Rule</th><th>Entity</th><th>Hits</th><th>What would have been raised</th></tr></thead>
 <tbody>
@@ -49,6 +64,6 @@
 <td class="mono-cell">{{ h.rule_id }}</td><td>{{ h.entity or '—' }}</td>
 <td>{{ h.hit_count }}</td><td>{{ h.explanation }}</td></tr>{% endfor %}
 </tbody></table></div>
-{% else %}<p class="empty">No shadow hits recorded yet. Monitor-mode rules have not matched anything.</p>{% endif %}
+{% else %}<p class="empty">No shadow hits recorded yet. Monitor rules have not matched anything.</p>{% endif %}
 </section>
 {% endblock %}

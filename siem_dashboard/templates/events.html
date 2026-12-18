@@ -19,7 +19,7 @@
 <label>Until <input name="until" value="{{ filters.until }}" placeholder="2026-12-16T23:59:59"></label>
 <button type="submit">Filter</button>
 </form>
-<p class="muted">Search accepts plain text, or field filters: <span class="mono-cell">user: ip: type: service: target: category: after:-24h before:-7d</span> (quote values with spaces, <span class="mono-cell">user:~ali</span> matches a substring). Unknown fields are an error and nothing runs. / البحث يقبل نصاً عادياً أو حقولاً مثل user:alice after:-24h؛ الحقل غير المعروف خطأ ولا يُنفَّذ شيء.</p>
+<p class="muted">Search accepts plain text, or field filters: <span class="mono-cell">user: ip: type: service: target: category: after:-24h before:-7d</span> (quote values with spaces, <span class="mono-cell">user:~ali</span> matches a substring). Unknown fields are an error and nothing runs.</p>
 {% if rows %}<div class="tablewrap"><table>
 <thead><tr><th>Received</th><th>Event time</th><th>Type</th><th>Service</th><th>Path / pattern</th><th>User</th><th>Source IP</th><th>Target</th><th>Synthetic</th></tr></thead>
 <tbody>
@@ -33,8 +33,8 @@
 <td>{% if e.synthetic %}<span class="tag warn">synthetic</span>{% else %}no{% endif %}</td></tr>{% endfor %}
 </tbody></table></div>
 <p class="pager">Page {{ page }} — {{ total }} event(s) total.
-{% if page > 1 %}<a href="{{ url_for('events', page=page-1, **filters) }}">prev</a>{% endif %}
-{% if page * per_page < total %}<a href="{{ url_for('events', page=page+1, **filters) }}">next</a>{% endif %}</p>
+{% if page > 1 %}<a href="{{ url_for('events', page=page-1, cursor=prev_cursor, trail=prev_trail, **filters) }}">prev</a>{% endif %}
+{% if has_next %}<a href="{{ url_for('events', page=page+1, cursor=next_cursor, trail=(trail ~ ',' ~ cursor if trail and cursor else cursor), **filters) }}">next</a>{% endif %}</p>
 {% elif query_error %}<p class="empty">Fix the search above and try again; no results were produced from the invalid query.</p>
 {% elif no_targets_assigned %}<p class="empty">No targets are assigned to you yet, so no events can be shown. Ask an Admin to assign a target to your account.</p>{% else %}<p class="empty">No events match this filter. That means nothing arrived, not that everything is normal.</p>{% endif %}
 {% set saved_kind = 'events' %}{% include '_saved_searches.html' %}

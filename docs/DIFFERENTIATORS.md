@@ -4,8 +4,7 @@ Cost-abuse detection, pipeline self-test, rule-quality statistics,
 tamper-evident audit log, web honeytokens and a scoped weekly
 digest. Each item is independently toggleable by environment
 variable. Nothing here blocks or contains anything automatically,
-and no item contacts an external service by itself. Arabic:
-`docs/DIFFERENTIATORS_AR.md`.
+and no item contacts an external service by itself.
 
 ## 10a Cost-abuse detection (Denial of Wallet)
 
@@ -142,14 +141,14 @@ optional schedule (`SIEM_DIGEST_SCHEDULE_ENABLED=1`,
 `SIEM_DIGEST_WEEKDAY` 0=Monday, `SIEM_DIGEST_HOUR`; **off by
 default**). Per user, **only their targets**: incidents by
 severity (7 days), MTTA/MTTR, SLA breaches, top risky entities,
-silent sources, backup/model health — Arabic + English.
+silent sources, backup/model health — in English.
 Notification text never carries usernames/IPs/entity keys (the
 authenticated PDF includes entity keys). Delivery goes to the
 user's **own** enabled channels (owner recorded at channel
 creation, backfilled from creator), deduped per user + ISO week
 so scheduler + manual runs cannot double-send. The PDF replaces
-Arabic with `?` (stdlib ASCII font); the notification text
-carries Arabic exactly. Toggle: `SIEM_DIGEST_ENABLED=0`.
+non-ASCII text with `?` (stdlib ASCII font); the notification text
+is English. Toggle: `SIEM_DIGEST_ENABLED=0`.
 
 ## 10g Chat ack button — skipped by design
 

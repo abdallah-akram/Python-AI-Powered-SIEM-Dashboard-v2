@@ -73,6 +73,45 @@ def _renew_lease(conn, owner: str, now: datetime) -> None:
     conn.commit()
 
 
+def acquire_named_lease(conn, name: str, owner: str,
+                        seconds: int = 120,
+                        now: Optional[datetime] = None) -> bool:
+    """Same lease pattern as the ops scheduler, for another named
+    background job (e.g. the detection-queue drain in app.py):
+    exactly one holder across workers; a live lease held by
+    someone else returns False. Caller commits via this helper."""
+    now = now or datetime.now(timezone.utc)
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        row = conn.execute(
+            'SELECT owner, expires_at FROM worker_leases '
+            'WHERE name=?', (name,)).fetchone()
+        expires = ops._parse_iso(row[1]) if row else None
+        if row and row[0] != owner and expires and expires > now:
+            conn.rollback()
+            return False
+        conn.execute(
+            'INSERT INTO worker_leases(name,owner,expires_at,'
+            'heartbeat_at) VALUES(?,?,?,?) ON CONFLICT(name) DO '
+            'UPDATE SET owner=excluded.owner,'
+            'expires_at=excluded.expires_at,'
+            'heartbeat_at=excluded.heartbeat_at',
+            (name, owner,
+             _iso(now + timedelta(seconds=seconds)), _iso(now)))
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def release_named_lease(conn, name: str, owner: str) -> None:
+    conn.execute(
+        'DELETE FROM worker_leases WHERE name=? AND owner=?',
+        (name, owner))
+    conn.commit()
+
+
 def _release_lease(conn, owner: str) -> None:
     conn.execute('DELETE FROM worker_leases WHERE name=? AND owner=?',
                  (LEASE_NAME, owner))
@@ -121,29 +160,22 @@ def check_disk_and_verify(conn, cfg: dict,
         severity = 'critical' if level == 'critical' else 'medium'
         day = now.date().isoformat()
         text = (
-            f'EN: Disk usage on the data directory is {pct}% '
+            f'Disk usage on the data directory is {pct}% '
             f'({level} threshold '
             f"{cfg['disk_crit_pct'] if level == 'critical' else cfg['disk_warn_pct']}%). "
             'Free space or grow the volume; a full disk stops '
-            'ingest and backups.\n'
-            f'AR: استخدام القرص في مجلد البيانات {pct}% '
-            f'(حد {level}). حرّر مساحة أو كبّر الحجم؛ القرص '
-            'الممتلئ يوقف الاستقبال والنسخ الاحتياطي.')
+            'ingest and backups.')
         alerted += _alert(
             conn, 'disk_usage', f'Disk usage {level}: {pct}%',
             text, f'disk_usage:{level}:{day}', severity)
     if status['backup']['verify_overdue']:
         iso = now.isocalendar()
         text = (
-            'EN: No backup restore has been verified in the last '
+            'No backup restore has been verified in the last '
             f"{cfg['verify_max_age_days']} days. Run the restore "
             'drill: python -m siem_dashboard.cli verify-backup '
             '<backup file>. An unverified backup is a hope, not '
-            'a backup.\n'
-            'AR: لم يتم التحقق من استعادة أي نسخة احتياطية خلال '
-            f"{cfg['verify_max_age_days']} يوم. شغّل تمرين "
-            'الاستعادة: python -m siem_dashboard.cli '
-            'verify-backup <backup file>.')
+            'a backup.')
         alerted += _alert(
             conn, 'backup_verify_overdue',
             'Backup restore not verified recently', text,
@@ -185,11 +217,9 @@ def run_jobs(db_path: str, cfg: dict,
                     _alert(
                         conn, 'backup_offbox_failed',
                         'Off-box backup upload failed',
-                        'EN: The local backup succeeded but the '
+                        'The local backup succeeded but the '
                         'off-box upload failed: '
-                        f"{backup['offbox_error']}\n"
-                        'AR: نجحت النسخة المحلية لكن فشل الرفع '
-                        'الخارجي؛ تحقق من إعدادات التخزين.',
+                        f"{backup['offbox_error']}",
                         f"backup_offbox_failed:{local_day}")
                     dbmod.audit(conn, 'system',
                                 'backup_offbox_failed',
@@ -206,13 +236,10 @@ def run_jobs(db_path: str, cfg: dict,
                 day = now.date().isoformat()
                 _alert(
                     conn, 'backup_failed', 'Scheduled backup failed',
-                    'EN: The scheduled backup failed: '
+                    'The scheduled backup failed: '
                     f"{result['errors']['backup']}. The previous "
                     'backups are untouched. Check disk space and '
-                    'the backup directory.\n'
-                    'AR: فشلت النسخة الاحتياطية المجدولة؛ النسخ '
-                    'السابقة كما هي. تحقق من مساحة القرص ومجلد '
-                    'النسخ.',
+                    'the backup directory.',
                     f'backup_failed:{day}', 'critical')
                 dbmod.audit(conn, 'system', 'scheduled_backup_failed',
                             result['errors']['backup'])

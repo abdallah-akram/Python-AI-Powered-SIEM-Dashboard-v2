@@ -3,7 +3,9 @@
 <div class="panelhead"><h1>Lab</h1>
 <span class="tag warn">lab mode only</span></div>
 <p class="warn">Historical numbers (recall 72.90%, ROC-AUC 0.9331) come from synthetic samples. They say nothing about live performance. Lab data and live data stay separate.</p>
-<h2>Statistical baseline</h2>
+<p class="warn">Lab isolation: lab training and evaluation use isolated lab artifacts only (origin lab, separate files). Lab training can <b>never</b> overwrite the production model, even though lab training uses all stored events including synthetic and incident-tied ones with a lower minimum. Moving a lab model to production is an explicit, validated promotion on the AI Anomaly Detection page, and it refuses datasets that do not prove the production gates.</p>
+<p class="panelnote">Production models (read-only here): AI {% if prod_ai_error %}artifact refused{% elif prod_ai_model %}<span class="mono-cell">{{ prod_ai_model.version }}</span> · SHA-256 <span class="mono-cell">{{ prod_ai_model.sha256[:12] }}…</span>{% else %}not trained{% endif %} · statistical {% if prod_stat_error %}artifact refused{% elif prod_stat_model %}<span class="mono-cell">{{ prod_stat_model.version }}</span> · SHA-256 <span class="mono-cell">{{ prod_stat_model.sha256[:12] }}…</span>{% else %}not trained{% endif %}.</p>
+<h2>Lab statistical baseline</h2>
 <p class="muted">A plain statistical detector, not a trained ML model: it learns how common each user, source IP, event type and hour are in stored events, then flags rare combinations for review. It blocks nothing.</p>
 {% if model_error %}<p class="warn">Model artifact refused: {{ model_error }}. Retrain to replace it.</p>
 {% elif model %}
@@ -13,13 +15,13 @@
 <div class="ministat"><b>{{ model.trained_at }}</b><small>trained at (UTC)</small></div>
 <div class="ministat"><b>{{ model.threshold }}</b><small>flag threshold</small></div>
 </div>
-<p class="panelnote">Features: {{ model.features|join(', ') }} · window {{ model.window_start or '—' }} to {{ model.window_end or '—' }} ({{ model.training_window }}). Artifact hash is verified on every load; a tampered file is refused.</p>
-{% else %}<p class="empty">No baseline yet. Retrain to build one from stored events.</p>{% endif %}
+<p class="panelnote">Origin {{ model.origin }} · Features: {{ model.features|join(', ') }} · window {{ model.window_start or '—' }} to {{ model.window_end or '—' }} ({{ model.training_window }}). Artifact SHA-256 <span class="mono-cell">{{ model.sha256 }}</span>, verified on every load; a tampered file is refused.</p>
+{% else %}<p class="empty">No lab baseline yet. Retrain to build one from stored events, in isolation from production.</p>{% endif %}
 <form method="post" action="{{ url_for('lab_page_action', action='retrain') }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <label><input type="checkbox" name="confirm_poison_warning" value="yes" required>
 I understand retraining during an attack poisons the baseline, because attack traffic becomes "normal".</label>
-<button type="submit">Retrain baseline</button>
+<button type="submit">Retrain lab baseline</button>
 </form>
 <form method="post" action="{{ url_for('lab_page_action', action='evaluate') }}" class="inline">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -38,7 +40,7 @@ I understand retraining during an attack poisons the baseline, because attack tr
 {% else %}<p class="empty">Nothing flagged in the last evaluation.</p>{% endif %}
 {% endif %}
 
-<h2>AI anomaly model — Isolation Forest</h2>
+<h2>Lab AI anomaly model — Isolation Forest</h2>
 <p class="muted">A real machine-learning model (scikit-learn Isolation Forest) learns what normal activity looks like from stored events, then flags unusual combinations for review. It uses no label column, and it blocks nothing.</p>
 {% if ai_error %}<p class="warn">AI model artifact refused: {{ ai_error }}. Retrain to replace it.</p>
 {% elif ai_model %}
@@ -48,14 +50,14 @@ I understand retraining during an attack poisons the baseline, because attack tr
 <div class="ministat"><b>{{ ai_model.trained_at }}</b><small>trained at (UTC)</small></div>
 <div class="ministat"><b>{{ ai_model.threshold }}</b><small>anomaly score threshold</small></div>
 </div>
-<p class="panelnote">Features: {{ ai_model.features|join(', ') }} · window {{ ai_model.window_start or '—' }} to {{ ai_model.window_end or '—' }}. Artifact hash is verified before the model is loaded; a tampered file is refused.</p>
+<p class="panelnote">Origin {{ ai_model.origin }} · contamination {{ ai_model.contamination }} · threshold basis: {{ ai_model.threshold_basis }}. Features: {{ ai_model.features|join(', ') }} · window {{ ai_model.window_start or '—' }} to {{ ai_model.window_end or '—' }}. Artifact SHA-256 <span class="mono-cell">{{ ai_model.sha256 }}</span>, verified before the model is loaded; a tampered file is refused.</p>
 {% elif not sklearn_available %}<p class="warn">scikit-learn is not installed in this environment, so the AI model cannot train here. The statistical detector above still works. Install requirements.txt to enable the AI model.</p>
-{% else %}<p class="empty">AI model not trained yet. Retrain it on a clean baseline window first.</p>{% endif %}
+{% else %}<p class="empty">Lab AI model not trained yet. Train it here in isolation; production stays untouched.</p>{% endif %}
 <form method="post" action="{{ url_for('lab_page_action', action='retrain_ai') }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <label><input type="checkbox" name="confirm_poison_warning" value="yes" required>
 I understand training the AI during an attack poisons the baseline, because attack traffic becomes "normal".</label>
-<button type="submit">Train AI model</button>
+<button type="submit">Train lab AI model</button>
 </form>
 <form method="post" action="{{ url_for('lab_page_action', action='evaluate_ai') }}" class="inline">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

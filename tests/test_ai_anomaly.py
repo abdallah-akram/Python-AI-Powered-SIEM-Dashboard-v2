@@ -55,7 +55,12 @@ class AiAnomalyUnitTest(unittest.TestCase):
         artifact = ai_anomaly.train(benign_events())
         ai_anomaly.save_model(artifact, self.path)
         status = ai_anomaly.model_status(self.path)
-        self.assertEqual(status['version'], ai_anomaly.MODEL_VERSION)
+        self.assertTrue(status['version'].startswith(
+            ai_anomaly.MODEL_VERSION + '+'))
+        self.assertEqual(status['format_version'],
+                         ai_anomaly.MODEL_VERSION)
+        self.assertEqual(status['contamination'], 0.02)
+        self.assertTrue(status['sha256'])
         self.assertEqual(status['training_events'], 240)
         model = ai_anomaly.load_model(self.path)
         flagged = ai_anomaly.evaluate(
@@ -68,7 +73,7 @@ class AiAnomalyUnitTest(unittest.TestCase):
         self.assertEqual(hit['method'], 'ai_anomaly')
         self.assertGreater(hit['score'], hit['threshold'])
         self.assertTrue(hit['reasons'])
-        self.assertTrue(hit['reasons_ar'])
+        self.assertNotIn('reasons_ar', hit)
 
     def test_no_label_leakage_features(self):
         for banned in ('synthetic', 'label', 'severity', 'risk_score',
@@ -114,6 +119,11 @@ class AiAnomalyUnitTest(unittest.TestCase):
                 "event_type,synthetic) VALUES(?,?,?,?,?,?,1)",
                 (100 + i, f'e{i}', 1, '2026-12-16T03:00:00+00:00',
                  '2026-12-16T03:00:00+00:00', 'data_export'))
+        # ai_anomaly defaults to Monitor (v4 Phase 4); this
+        # dedup test simulates a promoted rule.
+        conn.execute(
+            "INSERT INTO rule_modes(rule_id,mode,since) "
+            "VALUES('ai_anomaly','enforce','2026-01-01')")
         conn.commit()
         flagged = [{
             'event_pk': 100 + i, 'target_id': 1, 'username': 'ghost',
@@ -191,17 +201,26 @@ class AiAnomalyAppTest(DashboardTest):
         data = resp.get_json()
         self.assertEqual(data['method'], 'ai_anomaly')
         self.assertGreaterEqual(data['flagged_total'], 1)
-        self.assertGreaterEqual(data['incidents_created_or_updated'], 1)
+        # Monitor by default: lab evaluation records shadow
+        # hits, not incidents, until the rule is promoted.
+        self.assertEqual(data['incidents_created_or_updated'], 0)
+        self.assertEqual(data['rule_state'], 'Monitor')
         conn = sqlite3.connect(self.db)
         row = conn.execute(
             "SELECT id,method FROM incidents WHERE method='ai_anomaly'"
         ).fetchone()
+        hits = conn.execute(
+            "SELECT COUNT(*) FROM rule_hits "
+            "WHERE rule_id='ai_anomaly'").fetchone()[0]
         conn.close()
-        self.assertIsNotNone(row)
-        detail = self.client.get(f'/incidents/{row[0]}')
-        self.assertIn(b'AI anomaly', detail.data)
+        self.assertIsNone(row)
+        self.assertGreaterEqual(hits, 1)
+        # Lab isolation: production artifact never written, so
+        # the overview honestly shows no production AI model.
+        self.assertFalse(os.path.exists(
+            self.app.config['AI_MODEL_PATH']))
         page = self.client.get('/')
-        self.assertIn(b'Isolation Forest trained', page.data)
+        self.assertIn(b'AI model not trained', page.data)
         lab = self.client.get('/lab')
         self.assertIn(b'Isolation Forest', lab.data)
         self.assertIn(b'Last AI evaluation', lab.data)

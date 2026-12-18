@@ -82,7 +82,7 @@ def validate_output(payload, incident):
     return (not problems), problems
 
 
-def explain(incident, evidence_lines=(), lang='en', candidate=None):
+def explain(incident, evidence_lines=(), candidate=None):
     """Validated explanation; falls back to the deterministic offline one.
 
     ``candidate`` is what a future LLM would return. It is only used if
@@ -96,11 +96,12 @@ def explain(incident, evidence_lines=(), lang='en', candidate=None):
             out = dict(candidate)
             out['severity'] = apply_severity_floor(
                 candidate.get('severity'), incident)
-            out.setdefault('reasons',
-                           json.loads(incident['reasons']))
+            from .detection import present_reasons
+            out.setdefault('reasons', present_reasons(
+                json.loads(incident['reasons'])))
             out['source'] = 'validated-candidate'
             return out
-    out = explain_incident(incident, lang)
+    out = explain_incident(incident)
     out['severity'] = apply_severity_floor(incident['severity'], incident)
     out['source'] = 'deterministic-offline'
     return out

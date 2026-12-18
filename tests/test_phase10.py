@@ -460,14 +460,20 @@ class Phase10Test(unittest.TestCase):
         self.assertEqual(brute['incidents'], 4)
         self.assertEqual(brute['true_positives'], 2)
         self.assertEqual(brute['false_positives'], 1)
-        self.assertEqual(brute['fp_rate'], 33.3)
+        # Phase 3: 2 TP + 1 FP is below the 5-decided minimum,
+        # so no FP rate is shown from such a small sample.
+        self.assertIsNone(brute['fp_rate'])
+        self.assertIn('not enough decided incidents (3/5)',
+                      brute['fp_rate_note'])
+        self.assertEqual(brute['fires'], brute['incidents'])
         self.assertEqual(brute['undecided'], 1)
         self.assertEqual(quality['cost_spike']['shadow_hits'], 7)
         self.assertEqual(quality['cost_spike']['mode'], 'monitor')
         admin = self.login('admin')
         page = admin.get('/rules').get_data(as_text=True)
         self.assertIn('Rule quality', page)
-        self.assertIn('33.3%', page)
+        self.assertNotIn('33.3%', page)
+        self.assertIn('not enough decided incidents (3/5)', page)
         analyst = self.login('analyst')
         self.assertEqual(analyst.get('/rules').status_code, 403)
 
@@ -683,7 +689,8 @@ class Phase10Test(unittest.TestCase):
         payload = json.loads(outbox['payload_json'])
         self.assertEqual(payload['event_kind'], 'weekly_digest')
         self.assertNotIn('alice', payload['text'])
-        self.assertIn('AR:', payload['text'])
+        self.assertIn('Weekly security digest', payload['text'])
+        self.assertNotIn('AR:', payload['text'])
         # Second send same week: recorded, not double-sent.
         again = phase10.send_digest(c, analyst_row, 'analyst')
         c.commit()
@@ -790,7 +797,7 @@ class Phase10Test(unittest.TestCase):
                          'cost_estimate', 'honeytoken_key_hash'}
                         <= columns)
         self.assertEqual(c.execute(
-            'PRAGMA user_version').fetchone()[0], 10)
+            'PRAGMA user_version').fetchone()[0], 14)
         self.assertEqual(c.execute(
             'SELECT COUNT(*) FROM events').fetchone()[0], 1)
         self.assertEqual(c.execute(

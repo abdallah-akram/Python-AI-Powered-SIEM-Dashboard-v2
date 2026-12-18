@@ -59,9 +59,13 @@ class Phase8Test(unittest.TestCase):
         self.tmp.cleanup()
 
     def make_app(self, **extra):
+        # MFA requirement defaults to admin since v4 Phase 5;
+        # these fixtures opt out explicitly except where a test
+        # passes SIEM_REQUIRE_MFA itself.
         config = {'DB_PATH': self.db, 'DATA_DIR': self.data_dir,
                   'SECRET_KEY': 't', 'TESTING': True,
-                  'SIEM_ENCRYPTION_KEY': self.key}
+                  'SIEM_ENCRYPTION_KEY': self.key,
+                  'SIEM_REQUIRE_MFA': 'off'}
         config.update(extra)
         return create_app(config)
 
@@ -113,7 +117,8 @@ class Phase8Test(unittest.TestCase):
         """Voluntary enrolment for a signed-in client.
         Returns (secret, recovery_codes)."""
         resp = client.post('/account/mfa/enroll',
-                           data={'csrf_token': self.csrf(client)})
+                           data={'csrf_token': self.csrf(client),
+                                 'password': PW})
         self.assertEqual(resp.status_code, 200)
         secret = SECRET_RE.search(
             resp.get_data(as_text=True)).group(1)
@@ -142,7 +147,8 @@ class Phase8Test(unittest.TestCase):
         client, resp = self.login('admin')
         self.assertEqual(resp.headers['Location'], '/')
         resp = client.post('/account/mfa/enroll',
-                           data={'csrf_token': self.csrf(client)})
+                           data={'csrf_token': self.csrf(client),
+                                 'password': PW})
         html = resp.get_data(as_text=True)
         secret = SECRET_RE.search(html).group(1)
         self.assertIn('otpauth://totp/', html)
@@ -166,7 +172,8 @@ class Phase8Test(unittest.TestCase):
         c.close()
         # Re-enrolling while enabled is refused.
         resp = client.post('/account/mfa/enroll',
-                           data={'csrf_token': self.csrf(client)})
+                           data={'csrf_token': self.csrf(client),
+                                 'password': PW})
         self.assertEqual(resp.status_code, 302)
 
     def test_enrollment_refused_without_encryption_key(self):
@@ -175,7 +182,8 @@ class Phase8Test(unittest.TestCase):
         page = client.get('/account/mfa').get_data(as_text=True)
         self.assertIn('SIEM_ENCRYPTION_KEY is not set', page)
         resp = client.post('/account/mfa/enroll',
-                           data={'csrf_token': self.csrf(client)})
+                           data={'csrf_token': self.csrf(client),
+                                 'password': PW})
         self.assertEqual(resp.status_code, 302)
         c = self.conn()
         self.assertFalse(mfa.is_enabled(c, self.users['admin']))
@@ -318,10 +326,10 @@ class Phase8Test(unittest.TestCase):
                 _client, resp = self.login(name, app=app)
                 self.assertEqual(resp.headers['Location'], location,
                                  f'{mode}/{name}')
-        # A typo mode falls back to off (never lock everyone out).
-        app = self.make_app(SIEM_REQUIRE_MFA='admins')
-        _client, resp = self.login('admin', app=app)
-        self.assertEqual(resp.headers['Location'], '/')
+        # A typo mode is a startup/config error (pre-push audit,
+        # fail closed): it must never silently disable MFA.
+        with self.assertRaises(mfa.MfaError):
+            self.make_app(SIEM_REQUIRE_MFA='admins')
 
     def test_forced_enrollment_completes_login(self):
         app = self.make_app(SIEM_REQUIRE_MFA='admin_analyst')

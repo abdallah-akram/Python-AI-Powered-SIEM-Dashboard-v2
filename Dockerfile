@@ -5,7 +5,7 @@ FROM python:3.12-slim
 # mounted at /data. The VOLUME declaration below alone does not
 # persist anything on most PaaS hosts — without an attached volume
 # every redeploy starts with an empty database (admin, targets,
-# API keys and events lost). See docs/PERSISTENCE_AR.md.
+# API keys and events lost). See docs/OPERATIONS.md.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     SIEM_HOST=0.0.0.0 \

@@ -538,3 +538,239 @@ are reported instead. Format: decision — why — alternative rejected.
     rejected: signed-callback webhook ack (signature proves the
     button was ours, not that the presser is the analyst with a
     fresh second factor).
+48. **English-only application, grouped SOC navigation, visibility
+    as its own signal (v4 Phase 2, supersedes the bilingual parts
+    of earlier decisions).** UI, navigation, notifications,
+    incident summaries, detection explanations, newly stored
+    reasons, errors, system messages and user-facing docs are
+    English only; `docs/*_AR.md` are deleted (git history
+    preserves them) and README links fixed. Historical bilingual
+    stored records are never rewritten: presentation strips the
+    legacy `AR:` segment / `EN:` prefix (and the Arabic-script
+    range is built from code points in `detection.present_text`,
+    so no Arabic literal exists in source), while analyst-written
+    notes are shown exactly as written. Navigation is grouped
+    Monitor / Investigate / Detect / Manage / System, mapping
+    existing routes to those labels with URLs unchanged, plus
+    scoped landing pages `/entities`, `/cases`,
+    `/threat-intelligence`, `/mitre`, `/data-sources`. Incident
+    risk, security visibility and detection health are separate
+    Overview indicators; missing/stale telemetry renders an
+    explicit "Insufficient Security Visibility" state instead of
+    a reassuring risk 0. Overview and case metrics aggregate in
+    SQL over the selected window (schema v11 adds additive
+    indexes only, through the existing pre-migration backup);
+    the ingest contract is unchanged.
+49. **Detection & investigation honesty (v4 Phase 3, schema v12).**
+    - **Rule catalog as data** (`siem_dashboard/catalog.py`): all 73
+      registered rules (including the previously unregistered
+      `risk_threshold`, now registered and locked because it
+      aggregates already-enabled detections) have exactly one catalog
+      entry — description with famous name + simple explanation,
+      severity, OWASP category, MITRE, required telemetry types and
+      fields, conditions, thresholds/env vars, window, correlation
+      grouping, cooldown, false-positive considerations. A test
+      enforces registry/catalog set equality and that table-driven
+      DB/web entries mirror the code tables. Rules, OWASP and MITRE
+      views consume the catalog; it is descriptive metadata, never a
+      second implementation.
+    - **Three rule states**: Enabled / Monitor / Disabled. Disabled
+      is a flag beside the existing `mode` column because additive
+      migration cannot widen the old CHECK constraint; disabled rules
+      do not fire at all (no incident, shadow hit, risk points or
+      notification). State changes are Admin-only, CSRF + step-up,
+      and audited with the previous state. Monitor→Enabled keeps the
+      monitor-period guard; disabling preserves the underlying mode
+      and monitor start, so disable→enable cannot skip the guard.
+    - **Insufficient Telemetry**: a rule whose required event types,
+      service tag or fields have never been received in scope
+      (self-test excluded; Admin view is global) is labelled
+      Insufficient Telemetry on Rules, OWASP and MITRE views and in
+      detection health. It means "blind", never "safe". Recency and
+      staleness remain Security Visibility's job.
+    - **Correlation**: dedup bucket by `received_at` (UTC calendar
+      day, or fixed buckets via `SIEM_DEDUP_WINDOW_HOURS`); web burst
+      window via `SIEM_WEB_PATTERN_WINDOW_MINUTES` (default 10).
+      Optional additive ingest fields `session_id` (stored only as a
+      SHA-256 hash; splits grouping by session) and `request_id`
+      (bounded, redacted; recorded in the grouping explanation,
+      does not split grouping). Absent fields preserve prior
+      behaviour exactly. Every incident stores a grouping explanation
+      shown on its detail page. Repeat handling: active incident
+      updates; RESOLVED incident reopens (new evidence after a
+      verdict); CLOSED incident opens a fresh generation so the
+      closed verdict and history stand. Silence is the exception: a
+      manually resolved/closed silence incident suppresses re-opening
+      for the same silence period.
+    - **Lifecycle**: New → Acknowledged → Investigating → Resolved →
+      Closed, guarded transitions, acknowledgement timestamp separate
+      from status (first touch, kept across reopens). Resolve/close
+      require a classification (False Positive / Benign True Positive
+      / Confirmed Security Incident) and a written explanation;
+      reopening requires a reason and restarts the resolve SLA clock.
+      `status` is authoritative; legacy `disposition` is a synced
+      mirror for old filters/exports, and the legacy triage form maps
+      onto the lifecycle (CONTAINED → Resolved/confirmed,
+      FALSE_POSITIVE → Resolved/false-positive, OPEN from resolved
+      → reopen to Investigating, never back to unacknowledged New).
+      Migration mapping: OPEN without ack → New; OPEN with ack →
+      Acknowledged; INVESTIGATING → Investigating; CONTAINED →
+      Closed + confirmed; FALSE_POSITIVE → Closed + false positive;
+      legacy `closed_at` = known `resolved_at`; no explanation is
+      fabricated. Assignment notifies through the existing notify
+      outbox (target/global channels; no per-user channel exists).
+      Incident detail has one merged timeline plus a per-incident
+      audit history (exact incident-id matching).
+    - **OWASP evidence states**: suspicious / attempt / confirmed,
+      stored per incident and never downgraded on repeat. Confirmed
+      is reserved for rules where the logged event is itself the
+      harmful action or success is directly evidenced; a
+      high-confidence web pattern is an attempt whatever the HTTP
+      status (200/403/500 prove nothing about exploit success);
+      low-confidence stays suspicious. The overview panel is
+      telemetry-aware (watched / partial telemetry / Insufficient
+      Telemetry / not visible in logs) and A08 now honestly covers
+      sender-reported integrity verdicts (webhook signature
+      failures, duplicate deliveries) instead of claiming "not from
+      logs" while payment rules existed.
+    - **MITRE**: observed (non-synthetic, synthetic separated),
+      rule coverage with required telemetry, gaps, last observed,
+      and tested coverage only from actual pipeline self-test
+      evidence — otherwise labelled "no self-test evidence", never
+      fabricated. Tactic map fixed for T1496 (Impact) and T1562.001
+      (Defense Evasion).
+    - **Rule quality**: fires = deduped stories on both sides
+      (incidents + shadow-hit stories); raw shadow repeats shown
+      separately. TP = confirmed, FP = false positive, benign true
+      positive counted separately (neither TP nor FP, excluded from
+      the FP-rate denominator). FP rate needs at least 5 decided
+      TP/FP incidents before it is shown.
+    Schema v12 is additive only (new columns/indexes) through the
+    existing pre-migration backup; Admin, target, API key and
+    incidents survive (migration test on a disposable copy). The
+    ingest contract is unchanged apart from the two optional fields
+    above. Nothing blocks automatically in any state.
+50. **AI, risk & analytics honesty (v4 Phase 4, schema v13).**
+    - **Lab/production isolation**: lab training/evaluation use
+      isolated lab artifacts only (`origin: lab`, separate paths);
+      lab training can never overwrite the production artifact
+      (regression test hashes production before/after). Promotion
+      to production is explicit, validated (zero synthetic, zero
+      incident-tied, floored gates proven from recorded validation,
+      matching features, contamination in bounds), Admin + step-up
+      + confirmation, audited including refusals, and never changes
+      rule state. This supersedes the old lab-writes-production
+      behaviour.
+    - **AI rule Monitor by default** on fresh deployments (shadow
+      hits until promoted), superseding the earlier enforce default
+      for new deployments; existing production models/runs/incidents
+      are grandfathered to Enforce once at first Phase 4 startup
+      (audited, marker in `ops_state`), and an Admin-set Monitor is
+      never overridden.
+    - **Training gates floored**: defaults 2,000 events / 7 days;
+      environment/config/caller can never go below 100 events /
+      1 day; below-default gates warn loudly in UI, startup log and
+      audit. Contamination is configurable
+      (`SIEM_AI_CONTAMINATION`, default 0.02, bounded 0.001-0.25)
+      and shown separately from the 98th-percentile flagging
+      threshold basis. Unique version per training run, artifact
+      hash and validation metadata recorded and shown; legacy
+      artifacts still load. The unkeyed hash + pickle limit is
+      documented: data-directory write access is code execution.
+    - **Drift/staleness/explanations**: model age, training period,
+      staleness warning (default 30 days) and an event-mix shift
+      indicator (total variation distance, unavailable rather than
+      invented) are shown. Explanations carry entity, deviation,
+      baseline and contributing features and are labelled heuristic;
+      rule / statistical / ML / risk kinds are distinguished in UI.
+    - **Single-story cap 99** (corrects decision #23's claim, which
+      was false for the login story: 92 x 1.25 x 1.25 is about 144):
+      one detection's points per entity, creation + escalation
+      delta included, cap at 99, so one story alone never crosses
+      the default 100 threshold. Weights behind awards are rendered
+      on incident/entity pages and Analytics.
+    - **Four documented scores** (docs/RISK_SCORING.md): Incident
+      Risk, Security Visibility, Detection Health, Overall Posture,
+      with formulas/factors in UI. Insufficient visibility withholds
+      the posture score under the Insufficient Security Visibility
+      label. No score is a probability.
+    - **Analytics page** (Admin global, Analyst assigned-scope,
+      Viewer excluded): detection quality by `rule_id` with
+      confirmed / false-positive / benign-true-positive verdicts,
+      latency, duplicates and 14-day trend; precision/recall/F1
+      marked unavailable without ground truth. Data quality from
+      additive `ingest_quality_counters` (schema v13, pre-migration
+      backup, contract unchanged, savepoint-guarded): missing
+      fields, parse errors by reason, invalid timestamps,
+      duplicates, late/future, dropped 429/413/auth, unknown types,
+      per-source health; unattributed counters are Admin-only and
+      historical absence is labelled (counters start at deployment).
+    - **Chart baselines**: previous-period overlay for bounded
+      event-rate windows; adaptive flood panel threshold
+      `max(fixed floor, ceil(3 x 24h baseline))` with the detection
+      rule keeping fixed env-configurable thresholds, distinguished
+      in UI; detector hits grouped by `rule_id` with verdict counts.
+51. **Engineering & security hardening (v4 Phase 5, schema v14).**
+    - **SMTP SSRF guard** (supersedes the private-relay allowance
+      in #18): email hosts must be public names/addresses, every
+      resolved IPv4/IPv6 address must be global at connect time,
+      the validated address is dialled directly (pinned IP, TLS
+      SNI/cert verification against the host name, STARTTLS
+      required with no plaintext fallback). Stored channels are
+      re-validated at send time. The only exception is an exact
+      host in `SIEM_SMTP_ALLOWED_HOSTS` (default empty), which
+      may resolve privately and use plaintext — an explicit
+      operator SSRF exception for a deliberate internal relay.
+    - **Shared rate limiting**: ingest per-key, login
+      per-(IP, username) plus a per-IP spraying cap, and setup
+      limits are DB-backed fixed-window counters (weighted
+      previous window, hashed buckets, pruned), consistent
+      across workers/restarts. Login always runs one scrypt
+      verify (dummy hash for missing/disabled users). Password
+      hashing pins `method='scrypt'`; old hashes still verify.
+      Ingest credential failures share one error message.
+    - **Durable detection queue**: ingest commits event + queue
+      row first (durability before ack, short write transaction),
+      model scoring runs outside the writer lock, rule detection
+      runs in its own transaction and marks the queue done in
+      that transaction. Failure/crash leaves a pending row
+      retried on next ingest/startup (bounded, 5 attempts then
+      failed + audited). Full async was rejected: the response
+      contract (202 + incident ids) and ordering are preserved,
+      and SQLite's single writer makes a separate worker queue
+      no faster for this scale. Detection window queries are
+      SQL-filtered and capped (`SIEM_RECENT_LIMIT`, default
+      1000); flood counts are exact SQL aggregates.
+    - **Security defaults** (supersedes #34's default): cookie
+      Secure auto-on with `SIEM_DOMAIN`/https public URL
+      (`SIEM_COOKIE_SECURE=0` dev override), HSTS in that shape,
+      Permissions-Policy always, `no-store` on authenticated and
+      auth-flow pages. `SIEM_REQUIRE_MFA` defaults to `admin`,
+      enforced only when `SIEM_ENCRYPTION_KEY` is configured —
+      without it enrolment is impossible, so the requirement is
+      not enforced and startup warns; with it, existing Admins
+      are forced through enrolment, never locked out.
+    - **Key rotation**: MultiFernet — current key encrypts,
+      `SIEM_ENCRYPTION_KEY_PREVIOUS` retired keys decrypt only
+      (channel + MFA secrets; backup key stays separate).
+      Route-policy registry is machine-checked against decorator
+      attributes, with documented manual exceptions (public,
+      pending-MFA, inline-CSRF handlers). Dependencies are
+      pinned; `boto3` is pinned and shipped (supersedes #39's
+      optional-library part) so off-box backup cannot fail in
+      the image for a missing library. Exports are capped
+      (`SIEM_EXPORT_MAX_ROWS`, honest 413) and CSV is streamed.
+      Incidents/events use keyset pagination (old `?page=N`
+      URLs still work). SSE streams are lifetime-capped
+      (`SIEM_SSE_MAX_SECONDS`) with cursor-only polling.
+      SQLite pragmas: WAL, `synchronous=NORMAL` (survives app
+      crash; OS crash may lose last transactions, never
+      corrupts), `busy_timeout=30000`, capped page cache.
+    - **Retention stays default-off** deliberately: enabling
+      deletion by default on upgrade would silently destroy
+      forensic history. Operators set `SIEM_RETENTION_DAYS`
+      explicitly; audit rows are never deleted.
+    Schema v14 is additive only (rate-limit + detection-queue
+    tables, indexes) through the pre-migration backup; Admin,
+    target, API key and incidents survive. Ingest contract and
+    connector compatibility are unchanged.

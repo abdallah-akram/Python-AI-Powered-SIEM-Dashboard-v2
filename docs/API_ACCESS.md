@@ -1,55 +1,78 @@
-# وصول API للداشبورد
+# Dashboard API access
 
-الداشبورد ليه وصول API جاهز أصلاً. الموقع أو الموصّل عند مسؤول الخدمة يبعت الأحداث بمفتاح خاص، والداشبورد يتحقق من التوقيع قبل ما يقبل أي حدث.
+The dashboard already has API access. A site or connector sends events
+with its own key, and the dashboard verifies the signature before
+accepting any event.
 
-## المسارات الموجودة فعلاً
+## Routes that actually exist
 
-| المسار | الطريقة | الوصول | الوظيفة |
+| Route | Method | Access | Purpose |
 |---|---|---|---|
-| `/api/v2/ingest` | POST | مفتاح API + توقيع HMAC | استقبال حدث واحد |
-| `/health` | GET | عام، بيانات قليلة جداً | فحص إن الخدمة شغالة، بيرجع `{"status":"ok"}` بس |
-| `/api/stats` | GET | تسجيل دخول داشبورد | إحصائيات اللوحة، يقبل `?window=15m|1h|24h|all` |
-| `/api/health/detail` | GET | تسجيل دخول داشبورد | عدادات وحالة الأهداف وLAB_MODE |
-| `/api/stream` | GET | تسجيل دخول داشبورد | بث مباشر SSE للأحداث والحوادث الجديدة |
+| `/api/v2/ingest` | POST | API key + HMAC signature | Receive one event |
+| `/health` | GET | public, minimal data | Liveness check; returns only `{"status":"ok"}` |
+| `/api/stats` | GET | dashboard sign-in | Overview statistics; accepts `?window=15m|1h|24h|all` |
+| `/api/health/detail` | GET | dashboard sign-in | Counters, target state and LAB_MODE |
+| `/api/stream` | GET | dashboard sign-in | Live SSE stream of new events/incidents |
 
-مسارات الإحصائيات والصحة والبث للمتصفح بعد تسجيل الدخول، مش بمفتاح API. اللي الموقع بيستخدمه فعلياً هو `/api/v2/ingest` بس.
+The statistics, health and stream routes are for the signed-in browser,
+not for an API key. The only route a monitored site uses is
+`/api/v2/ingest`. This contract is unchanged by the v4 UI work.
 
-## إنشاء المفتاح
+## Creating a key
 
-1. الأدمن يدخل الداشبورد ويفتح صفحة الأهداف Targets.
-2. ينشئ هدف باسم الموقع أو الخدمة.
-3. المفتاح بيظهر مرة واحدة بس بصيغة `keyid.secret`، وبيتخزن عندنا بصورة مشفرة، فمفيش طريقة نرجعه بعد كده.
-4. المفتاح يتحط عندهم في مدير أسرار أو متغير بيئة `SIEM_API_KEY`. ممنوع في الشات أو Git أو الكود.
-5. لو ضاع أو اتشك فيه: من نفس الصفحة Rotate بيطلع مفتاح جديد ويلغي القديم فوراً، وRevoke بيلغي الوصول خالص.
+1. An Admin signs in and opens Targets.
+2. Create a target named for the site or service.
+3. The key is shown once, in `keyid.secret` form, and stored hashed, so
+   it cannot be recovered afterwards.
+4. Put the key in the connector's secret manager or `SIEM_API_KEY`
+   environment variable. Never in chat, Git, or code.
+5. If it is lost or suspected: Rotate on the same page issues a new key
+   and revokes the old one immediately; Revoke removes access entirely.
 
-## إرسال حدث
+## Sending an event
 
-الهيدرز الثلاثة إجبارية:
+Three headers are required:
 
-- `X-API-Key`: المفتاح كامل `keyid.secret`
-- `X-Timestamp`: وقت الإرسال بثواني Unix، ولازم يكون في حدود 5 دقائق من وقت الخادم
-- `X-Signature`: توقيع HMAC-SHA256، مفتاحه هو المفتاح الكامل، ورسالته `timestamp + "." + body`، والنتيجة hex
+- `X-API-Key`: the full `keyid.secret` key
+- `X-Timestamp`: send time in Unix seconds, within 5 minutes of server time
+- `X-Signature`: HMAC-SHA256 keyed with the full key over
+  `timestamp + "." + body`, hex encoded
 
-الجسم JSON فيه على الأقل:
+The JSON body contains at least:
 
-- `event_id`: معرّف فريد لكل حدث، لحد 128 حرف. لو نفس المعرّف اتبعت تاني بيرجع `duplicate` ومبيتسجلش مرتين.
-- `event_type`: نوع معروف زي `login_success` أو `login_failed` أو `http_request` أو أنواع الخدمات.
-- اختياري: `timestamp` و`username` و`outcome` و`http_status` وحقول الويب والخدمات الموثقة.
-- اختياري: `source_ip` — عنوان IP الحقيقي للمستخدم اللي عمل الحدث (مثلاً اللي سجّل دخول)، زي ما الموصّل شافه عند نقطة تسجيل الدخول من هيدر البروكسي الموثوق (`cf-connecting-ip` أو `x-forwarded-for`). بما إن الموصّل موثّق بالمفتاح والتوقيع، الداشبورد بيقبل القيمة دي بعد التحقق إنها IP صالح (IPv4/IPv6) وبيسجلها كعنوان الفاعل، وبيحتفظ بعنوان اتصال الـ ingest نفسه منفصلاً في `ingest_ip` للتدقيق. لو القيمة ناقصة أو غير صالحة، بيرجع لعنوان الاتصال. كلمة السر لا تُرسل أبداً.
+- `event_id`: unique per event, up to 128 characters. Re-sending the same
+  id returns `duplicate` and is not stored twice.
+- `event_type`: a known type such as `login_success`, `login_failed`,
+  `http_request`, or a service event type.
+- Optional: `timestamp`, `username`, `outcome`, `http_status`, and the
+  documented web/service fields.
+- Optional: `source_ip` — the real IP of the user who caused the event
+  (for example who signed in), as the connector saw it at the sign-in
+  point from a trusted proxy header (`cf-connecting-ip` or
+  `x-forwarded-for`). Because the connector is authenticated by key and
+  signature, the dashboard accepts this value after validating it as an
+  IPv4/IPv6 address and records it as the actor address, keeping the
+  ingest connection address separately in `ingest_ip` for audit. If the
+  value is missing or invalid, it falls back to the connection address.
+  Passwords are never sent.
 
-حدود: الجسم كله لحد 64KB، وحد معدل لكل مفتاح افتراضياً 1000 حدث في الدقيقة قابل للتعديل بـ `SIEM_INGEST_RATE_PER_MIN`. أي `target_id` جوه الجسم بيتم تجاهله دائماً؛ الهدف بييجي من المفتاح الموثّق بس.
+Limits: the whole body is at most 64KB; the per-key rate limit defaults
+to 1,000 events/minute and is adjustable with
+`SIEM_INGEST_RATE_PER_MIN`. Any `target_id` inside the body is always
+ignored; the target comes only from the authenticated key.
 
-## مثال Python
+## Python example
 
-استخدم `scripts/api_client.py` الجاهز، بيقرأ `SIEM_BASE_URL` و`SIEM_API_KEY` من البيئة بس:
+Use the ready-made `scripts/api_client.py`; it reads `SIEM_BASE_URL` and
+`SIEM_API_KEY` from the environment only:
 
 ```bash
 export SIEM_BASE_URL="https://siem.example.com"
-export SIEM_API_KEY="<from-secret-manager>"
+export SIEM_API_KEY="keyid.secret"
 python scripts/api_client.py
 ```
 
-أو من كود الموصّل:
+Or from connector code:
 
 ```python
 from api_client import send_event
@@ -57,9 +80,10 @@ result = send_event({"event_id": "evt-123", "event_type": "login_failed",
                      "username": "test_user", "outcome": "failed"})
 ```
 
-## مثال curl
+## curl example
 
-التوقيع لازم يتحسب على نفس الجسم بالحرف، فالأسهل توليده بسكربت صغير. مثال حساب التوقيع:
+The signature must be computed over the exact body bytes, so generate it
+with a small script. Signature example:
 
 ```bash
 BODY='{"event_id":"evt-123","event_type":"login_failed","username":"test_user"}'
@@ -70,20 +94,22 @@ curl -X POST "$SIEM_BASE_URL/api/v2/ingest" \
   -H "X-Signature: $SIG" -H "Content-Type: application/json" -d "$BODY"
 ```
 
-## أحداث الدخول وهجمات الويب: إيه اللي الموصّل لازم يبعته
+## Login events and web attacks: what the connector must send
 
-- لكل محاولة دخول ابعت `login_success` أو `login_failed` مع `username`
-  و`outcome` و`http_status` و`path` (مثلاً `/api/auth/token`).
-  **كلمة السر ما تتبعتش ولا تتسجل أبداً** — لا في الحدث ولا في
-  `query_params` ولا في أي حقل. عشان كده حقنة SQLi مكتوبة في حقل
-  كلمة السر **مش هتتصنف ومش المفروض تتصنف**؛ الداشبورد ما بيستلمش
-  كلمات سر أصلاً.
-- عشان أنماط الويب (SQLi/XSS وغيرها) تتصنف، الموصّل لازم يبعت حدث
-  `http_request` فيه `http_method` و`path` و`query_params` بالقيم
-  غير السرية بس (زي `username` أو كلمة البحث). القيم دي بتتفحص
-  لحظياً للتصنيف وبعدين بتترمي: اللي بيتخزن هو اسم الباراميتر
-  والتصنيف واسم النمط وبصمة الطلب بس، مش القيمة الخام.
-- مثال حدث طلب دخول (من غير كلمة سر):
+- For every login attempt send `login_success` or `login_failed` with
+  `username`, `outcome`, `http_status` and `path` (for example
+  `/api/auth/token`). **The password is never sent or stored** — not in
+  the event, not in `query_params`, not in any field. A SQL-injection
+  string typed into a password field therefore **is not classified and
+  must not be**; the dashboard never receives passwords at all.
+- For web patterns (SQL injection, XSS, etc.) to be classified, the
+  connector must send an `http_request` event with `http_method`,
+  `path`, and `query_params` containing non-secret values only (such as
+  a username or search term). Those values are inspected in memory for
+  classification and then discarded: what is stored is only the
+  parameter name, category, pattern name and a request fingerprint, never
+  the raw value.
+- Example login-request event (no password):
 
 ```json
 {"event_id": "evt-login-123", "event_type": "http_request",
@@ -92,63 +118,64 @@ curl -X POST "$SIEM_BASE_URL/api/v2/ingest" \
  "username": "test_user", "http_status": 401, "outcome": "failed"}
 ```
 
-- **تخمين كلمة السر (Brute force):** 5 محاولات `login_failed` أو أكتر
-  لنفس المستخدم (أو نفس العنوان لو مفيش مستخدم) على نفس الهدف خلال
-  10 دقائق متدحرجة بتعمل حادثة واحدة مدمجة، حتى لو كان فيه دخول
-  ناجح قبلها. يعني 15 محاولة دخول غلط ورا بعض = حادثة Brute force.
-- **ده مش DDoS:** الإغراق (Flood/DDoS) عتبته 300 حدث HTTP في الدقيقة
-  على الهدف أو 200 في الدقيقة من عنوان واحد، وأحداثه لازم تبقى
-  `http_request`. محاولات الدخول الفاشلة لوحدها بتتصنف تخمين كلمة
-  سر، مش إغراق.
+- **Brute force (password guessing):** 5 or more `login_failed` events
+  for the same user (or the same address when there is no user) on the
+  same target within a rolling 10 minutes create one merged incident,
+  even if a successful login came before. Fifteen wrong logins in a row
+  are a Brute force incident.
+- **That is not DDoS:** flood/DDoS thresholds are 300 HTTP events/minute
+  on a target or 200/minute from one address, and those events must be
+  `http_request`. Failed logins alone are classified as password
+  guessing, not flooding.
 
-## الردود والأخطاء
+## Responses and errors
 
-| الكود | المعنى |
+| Code | Meaning |
 |---|---|
-| 202 | الحدث اتقبل، والرد فيه معرّف الحدث وأي حوادث اتعملت |
-| 200 | `duplicate`: نفس `event_id` وصل قبل كده، مفيش تكرار |
-| 400 | وقت بره نافذة 5 دقائق، أو JSON غلط، أو `event_id`/`event_type` ناقص أو مش معروف، أو حقل أطول من حده |
-| 401 | مفتاح ناقص أو شكله غلط أو ملغي أو غير صالح، أو توقيع غلط. ومسارات الداشبورد بترجع 401 لو مفيش تسجيل دخول |
-| 403 | دور المستخدم مش مسموح له، زي Viewer يحاول يصدّر أو غير Admin يفتح الأهداف |
-| 409 | في وضع المختبر بس: تقييم من غير نموذج أو نموذج تالف. مش من مسار الاستقبال |
-| 413 | الجسم أكبر من 64KB |
-| 429 | تجاوز حد المعدل للمفتاح، أو محاولات دخول كتير |
+| 202 | Event accepted; the response carries the event id and any incidents created |
+| 200 | `duplicate`: this `event_id` already arrived; nothing is stored twice |
+| 400 | Timestamp outside the 5-minute window, invalid JSON, missing/unknown `event_id`/`event_type`, or a field over its limit |
+| 401 | Missing, malformed, revoked or invalid key, or a bad signature. Dashboard routes also return 401 when not signed in |
+| 403 | The user's role may not do this, e.g. a Viewer exporting or a non-Admin opening key management |
+| 409 | Lab mode only: evaluation with no model or a corrupt model. Not from ingest |
+| 413 | Body larger than 64KB |
+| 429 | Per-key rate limit exceeded, or too many login attempts |
 
-## قواعد أمان ثابتة
+## Fixed security rules
 
-- في البرودكشن الإرسال بـ HTTPS بس، عن طريق الدومين وبروكسي Caddy.
-- بورت 5000 ما يتنشرش على الإنترنت أبداً، الربط على 127.0.0.1 بس.
-- `LAB_MODE=0` في أي تشغيل حقيقي.
-- المفتاح في مدير أسرار أو متغيرات بيئة، وممنوع في الشات أو Git.
-- ممنوع إرسال كلمات سر أو مفاتيح أو متغيرات GraphQL أو SQL خام أو بيانات كروت أو محتوى صوت.
-- تدوير المفتاح دورياً، وإلغاؤه فوراً لو اتشك فيه.
+- In production, send over HTTPS only, through the domain and Caddy proxy.
+- Never publish port 5000 to the internet; bind to 127.0.0.1 only.
+- `LAB_MODE=0` for any real run.
+- The key lives in a secret manager or environment variables, never in
+  chat or Git.
+- Never send passwords, keys, GraphQL variables, raw SQL, card data, or
+  audio content.
+- Rotate the key regularly; revoke it immediately if suspected.
 
+## Real website connector
 
-## موصّل الموقع الحقيقي
+Use `scripts/website_connector.py` as the model in or beside the site
+backend: a durable on-disk queue, stable `event_id` for safe retries,
+exponential-backoff retry, dead-letter handling for permanent 4xx
+errors, and `connector_heartbeat` pulses so target state shows
+Connected/LOST honestly. Set `SIEM_BASE_URL`, `SIEM_API_KEY` and
+`SIEM_CONNECTOR_SPOOL` in the environment/secret manager only. One-shot
+test: `python scripts/website_connector.py` must print queued=0.
 
-استخدم `scripts/website_connector.py` كنموذج في باك إند الموقع أو
-بجانبه: طابور دائم على القرص، `event_id` ثابت لإعادة إرسال آمنة،
-retry بتراجع تدريجي، dead-letter لأخطاء 4xx الدائمة، ونبضات
-`connector_heartbeat` عشان حالة الهدف توري Connected/LOST بصدق.
-اضبط `SIEM_BASE_URL` و`SIEM_API_KEY` و`SIEM_CONNECTOR_SPOOL` في
-البيئة/مدير الأسرار فقط. اختبار مرة واحدة:
-`python scripts/website_connector.py` ولازم يطبع queued=0.
+## Usage and cost fields (optional, Phase 10)
 
-## حقول الاستهلاك والتكلفة (اختيارية، Phase 10)
+Service events (`tts`/`stt` and others) may carry three optional fields
+for cost-abuse (Denial of Wallet) detection:
 
-أحداث الخدمات (`tts`/`stt` وغيرها) يمكن أن تحمل ثلاثة حقول
-إضافية اختيارية لكشف إساءة التكلفة (Denial of Wallet):
+- `usage_units`: the consumption number (for example characters or seconds).
+- `usage_unit_kind`: one of `chars`, `audio_seconds`, `gpu_seconds`, `requests`.
+- `cost_estimate`: the sender's own cost estimate in its billing unit.
+  The dashboard does not price usage itself, so the daily budget set on
+  the asset must use the same unit.
 
-- `usage_units`: رقم الاستهلاك (مثلاً عدد الحروف أو الثواني).
-- `usage_unit_kind`: واحد من `chars` أو `audio_seconds` أو
-  `gpu_seconds` أو `requests`.
-- `cost_estimate`: تقدير المُرسل نفسه للتكلفة بوحدة الفوترة
-  عنده. الداشبورد لا يُسعّر الاستخدام بنفسه، فالميزانية
-  اليومية المضبوطة على الأصل يجب أن تكون بنفس الوحدة.
-
-أرقام ونوع فقط: **لا ترسل النص أو الصوت أو المحتوى المدفوع
-أبداً**. القيم غير الصالحة أو السالبة تُهمل ولا تُرفض،
-فالموصّلات القديمة تستمر كما هي. مثال:
+Numbers and kind only: **never send the text, audio, or paid content**.
+Invalid or negative values are ignored, not rejected, so older connectors
+keep working unchanged. Example:
 
 ```json
 {"event_id": "usage-123", "event_type": "tts_usage",
@@ -157,16 +184,16 @@ retry بتراجع تدريجي، dead-letter لأخطاء 4xx الدائمة، 
  "cost_estimate": 1.68}
 ```
 
-## طُعم الويب (Honeytokens)
+## Honeytokens (web bait)
 
-المسؤول يعرّف مسارات ومفاتيح مزيفة لا استخدام شرعياً لها.
-لكي يعمل الطُعم يجب أن يرسل الموصّل:
+An Admin defines fake paths and keys that have no legitimate use. For the
+bait to work the connector must send:
 
-- `path` في كل حدث `http_request` (مسار الطلب بدون قيم
-  الاستعلام السرية)، أو
-- `honeytoken_key` عندما يُقدَّم مفتاح مزيف، أو حدث
-  `honeytoken_access` يحمل المسار/المفتاح المزيف.
+- `path` on every `http_request` event (request path without secret query
+  values), or
+- `honeytoken_key` when a fake key is presented, or a
+  `honeytoken_access` event carrying the fake path/key.
 
-المفتاح المزيف يُبصم (SHA-256) عند الاستقبال ولا يُخزن
-نصياً أبداً. لمس الطُعم يرفع حادثة حرجة فورية P1؛ لا حظر
-تلقائياً.
+The fake key is fingerprinted (SHA-256) at ingest and never stored in
+plain text. Touching the bait raises an immediate critical P1 incident;
+nothing is blocked automatically.

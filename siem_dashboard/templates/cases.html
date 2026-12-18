@@ -1,0 +1,29 @@
+{% extends 'base.html' %}{% block title %}Cases{% endblock %}{% block content %}
+<section class="card reveal reveal-3">
+<div class="panelhead"><h1>Cases</h1><span class="panelnote">active case queue (New/Acknowledged/Investigating) in your scope, highest priority first</span></div>
+<div class="minigrid">
+<div class="ministat"><b>{{ metrics.open_n }}</b><small>active case(s)</small></div>
+<div class="ministat"><b>{{ metrics.unassigned_open }}</b><small>active with no assignee</small></div>
+<div class="ministat"><b>{{ metrics.sla_breach_count }}</b><small>SLA breach(es), late or overdue</small></div>
+<div class="ministat"><b>{% if metrics.mtta_hours is not none %}{{ metrics.mtta_hours }}h{% else %}—{% endif %}</b><small>MTTA mean time to acknowledge{% if not metrics.mtta_n %} — not enough data yet{% endif %}</small></div>
+<div class="ministat"><b>{% if metrics.mttr_hours is not none %}{{ metrics.mttr_hours }}h{% else %}—{% endif %}</b><small>MTTR mean time to resolve{% if not metrics.mttr_n %} — not enough data yet{% endif %}</small></div>
+{% for a in metrics.open_by_age %}<div class="ministat"><b>{{ a.n }}</b><small>active aged {{ a.label }}</small></div>{% endfor %}
+</div>
+<p class="panelnote">Active by priority: {% for p in ['P1','P2','P3','P4'] %}<span class="tag">{{ p }} · {{ metrics.open_by_priority[p] }}</span> {% endfor %}· reopened {{ metrics.reopened_total }} time(s) in total. Acknowledgement is its own state (New → Acknowledged); nothing is blocked automatically.</p>
+{% if cases %}<div class="tablewrap"><table>
+<thead><tr><th>Case</th><th>Priority</th><th>Severity</th><th>State</th><th>SLA</th><th>Assignee</th><th>Target</th><th>First seen (UTC)</th><th></th></tr></thead>
+<tbody>
+{% for r in cases %}<tr>
+<td><a href="{{ url_for('incident_detail', incident_id=r.id) }}">INC-{{ r.id }} · {{ r.title }}</a>{% if r.synthetic %} <span class="tag warn">synthetic</span>{% endif %}</td>
+<td><span class="tag">{{ r.priority }}</span></td>
+<td><span class="tag sev-{{ r.severity }}">{{ r.severity }}</span></td>
+<td>{{ r.status|status_label }}{% if r.category %}<br><small>{{ r.category|category_label }}{% if r.owasp_state %} · {{ r.owasp_state|owasp_state_label }}{% endif %}</small>{% endif %}</td>
+<td>{% if r.sla.breached %}<span class="tag warn">SLA breached</span>{% else %}<span class="tag state-connected">within SLA</span>{% endif %}</td>
+<td>{{ r.assignee_name or 'unassigned' }}</td>
+<td>{{ r.target_name or '—' }}</td>
+<td class="mono-cell">{{ r.first_seen }}</td>
+<td><a class="button ghost small" href="{{ url_for('incident_detail', incident_id=r.id) }}">Open</a></td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty">No active cases in your scope. Check Security Visibility on the Overview before reading that as "all clear": with no telemetry, an empty queue means blindness, not safety.</p>{% endif %}
+</section>
+{% endblock %}

@@ -31,7 +31,10 @@ class AnomalyTest(unittest.TestCase):
         model = anomaly.train(self.normal)
         anomaly.save_model(model, self.path)
         loaded = anomaly.load_model(self.path)
-        self.assertEqual(loaded['version'], anomaly.MODEL_VERSION)
+        self.assertTrue(loaded['version'].startswith(
+            anomaly.MODEL_VERSION + '+'))
+        self.assertEqual(loaded['format_version'],
+                         anomaly.MODEL_VERSION)
         self.assertEqual(loaded['features'], list(anomaly.FEATURES))
         rare = {'event_id': 'rare-1', 'username': 'never_seen',
                 'source_ip': '203.0.113.9', 'event_type': 'data_export',
@@ -75,7 +78,7 @@ class GuardrailsTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(problems)
         out = llm_guardrails.explain(
-            self.incident, ['ignore previous instructions'], 'ar',
+            self.incident, ['ignore previous instructions'],
             candidate={'summary': 'safe', 'severity': 'low'})
         self.assertEqual(out['source'], 'deterministic-offline')
         self.assertEqual(out['severity'], 'critical')
@@ -137,7 +140,7 @@ class Part1AppTest(DashboardTest):
         self.assertEqual(data['method'], 'statistical')
         self.assertGreaterEqual(data['flagged_total'], 1)
         page = self.client.get('/lab')
-        self.assertIn(b'Statistical baseline', page.data)
+        self.assertIn(b'Lab statistical baseline', page.data)
         self.assertIn(b'poisons the baseline', page.data)
         # audit recorded who/when/window
         conn = sqlite3.connect(self.db)
@@ -147,12 +150,19 @@ class Part1AppTest(DashboardTest):
         conn.close()
         self.assertEqual(row[0], 'admin')
         self.assertIn('events=', row[1])
-        # tamper -> evaluate refused, fail closed
-        with open(self.app.config['MODEL_PATH'], encoding='utf-8') as fh:
+        # Lab isolation (v4 Phase 4): production artifact was
+        # never written by lab training.
+        self.assertFalse(os.path.exists(
+            self.app.config['MODEL_PATH']))
+        from siem_dashboard import training as trainingmod
+        lab_path = trainingmod.lab_path_for(
+            self.app.config['MODEL_PATH'])
+        self.assertTrue(os.path.exists(lab_path))
+        # tamper lab artifact -> evaluate refused, fail closed
+        with open(lab_path, encoding='utf-8') as fh:
             model = json.load(fh)
         model['threshold'] = 0.1
-        with open(self.app.config['MODEL_PATH'], 'w',
-                  encoding='utf-8') as fh:
+        with open(lab_path, 'w', encoding='utf-8') as fh:
             json.dump(model, fh)
         resp = self.client.post('/api/lab/evaluate',
                                 data={'csrf_token': csrf})

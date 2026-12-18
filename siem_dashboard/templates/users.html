@@ -1,6 +1,6 @@
 {% extends 'base.html' %}{% block title %}Users{% endblock %}{% block content %}
 <section class="card reveal reveal-3">
-<div class="panelhead"><div><h1>Users</h1><p class="sub muted">Admin only. Initial and reset passwords are chosen here, never stored in the repo, and existing sessions are signed out after a reset or disable. Analyst and Viewer users see only the targets assigned to them below; a new user starts with no targets and sees no target data until you assign one. Admins always see every target.</p></div></div>
+<div class="panelhead"><div><h1>Users and Roles</h1><p class="sub muted">Admin only. Initial and reset passwords are chosen here, never stored in the repo, and existing sessions are signed out after a reset or disable. Analyst and Viewer users see only the targets assigned to them below; a new user starts with no targets and sees no target data until you assign one. Admins always see every target.</p></div></div>
 <h2>Create user</h2>
 <form method="post" class="stackform">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

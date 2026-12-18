@@ -1,0 +1,34 @@
+{% extends 'base.html' %}{% block title %}Threat Intelligence{% endblock %}{% block content %}
+<section class="card reveal reveal-3">
+<div class="panelhead"><h1>Threat Intelligence</h1><span class="panelnote">what your own telemetry observed in the last 7 days, your scope; synthetic fixtures separated</span></div>
+<p class="muted">This page summarises attack patterns actually observed on your targets. It is not a feed of external indicators, and it never claims coverage: a technique missing here may simply not have been seen, or not be visible in logs.</p>
+<div class="minigrid">
+<div class="ministat"><b>{{ 'available' if enrich_available else 'unavailable' }}</b><small>local geo/ASN enrichment{% if enrich_stale %} — database is stale{% endif %}</small></div>
+<div class="ministat"><b>{{ 'on' if reputation_external else 'off' }}</b><small>external IP reputation lookups (opt-in, off by default)</small></div>
+{% if reputation is not none %}<div class="ministat"><b>{{ reputation.cached }}</b><small>cached reputation verdict(s), {{ reputation.positive }} positive (Admin only)</small></div>{% endif %}
+</div>
+{% if user.role == 'Admin' %}<p class="panelnote">Manage enrichment databases, the geo allowlist and reputation lists under <a href="{{ url_for('enrichment_page') }}">Enrichment</a>.</p>{% endif %}
+</section>
+
+<div class="grid-3 reveal reveal-4">
+<section class="card">
+<div class="panelhead"><h2>MITRE techniques observed</h2><span class="panelnote">last 7 days</span></div>
+{% if techniques %}<ul class="toplist">
+{% for tech, n in techniques %}<li><span class="topname"><a href="{{ url_for('incidents', mitre=tech) }}">{{ tech }}</a></span><b>{{ n }}</b></li>{% endfor %}
+</ul>{% else %}<p class="empty">No non-synthetic MITRE-tagged incidents in the last 7 days in your scope.</p>{% endif %}
+{% if synthetic_techniques %}<p class="panelnote">Synthetic fixtures (not observed attacks): {% for tech, n in synthetic_techniques %}<span class="tag warn">{{ tech }} · {{ n }} synthetic</span> {% endfor %}</p>{% endif %}
+</section>
+<section class="card">
+<div class="panelhead"><h2>Web attack patterns</h2><span class="panelnote">events, last 7 days</span></div>
+{% if web_patterns %}<ul class="toplist">
+{% for r in web_patterns %}<li><span class="topname"><a href="{{ url_for('events', web_category=r.web_category) }}">{{ r.web_category|web_category_label }}</a></span><b>{{ r.n }}</b></li>{% endfor %}
+</ul>{% else %}<p class="empty">No web-attack patterns in the last 7 days in your scope.</p>{% endif %}
+</section>
+<section class="card">
+<div class="panelhead"><h2>Attack types</h2><span class="panelnote">incidents, last 7 days</span></div>
+{% if categories %}<ul class="toplist">
+{% for r in categories %}<li><span class="topname"><a href="{{ url_for('incidents', category=r.category) }}">{{ r.category|category_label }}</a></span><b>{{ r.n }}</b></li>{% endfor %}
+</ul>{% else %}<p class="empty">No categorised incidents in the last 7 days in your scope.</p>{% endif %}
+</section>
+</div>
+{% endblock %}

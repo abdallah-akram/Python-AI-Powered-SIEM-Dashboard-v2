@@ -167,12 +167,24 @@ ROUTE_POLICIES = {
                     'csrf': True},
     'training_statistical': {'roles': ('Admin',), 'scope': 'admin',
                              'csrf': True},
+    # v4 Phase 4: lab->production model promotion is Admin-only,
+    # CSRF + step-up in the handler, validated + audited.
+    'training_promote_lab_ai': {'roles': ('Admin',),
+                                'scope': 'admin', 'csrf': True},
+    'training_promote_lab_statistical': {
+        'roles': ('Admin',), 'scope': 'admin', 'csrf': True},
+    # v4 Phase 4 analytics: Admin global, Analyst scoped to
+    # assigned targets (unattributed counters Admin-only).
+    'analytics_page': {'roles': ('Admin', 'Analyst'),
+                       'scope': 'scoped', 'csrf': False},
     'rules_page': {'roles': ('Admin',), 'scope': 'admin',
                    'csrf': False},
     'rule_promote': {'roles': ('Admin',), 'scope': 'admin',
                      'csrf': True},
     'rule_demote': {'roles': ('Admin',), 'scope': 'admin',
                     'csrf': True},
+    'rule_state': {'roles': ('Admin',), 'scope': 'admin',
+                   'csrf': True},
     # Phase 3 notifications: the page is scoped (global channels and
     # their delivery log are Admin-only; target channels need the
     # target assigned). Managing a channel additionally requires
@@ -306,6 +318,19 @@ ROUTE_POLICIES = {
                    'scope': 'scoped', 'csrf': False},
     'digest_send': {'roles': ('Admin', 'Analyst', 'Viewer'),
                     'scope': 'scoped', 'csrf': True},
+    # v4 Phase 2 grouped-nav landing pages: scoped reads for
+    # every role, same scope rules as the Overview aggregates.
+    'entities_index': {'roles': ('Admin', 'Analyst', 'Viewer'),
+                       'scope': 'scoped', 'csrf': False},
+    'cases_page': {'roles': ('Admin', 'Analyst', 'Viewer'),
+                   'scope': 'scoped', 'csrf': False},
+    'threat_intelligence_page': {
+        'roles': ('Admin', 'Analyst', 'Viewer'),
+        'scope': 'scoped', 'csrf': False},
+    'mitre_page': {'roles': ('Admin', 'Analyst', 'Viewer'),
+                   'scope': 'scoped', 'csrf': False},
+    'data_sources_page': {'roles': ('Admin', 'Analyst', 'Viewer'),
+                          'scope': 'scoped', 'csrf': False},
     'lab': {'roles': ('Admin',), 'scope': 'admin', 'csrf': False},
     'lab_page_action': {'roles': ('Admin',), 'scope': 'admin',
                         'csrf': True},

@@ -78,6 +78,13 @@ def purge_expired(conn, retention_days, now=None):
             'DELETE FROM rule_hits WHERE last_seen < ? OR event_id IN '
             '(SELECT id FROM events WHERE received_at < ?)',
             (cutoff, cutoff))
+    if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='detection_queue'").fetchone():
+        conn.execute(
+            'DELETE FROM detection_queue WHERE event_row_id IN '
+            '(SELECT id FROM events WHERE received_at < ?)',
+            (cutoff,))
     cur_e = conn.execute('DELETE FROM events WHERE received_at < ?',
                          (cutoff,))
     # Phase 4 privacy retention: expired enrichment cache /
@@ -248,6 +255,7 @@ CONFIG_KEYS = (
     'SIEM_BACKUP_S3_ENDPOINT', 'SIEM_BACKUP_S3_BUCKET',
     'SIEM_BACKUP_S3_ACCESS_KEY', 'SIEM_BACKUP_S3_SECRET_KEY',
     'SIEM_BACKUP_S3_REGION', 'SIEM_BACKUP_S3_PREFIX',
+    'SIEM_BACKUP_ALLOW_HTTP', 'SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX',
     'SIEM_ARCHIVE_DIR', 'SIEM_RETENTION_EVENTS_DAYS',
     'SIEM_RETENTION_INCIDENTS_DAYS', 'SIEM_RETENTION_RULE_HITS_DAYS',
     'SIEM_RETENTION_RISK_EVENTS_DAYS',
@@ -353,6 +361,12 @@ def resolve_config(overrides: Optional[dict] = None) -> dict:
             'region': str(pick('SIEM_BACKUP_S3_REGION', '')),
             'prefix': str(pick('SIEM_BACKUP_S3_PREFIX', 'siem')),
         },
+        # Explicit waivers for the off-box safety guards below;
+        # both default off (fail closed).
+        'backup_allow_http': _truthy(
+            pick('SIEM_BACKUP_ALLOW_HTTP', ''), False),
+        'backup_allow_plaintext_offbox': _truthy(
+            pick('SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX', ''), False),
         'archive_dir': str(pick('SIEM_ARCHIVE_DIR', '')),
         'retention': {
             'events': retention('SIEM_RETENTION_EVENTS_DAYS'),
@@ -460,10 +474,10 @@ def offbox_partial(cfg: dict) -> bool:
 def _default_offbox_transport(path: str, key: str, cfg: dict) -> None:
     """Upload one file to S3-compatible object storage.
 
-    The client library is an OPTIONAL dependency: it is imported
-    here, never at module import/startup, and is deliberately not
-    in requirements.txt. Install it only on deployments that use
-    off-box backups: ``pip install boto3``. Credentials come from
+    The client library is imported here, never at module
+    import/startup, and is pinned in requirements.txt (v4 Phase 5)
+    so the shipped image can always perform a configured upload.
+    Credentials come from
     the environment and should belong to a separate least-privilege
     identity that can only write (put) objects under the backup
     prefix of one bucket — never the application's other keys.
@@ -473,9 +487,9 @@ def _default_offbox_transport(path: str, key: str, cfg: dict) -> None:
         import boto3  # optional; see docstring
     except ImportError as exc:
         raise OpsError(
-            'off-box backup is configured but the optional client '
-            'library is not installed; run: pip install boto3 '
-            '(it is intentionally not a core requirement)') from exc
+            'off-box backup is configured but the client '
+            'library is not installed; reinstall requirements '
+            '(boto3 is pinned there)') from exc
     box = cfg['offbox']
     client = boto3.client(
         's3', endpoint_url=box['endpoint'] or None,
@@ -485,12 +499,27 @@ def _default_offbox_transport(path: str, key: str, cfg: dict) -> None:
     client.upload_file(path, box['bucket'], key)
 
 
+def _waiver(cfg: dict, cfg_key: str, env_key: str) -> bool:
+    if cfg.get(cfg_key):
+        return True
+    return _truthy(os.environ.get(env_key, ''), False)
+
+
 def upload_offbox(path: str, cfg: dict,
                   transport: Optional[Callable] = None) -> dict:
     """Upload ``path`` (+ its metadata sidecar) off-box.
 
     ``transport(path, key, cfg)`` is injectable so tests use a fake
-    and never contact a real service."""
+    and never contact a real service.
+
+    Safety guards (pre-push audit, fail closed): a configured
+    endpoint must be https:// (refuse http unless the operator
+    sets SIEM_BACKUP_ALLOW_HTTP=1, e.g. a loopback-only storage
+    proxy), and the backup must be encrypted
+    (SIEM_BACKUP_ENCRYPTION_KEY set / .enc file) unless the
+    operator sets SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX=1. A refused
+    upload raises OpsError; the local backup still stands and the
+    caller alerts, exactly like any other off-box failure."""
     if offbox_partial(cfg):
         raise OpsError(
             'off-box backup is partially configured: set bucket, '
@@ -499,6 +528,26 @@ def upload_offbox(path: str, cfg: dict,
             'or unset all of them')
     if not offbox_configured(cfg):
         return {'configured': False, 'uploaded': []}
+    endpoint = (cfg['offbox'].get('endpoint') or '').strip()
+    if endpoint and not endpoint.lower().startswith('https://') \
+            and not _waiver(cfg, 'backup_allow_http',
+                            'SIEM_BACKUP_ALLOW_HTTP'):
+        raise OpsError(
+            'off-box backup endpoint is not https://; refusing '
+            'to upload a database backup over plaintext HTTP. '
+            'Use an https endpoint, or set '
+            'SIEM_BACKUP_ALLOW_HTTP=1 to waive this deliberately.')
+    encrypted = bool(cfg.get('backup_encryption_key')) or \
+        path.endswith(ENCRYPTED_SUFFIX)
+    if not encrypted and not _waiver(
+            cfg, 'backup_allow_plaintext_offbox',
+            'SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX'):
+        raise OpsError(
+            'off-box backup would upload an unencrypted database '
+            'backup; refusing. Set SIEM_BACKUP_ENCRYPTION_KEY, '
+            'or set SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX=1 to '
+            'waive this deliberately (the bucket then holds the '
+            'whole database in plaintext).')
     send = transport or _default_offbox_transport
     prefix = cfg['offbox']['prefix'].strip('/')
     uploaded = []
@@ -944,6 +993,10 @@ def retention_run(conn, cfg: dict,
                     conn.execute(
                         f'DELETE FROM rule_hits WHERE '
                         f'event_id IN ({marks})', ids)
+                if table_exists('detection_queue'):
+                    conn.execute(
+                        f'DELETE FROM detection_queue WHERE '
+                        f'event_row_id IN ({marks})', ids)
                 return conn.execute(
                     f'DELETE FROM events WHERE id IN ({marks})',
                     ids).rowcount
@@ -1041,6 +1094,32 @@ def _model_info(path: str, kind: str) -> dict:
     return info
 
 
+def detection_queue_counts(conn, now=None) -> dict:
+    """Pending/failed/done detection-queue depth (pre-push audit
+    visibility). Missing table (unmigrated DB) reads as zeros."""
+    now = now or datetime.now(timezone.utc)
+    counts = {'pending': 0, 'failed': 0, 'done': 0,
+              'oldest_pending_at': None,
+              'oldest_pending_age_seconds': None}
+    try:
+        for row in conn.execute(
+                'SELECT status, COUNT(*) n FROM detection_queue '
+                'GROUP BY status'):
+            if row[0] in counts:
+                counts[row[0]] = row[1]
+        oldest = conn.execute(
+            "SELECT MIN(created_at) FROM detection_queue "
+            "WHERE status='pending'").fetchone()[0]
+        counts['oldest_pending_at'] = oldest
+        oldest_ts = _parse_iso(oldest)
+        if oldest_ts:
+            counts['oldest_pending_age_seconds'] = int(
+                (now - oldest_ts).total_seconds())
+    except sqlite3.OperationalError:
+        pass
+    return counts
+
+
 def collect_status(conn, cfg: dict,
                    now: Optional[datetime] = None,
                    worker_states: Optional[dict] = None) -> dict:
@@ -1124,6 +1203,12 @@ def collect_status(conn, cfg: dict,
                 (now - oldest_ts).total_seconds())
     except sqlite3.OperationalError:
         pass
+    detection_queue = detection_queue_counts(conn, now=now)
+    if detection_queue['failed']:
+        reasons.append(
+            f"detection queue has {detection_queue['failed']} "
+            'failed row(s); those events were accepted but never '
+            'detected on')
     leases = {}
     try:
         for row in conn.execute(
@@ -1186,6 +1271,7 @@ def collect_status(conn, cfg: dict,
             'verify_max_age_days': cfg['verify_max_age_days'],
         },
         'outbox': outbox,
+        'detection_queue': detection_queue,
         'geo': geo,
         'models': {
             'ai': _model_info(cfg['ai_model_path'], 'ai'),

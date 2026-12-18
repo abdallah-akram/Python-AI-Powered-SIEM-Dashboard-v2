@@ -15,13 +15,21 @@ Model, in one place so the web layer stays thin:
   with a per-code 128-bit salt is the right tool (a slow KDF would
   only add a denial-of-service lever on the login path).
 - ``SIEM_REQUIRE_MFA=off|admin|admin_analyst|all`` (default
-  ``off``) decides which roles must enrol. Enforcement happens
+  ``admin`` since v4 Phase 5) decides which roles must enrol. An
+  unrecognised value is a startup/config error (fail closed): a
+  typo must never silently turn the requirement off.
+  The requirement only bites when ``SIEM_ENCRYPTION_KEY`` is
+  configured (enrolment is impossible without it, and locking out
+  the only Admin helps nobody); the app warns loudly and treats
+  the requirement as off until the key is set. An existing Admin
+  with the key set is forced through enrolment after password
+  success, never locked out. Enforcement happens
   after password success in the web layer: a required user without
   MFA gets a pending-enrolment session that can reach nothing but
   enrolment and logout; a user with MFA (required or voluntary)
-  must pass the challenge to complete login. With the default
-  ``off`` and no enrolment, login is exactly as before Phase 8, so
-  an upgrade can never lock out the only Admin by itself.
+  must pass the challenge to complete login. Setting
+  ``SIEM_REQUIRE_MFA=off`` explicitly restores password-only login
+  for unenrolled users.
 - Verification is rate-limited per user AND per source IP
   (failures in a sliding window, persisted so restarts do not
   reset the counter) and replay-proof: the matched time-step
@@ -71,8 +79,8 @@ class MfaError(ValueError):
 def resolve_config(overrides: Optional[dict] = None) -> dict:
     """Effective MFA config: explicit overrides, then environment,
     then safe defaults. An unrecognised ``SIEM_REQUIRE_MFA`` value
-    falls back to ``off`` (never lock everyone out over a typo)
-    and is flagged via ``require_valid`` so the app can warn."""
+    raises MfaError (fail closed at startup/config time) instead
+    of silently disabling the requirement."""
     overrides = overrides or {}
 
     def pick(key, default):
@@ -89,11 +97,17 @@ def resolve_config(overrides: Optional[dict] = None) -> dict:
             return default
         return max(minimum, min(maximum, value))
 
-    raw_mode = str(pick('SIEM_REQUIRE_MFA', 'off')).strip().lower()
+    raw_mode = str(pick('SIEM_REQUIRE_MFA', 'admin')).strip().lower()
+    if raw_mode not in REQUIRE_MODES:
+        raise MfaError(
+            f'SIEM_REQUIRE_MFA={raw_mode!r} is not one of '
+            'off/admin/admin_analyst/all; refusing to start with '
+            'an MFA requirement that would silently be off. Fix '
+            'the value (use off to disable deliberately).')
     return {
-        'require': raw_mode if raw_mode in REQUIRE_MODES else 'off',
+        'require': raw_mode,
         'require_raw': raw_mode,
-        'require_valid': raw_mode in REQUIRE_MODES,
+        'require_valid': True,
         'stepup_minutes': pick_int('SIEM_STEPUP_MINUTES', 10, 1, 120),
         'max_attempts': pick_int('SIEM_MFA_MAX_ATTEMPTS', 5, 1, 50),
         'window_minutes': pick_int(
@@ -153,7 +167,8 @@ def status_map(conn) -> dict:
 
 # ---------------------------------------------------------- enrolment
 def begin_enrollment(conn, user, encryption_key: str,
-                     issuer: str, now_ts: Optional[float] = None):
+                     issuer: str, now_ts: Optional[float] = None,
+                     previous_keys=None):
     """Start (or restart) enrolment. Returns ``(secret, uri)`` for
     the one-time display; only ciphertext is stored. Caller
     commits and audits (without the secret)."""
@@ -167,7 +182,8 @@ def begin_enrollment(conn, user, encryption_key: str,
     secret = pyotp.random_base32()
     try:
         secret_enc = secretbox.encrypt_text(
-            secret, encryption_key, 'MFA secrets')
+            secret, encryption_key, 'MFA secrets',
+            previous=previous_keys)
     except secretbox.SecretBoxError as exc:
         raise MfaError(str(exc)) from exc
     conn.execute(
@@ -224,7 +240,8 @@ def _new_recovery_codes(conn, user_id: int,
 
 
 def confirm_enrollment(conn, user, code: str, encryption_key: str,
-                       now_ts: Optional[float] = None) -> list:
+                       now_ts: Optional[float] = None,
+                       previous_keys=None) -> list:
     """Activate a pending enrolment after a valid code; returns
     the 10 recovery codes (shown once). Caller commits/audits."""
     now_ts = time.time() if now_ts is None else now_ts
@@ -242,7 +259,8 @@ def confirm_enrollment(conn, user, code: str, encryption_key: str,
             'a fresh secret.')
     try:
         secret = secretbox.decrypt_text(
-            row['pending_secret_enc'], encryption_key, 'MFA secret')
+            row['pending_secret_enc'], encryption_key, 'MFA secret',
+            previous=previous_keys)
     except secretbox.SecretBoxError as exc:
         raise MfaError(str(exc)) from exc
     matched = _matched_counter(
@@ -319,7 +337,8 @@ def _consume_recovery_code(conn, user_id: int, code: str,
 
 def verify(conn, user_id: int, code: str, encryption_key: str,
            ip: str, cfg: dict,
-           now_ts: Optional[float] = None) -> dict:
+           now_ts: Optional[float] = None,
+           previous_keys=None) -> dict:
     """Verify a TOTP or recovery code. Returns
     ``{'ok', 'method', 'error', 'rate_limited'}``; the caller
     commits and audits (never the code). A correct code is refused
@@ -336,14 +355,14 @@ def verify(conn, user_id: int, code: str, encryption_key: str,
     if rate_limited(conn, user_id, ip, cfg, now_ts):
         result['rate_limited'] = True
         result['error'] = (
-            'Too many MFA attempts; wait and retry. / محاولات '
-            'كثيرة؛ انتظر ثم حاول مرة أخرى.')
+            'Too many MFA attempts; wait and retry.')
         return result
     cleaned = (code or '').replace(' ', '')
     if len(cleaned) == 6 and cleaned.isdigit():
         try:
             secret = secretbox.decrypt_text(
-                row['secret_enc'], encryption_key, 'MFA secret')
+                row['secret_enc'], encryption_key, 'MFA secret',
+                previous=previous_keys)
         except secretbox.SecretBoxError:
             # Broken/rotated key: honest state, not a user failure,
             # so it does not burn the rate-limit budget. Recovery
