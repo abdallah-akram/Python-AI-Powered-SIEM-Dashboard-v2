@@ -1,5 +1,10 @@
 # Implementation report — Dashboard v2 (Part A)
 
+> **Historical document — superseded by v4.** Kept as an audit
+> trail; counts, page lists and behaviour described here are as of
+> the version named in the title, not current. For current state
+> see `README.md`, `docs/PLAN_V4.md` and `docs/DECISIONS.md`.
+
 Built 2026-12-16 as a brand-new repository, separate from the original
 `Python-AI-Powered-SIEM` (which was not modified). Fresh code written for
 this repo; the original dashboard's structure (Live Real-Time SOC, Unified

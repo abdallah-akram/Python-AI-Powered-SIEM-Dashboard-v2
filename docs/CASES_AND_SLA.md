@@ -1,4 +1,4 @@
-# Cases, SLA, assets and silence detection (v3 Phase 7, lifecycle v4 Phase 3)
+# Cases, SLA, assets and silence detection (v4 lifecycle)
 
 ## Lifecycle (v4 Phase 3)
 
@@ -185,8 +185,9 @@ during deploys and outages; observing first is deliberate.
 
 - **Auto-resolve**: when events/heartbeat for the service
   resume (checked on ingest and by the periodic check), the
-  open silence incident moves to CONTAINED with an explanatory
-  system note. Nothing was blocked.
+  open silence incident moves to **Resolved** (classification:
+  Benign True Positive) with an explanatory system note. Nothing
+  was blocked.
 - **Maintenance windows**: Admin-defined (target, optional
   service — empty means all services — start, end, reason;
   audited) suppress opening silence incidents inside the

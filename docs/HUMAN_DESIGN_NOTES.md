@@ -1,5 +1,12 @@
 # Human design notes (v5)
 
+> **Historical document — superseded by v4.** This describes the
+> solid-design experiment, which the owner rejected; the final UI
+> keeps the glass design: exact v3 design, icons and cards in v4
+> charcoal/cyan colours with organised text. See `DESIGN.md`
+> (final sections) and `docs/DECISIONS.md` #52. Do not implement
+> the solid panels described below.
+
 Why v5 changed the surface but kept the layout: the v3/v4 dashboard worked,
 but it read as machine-made. Aurora blobs, glow on every chart, gradient
 buttons, coloured icon tiles, all-caps micro-labels, huge radii and a

@@ -1,5 +1,10 @@
 # Competitor SOC dashboard notes (v4 research, 2026-12-16)
 
+> **Historical document — superseded by v4.** Kept as an audit
+> trail; counts, page lists and behaviour described here are as of
+> the version named in the title, not current. For current state
+> see `README.md`, `docs/PLAN_V4.md` and `docs/DECISIONS.md`.
+
 Research for making the Live page feel like a real SOC product. Sources are
 vendor documentation where available; patterns were adopted only where this
 dashboard has real data to feed them.

@@ -1,5 +1,10 @@
 # SIEM Dashboard v3 — plan, recon and progress log
 
+> **Historical document — superseded by v4.** Kept as an audit
+> trail; counts, page lists and behaviour described here are as of
+> the version named in the title, not current. For current state
+> see `README.md`, `docs/PLAN_V4.md` and `docs/DECISIONS.md`.
+
 Local-only build on top of commit `2be7da9`. Nothing is pushed, uploaded or
 deployed from this work; the operator decides when to upload. Generic service
 types only (`frontend/graphql/database/storage/payment/tts/stt`); no vendor,

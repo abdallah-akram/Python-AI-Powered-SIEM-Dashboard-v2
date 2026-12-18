@@ -1,9 +1,15 @@
 # PLAN V4 — improvement programme progress log
 
-Local-only programme on branch `siem-improvements`, from checkpoint
+Programme on branch `siem-improvements`, from checkpoint
 `pre-v4-checkpoint` (`aadb8b3`). Baseline stated at handover: 342 tests
-passing. Nothing in this programme is pushed, uploaded or deployed by
-the implementing agent; commits are local until the owner decides.
+passing. **Final state: merged to GitHub `main` via PR #1 (merge
+commit `6f7717e`), schema v14, 428 tests.** The per-phase sections
+below are the progress log as written at the time (including their
+then-true "local only / not pushed" status lines); the final section
+at the end of this file records the audit, restyle and merge that
+supersede those status lines. Deployment/redeploy remains the
+owner's decision, with the `/data` volume and unchanged
+`SIEM_SECRET_KEY` prerequisites.
 
 ## Phase 2 — UI/UX (2026-12-18)
 
@@ -670,3 +676,54 @@ sets the plaintext waiver (`tests/test_phase9.py`).
 - SSE caps, the ingest failure bucket and the telemetry cache
   are per process; multi-worker deployments get per-worker
   bounds, as documented above.
+
+## Final state — audit, restyle, merge to main (2026-12-18)
+
+- **Pre-push audit: PASS WITH WARNINGS.** The two High findings were
+  fixed in `37cb82b` ("Pre-push audit fixes", detailed above):
+  (1) incident-lifecycle optimistic locking — a stale transition is
+  rejected instead of silently overwriting classification,
+  explanation or `resolved_at`; (2) AI model artifacts are
+  HMAC-SHA256 signed (key derived from `SIEM_SECRET_KEY`, else
+  `SIEM_ENCRYPTION_KEY`), and unsigned legacy artifacts are refused
+  when a signing key is configured. The remaining warnings are the
+  documented limitations below, accepted for this release.
+- **Exact-design restyle** (owner-directed, design only — no
+  behaviour change): `3e6d4cf` restored the v3 card design in v4
+  colours, `e1489c9` gave stat cards the old KPI card shape in v4
+  colours, and `9d9b2b0` restored the exact v3 design and icons in
+  v4 charcoal/cyan colours with organised text. Grouped navigation,
+  English-only text and all v4 pages/functionality are unchanged;
+  see the final sections of `DESIGN.md` and decision #52.
+- **Merged to `main` via PR #1, merge commit `6f7717e`.** Final
+  numbers: **428 tests**, schema **v14**, 73-rule catalog
+  (Enabled/Monitor/Disabled), grouped nav
+  Monitor/Investigate/Detect/Manage/System, lifecycle
+  New → Acknowledged → Investigating → Resolved → Closed with
+  classification + required explanation, OWASP
+  suspicious/attempt/confirmed, MITRE coverage page,
+  analytics/data-quality, AI Monitor-by-default with HMAC-signed
+  artifacts and lab isolation, and Incident Risk / Security
+  Visibility / Detection Health / Overall Posture as separate
+  scores with Insufficient Security Visibility honesty.
+- **Redeploy prerequisites (unchanged):** persistent volume at
+  exactly `/data` before redeploying, `SIEM_SECRET_KEY` unchanged,
+  `SIEM_ENCRYPTION_KEY` set only when ready for forced Admin MFA
+  enrolment, internal SMTP relays named in
+  `SIEM_SMTP_ALLOWED_HOSTS`. Behaviour changes on upgrade (S3
+  backup https+encryption required, MFA enrolment asks password,
+  invalid `SIEM_REQUIRE_MFA` fails startup, unsigned legacy model
+  refused when a signing key is configured) are listed in the
+  README "Behaviour changes in v4" section.
+- **Honest limitations carried into v4:** no precision/recall/F1
+  without ground truth; one API key per target (instant rotation
+  kill, no scopes/expiry); `event_id` uniqueness is global, not
+  per-target; AI artifact still contains a pickle (HMAC-signed;
+  data-directory write access is code execution) and the
+  statistical artifact is SHA-256 only; audit checkpoints unsigned
+  unless `SIEM_AUDIT_CHECKPOINT_KEY` is set; SQLite, one instance
+  per database, detection synchronous after durable accept; SSE
+  caps / ingest failure bucket / telemetry display cache are per
+  process; retention default off by design; thresholds are
+  env-at-import with no runtime editor; tested MITRE coverage only
+  from pipeline self-test evidence.

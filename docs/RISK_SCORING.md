@@ -15,7 +15,7 @@ Every incident/hit passes through the single detection choke point
 (`detection._upsert_incident`), so all current and future rules
 contribute without per-rule plumbing:
 
-- **Enforce-mode incidents** write real points (`shadow=0`).
+- **Enabled-rule incidents** write real points (`shadow=0`).
 - **Monitor-mode shadow hits** write shadow points (`shadow=1`).
   They are shown separately (leaderboard + contributors) for tuning
   and **never** count toward the alerting score or open incidents.
@@ -82,8 +82,8 @@ A `risk_threshold` incident opens when either:
 There is **one open risk incident per entity + target**: further
 crossings update it (severity never downgrades; `risk_score` keeps
 the peak clamped to 100, while the reasons show the current decayed
-score). After an analyst closes it (**CONTAINED** or
-**FALSE_POSITIVE**), a later crossing opens a fresh incident.
+score). After an analyst closes it (lifecycle **Closed**, any
+classification), a later crossing opens a fresh generation.
 Creation and severity escalation notify through the Phase 3 outbox
 like any incident; messages carry no usernames or IPs. Severity:
 critical at ≥ 1.5× threshold, high at ≥ threshold (or ≥

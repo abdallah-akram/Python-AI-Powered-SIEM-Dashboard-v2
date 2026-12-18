@@ -1,4 +1,4 @@
-# Operations: backups, retention, status, shutdown (v3 Phase 9)
+# Operations: backups, retention, status, shutdown
 
 Everything stateful lives under one data directory (`/data` in
 Docker): database, `models/`, `backups/`, `geoip/`, and optionally

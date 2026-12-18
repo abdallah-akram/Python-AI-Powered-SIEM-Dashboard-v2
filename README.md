@@ -12,6 +12,19 @@ SQLite (WAL), scikit-learn, gunicorn/waitress, Docker. English guides live in
 `docs/` (API access, operations, always-on hosting). The application
 and user-facing documentation are English-only.
 
+**Current release: v4** (merged to `main` via PR #1, merge commit
+`6f7717e`; database schema v14; 428 tests). v4 added grouped
+navigation (Monitor / Investigate / Detect / Manage / System), a
+73-rule detection catalog with Enabled / Monitor / Disabled states and
+telemetry-honesty labelling, the incident lifecycle below, OWASP
+evidence states, a MITRE ATT&CK coverage page, analytics/data-quality
+pages, AI Monitor-by-default with HMAC-signed model artifacts and
+lab/production isolation, four separate scores (Incident Risk,
+Security Visibility, Detection Health, Overall Posture), and an
+English-only UI. The visual design is the exact v3 design, icons and
+cards in v4 charcoal/cyan colours with organised text (see
+`DESIGN.md`).
+
 > Only monitor sites you own or have written permission to monitor.
 
 ## Screenshots
@@ -41,6 +54,16 @@ evidence, and filters.
 **Targets** — register a site, get its API key once, rotate or revoke it.
 
 ![Targets](docs/images/targets.png)
+
+**Detection rules** — the 73-rule catalog with Enabled / Monitor /
+Disabled states and Insufficient Telemetry labelling.
+
+![Detection rules](docs/images/detection-rules.png)
+
+**Notifications** — telegram / webhook / email channels, grouped by
+kind, with delivery log and escalation.
+
+![Notifications](docs/images/notifications.png)
 
 **Sign in** — every page requires a signed-in session; there is no default
 account or password.
@@ -80,9 +103,13 @@ your website / service
    patterns, a statistical baseline detector and an Isolation
    Forest AI anomaly model. Matches become incidents with a risk
    score, MITRE label and a plain English explanation.
-5. An **analyst triages** each incident (open / investigating / contained /
-   false positive) with notes and history. Every action lands in an
-   append-only audit log.
+5. An **analyst triages** each incident through the lifecycle
+   **New → Acknowledged → Investigating → Resolved → Closed**;
+   resolving requires a classification (False Positive / Benign True
+   Positive / Confirmed Security Incident) and an explanation, and
+   transitions are optimistic-locked so a stale form cannot overwrite
+   another analyst's decision. Notes and history are kept, and every
+   action lands in an append-only audit log.
 
 ### Actor IP (`source_ip`) vs ingest IP
 
@@ -131,8 +158,10 @@ from the authenticated key. Passwords are never sent or stored.
   password success — the pending state reaches only enrolment/logout —
   and users with MFA must pass the code challenge to complete login.
   Codes are replay-proof and rate-limited per user and per IP.
+  Voluntary enrolment asks for the current password first (forced
+  enrolment after a successful password login is unchanged).
   Sensitive actions (API-key create/rotate/revoke, user management,
-  notification-channel create/test/delete, rule promote/demote, asset
+  notification-channel create/test/delete, rule state changes, asset
   confirm/edit, maintenance windows) need a fresh code within
   `SIEM_STEPUP_MINUTES` (default 10) when the actor has MFA; disabling
   MFA or regenerating recovery codes always needs password + fresh
@@ -215,8 +244,11 @@ from the authenticated key. Passwords are never sent or stored.
   (default 14 days, optional single target), excludes synthetic events
   and events tied to open/contained incidents, and records who/when/
   window/counts/threshold in `training_runs` plus the audit log. No
-  label column, label-leaking fields excluded, SHA-256-verified artifact
-  (tamper = refused and audited), threshold at the 98th percentile of
+  label column, label-leaking fields excluded, HMAC-SHA256-signed
+  artifact (key derived from `SIEM_SECRET_KEY`, else
+  `SIEM_ENCRYPTION_KEY`; tamper or an unsigned legacy artifact when a
+  signing key is configured = refused and audited; the plain SHA-256
+  alone is only a corruption check), threshold at the 98th percentile of
   baseline scores, contamination `SIEM_AI_CONTAMINATION` (default
   0.02, bounded 0.001-0.25) shown separately. Training gates have an
   absolute floor (100 events / 1 day) that no environment value can go
@@ -265,7 +297,10 @@ from the authenticated key. Passwords are never sent or stored.
   dedup and rate caps; a broken channel never blocks ingest, and
   every attempt lands in the delivery log. Webhook URLs must be
   https and resolve only to public addresses, re-checked at send
-  time (SSRF guard). See `docs/NOTIFICATIONS.md`.
+  time (SSRF guard). SMTP hosts get the same guard: public host +
+  TLS required, dialled by pinned IP; a deliberate internal relay
+  must be named exactly in `SIEM_SMTP_ALLOWED_HOSTS`. See
+  `docs/NOTIFICATIONS.md`.
 - **Geo/ASN enrichment + IP reputation** — optional local MMDB
   database files under `<data dir>/geoip/` (refreshed by the
   `geoip-update` CLI, credentials from the environment only,
@@ -298,7 +333,8 @@ from the authenticated key. Passwords are never sent or stored.
   `SIEM_RISK_THRESHOLD` (default 100) or showing
   `SIEM_RISK_TECHNIQUES_24H` (default 3) distinct MITRE techniques
   in 24h for one user/IP opens one `risk_threshold` incident per
-  entity + target (reopens after CONTAINED/FALSE_POSITIVE),
+  entity + target (a later crossing after the incident is Closed
+  opens a fresh generation),
   notifying through the same outbox. The Overview **Top risky
   entities** leaderboard and each risk incident's **Why this
   score** contributor list show exactly which signals produced the
@@ -324,8 +360,8 @@ from the authenticated key. Passwords are never sent or stored.
 - **Cases, SLA, assets, silence detection** — every incident is
   also a case: priority P1–P4 derived from severity (editable),
   assignee (must be able to see the target), lifecycle stamps
-  (first evidence / detected / acknowledged / contained /
-  resolved), SLA ack/resolve dues frozen at creation
+  (first evidence / detected / acknowledged / resolved / closed),
+  SLA ack/resolve dues frozen at creation
   (critical 15m/4h, high 1h/24h, medium 4h/3d, low 1d/7d, all
   env-configurable), reopen counting, an evidence snapshot
   captured at creation (older incidents show current evidence,
@@ -374,14 +410,40 @@ from the authenticated key. Passwords are never sent or stored.
   MTTR, top risky entities, silent sources and backup/model
   health. Each item is env-toggleable; nothing blocks
   automatically. See `docs/DIFFERENTIATORS.md`.
-- **Dashboard** — dark glass SOC identity, Live overview with KPIs and
-  per-target connection health, unified incidents with server-side
-  search/filter + pagination, incident timeline + redacted evidence +
-  triage with history, events search/filter, Admin target management,
-  analyst audit log (append-only, enforced by DB triggers),
-  formula-injection-safe CSV export and stdlib PDF export, authenticated
-  SSE live stream with visible disconnect state, honest empty states,
-  mobile-usable.
+- **OWASP + MITRE honesty** — web-attack findings carry an evidence
+  state (**suspicious / attempt / confirmed**; never "confirmed"
+  without evidence) with the famous vulnerability name and a simple
+  explanation. The **MITRE ATT&CK** page separates observed
+  techniques from rule coverage, tested coverage (only from pipeline
+  self-test evidence) and gaps, with associated rules, required
+  telemetry and last-observed times. Rules, OWASP and MITRE views all
+  label **Insufficient Telemetry** when the required event
+  types/fields have never been received — blind is never shown as
+  operational or safe. See `docs/OWASP_COVERAGE.md`.
+- **Four separate scores** — **Incident Risk**, **Security
+  Visibility**, **Detection Health** and **Overall Posture** are
+  documented formulas with visible factors, never blended into one
+  opaque number and never a probability. With no targets, no
+  telemetry, or only stale telemetry the overview shows an explicit
+  **Insufficient Security Visibility** alert (risk 0 means "not
+  watching", not "safe") and withholds the posture score. See
+  `docs/ANALYTICS.md` and `docs/RISK_SCORING.md`.
+- **Dashboard** — exact v3 design, icons and cards in v4
+  charcoal/cyan colours with organised text; grouped sidebar
+  navigation — **Monitor** (Overview, Events, Incidents, Weekly
+  digest), **Investigate** (Entities, Cases, Threat Intelligence),
+  **Detect** (Detection Rules, AI Anomaly Detection, MITRE ATT&CK,
+  Honeytokens), **Manage** (Targets, Assets, Users and Roles,
+  Account security), **System** (Data Sources, Enrichment,
+  Notifications, Audit Logs, System Health, Self-test, Lab) — plus
+  the Analytics page. Live overview with KPIs and per-target
+  connection health, unified incidents with server-side
+  search/filter + keyset pagination, incident timeline + redacted
+  evidence + lifecycle triage with history, events search/filter,
+  Admin target management, analyst audit log (append-only, enforced
+  by DB triggers), formula-injection-safe CSV export and stdlib PDF
+  export, authenticated SSE live stream with visible disconnect
+  state, honest empty states, mobile-usable. English-only UI.
 - **Persistence that survives updates** — one data directory
   (`SIEM_DATA_DIR`, `/data` in Docker) holds the database, models and
   backups; attach a persistent volume there and redeploys keep the admin
@@ -423,6 +485,16 @@ models and backups survive rebuilds and redeploys. Set `SIEM_SECRET_KEY`
 create yourself — there is no committed `.env` example with real values,
 and no default secret. On first start with zero users the dashboard
 redirects to `/setup` so you create the first Admin yourself.
+
+**Before any redeploy of an existing deployment:** attach the
+persistent volume at exactly `/data` first, keep `SIEM_SECRET_KEY`
+**unchanged** (sessions and signed model artifacts depend on it), set
+`SIEM_ENCRYPTION_KEY` only when ready for forced Admin MFA enrolment
+(`SIEM_REQUIRE_MFA` defaults to `admin` and is enforced once the key
+is set), and name any deliberate internal SMTP relay in
+`SIEM_SMTP_ALLOWED_HOSTS` or private-host email channels stop
+delivering. See [Behaviour changes in v4](#behaviour-changes-in-v4)
+and [Persistence & backups](#persistence--backups).
 
 ### Local Python
 
@@ -564,11 +636,56 @@ automatically once a day after the backup (per-class overrides
 `SIEM_RETENTION_*_DAYS`, optional `SIEM_ARCHIVE_DIR` JSONL.gz
 export). Full guide: `docs/OPERATIONS.md`.
 
+## Behaviour changes in v4
+
+Read this before upgrading an existing deployment:
+
+- **Off-box (S3-compatible) backup upload** now requires an
+  **https endpoint and an encrypted backup**. Plaintext/http uploads
+  are refused (with an alert; the local backup still stands) unless
+  explicitly waived with `SIEM_BACKUP_ALLOW_HTTP=1` /
+  `SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX=1`. Set
+  `SIEM_BACKUP_ENCRYPTION_KEY` instead of waiving where possible.
+- **MFA enrolment asks for the current password** (voluntary
+  enrolment; forced enrolment after password login is unchanged).
+  `SIEM_REQUIRE_MFA` defaults to `admin`, enforced once
+  `SIEM_ENCRYPTION_KEY` is set — setting that key therefore starts
+  forced Admin enrolment. An **invalid `SIEM_REQUIRE_MFA` value fails
+  startup** (fail closed); it never silently turns the requirement
+  off. Use `off` to disable deliberately.
+- **Unsigned legacy AI model artifacts are refused** when a signing
+  key is configured (`SIEM_SECRET_KEY`, else `SIEM_ENCRYPTION_KEY`):
+  artifacts are HMAC-SHA256 signed, scoring fails open to the other
+  detectors, and the refusal is audited. Retrain or re-promote after
+  rotating the signing secret. With no key configured, legacy
+  hash-only behaviour applies with a logged warning.
+- **SMTP is SSRF-guarded**: public host + TLS required, dialled by
+  pinned IP. Private/internal relays stop delivering unless named
+  exactly in `SIEM_SMTP_ALLOWED_HOSTS`.
+- **AI anomaly rule is Monitor by default** on fresh deployments
+  (existing production models are grandfathered once, audited); an
+  Admin promotes it to Enabled explicitly. Rule states are
+  Enabled / Monitor / Disabled; Disabled rules do not fire.
+- **Incident lifecycle** is New → Acknowledged → Investigating →
+  Resolved → Closed with required classification + explanation;
+  legacy dispositions are migrated (OPEN → New/Acknowledged,
+  INVESTIGATING → Investigating, CONTAINED/FALSE_POSITIVE → Closed
+  with the matching classification; no explanations are fabricated).
+- **English-only** UI, notifications and documentation. Historical
+  bilingual stored records are presented English-only; stored data
+  and analyst notes are not modified.
+- **Secure cookie + HSTS auto-on** when `SIEM_DOMAIN` or an https
+  `SIEM_PUBLIC_URL` is set (`SIEM_COOKIE_SECURE=0` is the explicit
+  plain-http dev override).
+- Schema migrates additively to **v14** through the pre-migration
+  safety backup; a database newer than the build is refused.
+  Ingest contract and connector compatibility are unchanged.
+
 ## Configuration
 
 | Variable | Meaning |
 |---|---|
-| `SIEM_SECRET_KEY` | Session signing secret. Required; set a long random value, keep it stable across updates. |
+| `SIEM_SECRET_KEY` | Session signing secret and AI model-artifact HMAC signing key. Required; set a long random value and keep it **unchanged** across updates/redeploys (changing it resets sessions and invalidates signed artifacts until retrain/re-promote). |
 | `SIEM_DATA_DIR` | Single persistent data directory (database, models, backups). `/data` in Docker, `./data` locally. |
 | `SIEM_DB_PATH` | Explicit database path; overrides `SIEM_DATA_DIR`. |
 | `SIEM_HOST` / `SIEM_PORT` | Bind address/port. Default `127.0.0.1:5000`; anything else logs a loud warning. |
@@ -594,8 +711,8 @@ export). Full guide: `docs/OPERATIONS.md`.
 | `SIEM_AI_CONTAMINATION` | Isolation Forest contamination (training parameter). Default `0.02`, bounded `0.001`-`0.25`; out-of-bounds falls back to `0.02`. |
 | `SIEM_LAB_MODEL_PATH` / `SIEM_LAB_AI_MODEL_PATH` | Isolated lab artifact paths. Default: `lab/` sibling of the production artifact. Lab training never writes production paths. |
 | `SIEM_MODEL_STALE_DAYS` | Model age (days) after which a staleness warning shows. Default `30`. |
-| `SIEM_RULE_MONITOR_DAYS` | Days a new detection rule stays in monitor (shadow) mode before an Admin may promote it to enforce. Default `7`; promotion is always an explicit Admin action, never automatic. |
-| `SIEM_ENCRYPTION_KEY` | Fernet key encrypting notification-channel secrets and MFA (TOTP) secrets. Required only when channels or MFA enrolment are used; saving/enrolment is refused without it. Generate: `python -m siem_dashboard.cli notify-keygen`. Keep stable across updates. |
+| `SIEM_RULE_MONITOR_DAYS` | Days a new detection rule stays in Monitor (shadow) state before an Admin may set it Enabled. Default `7`; state changes are always explicit Admin actions, never automatic. |
+| `SIEM_ENCRYPTION_KEY` | Fernet key encrypting notification-channel secrets and MFA (TOTP) secrets. Required when channels or MFA enrolment are used (saving/enrolment refused without it), and setting it enables forced Admin MFA enrolment under the default `SIEM_REQUIRE_MFA=admin`. Also the fallback AI-artifact signing key when `SIEM_SECRET_KEY` is unset. Generate: `python -m siem_dashboard.cli notify-keygen`. Keep stable across updates. |
 | `SIEM_PUBLIC_URL` | Public base URL for notification deep links. Falls back to `https://$SIEM_DOMAIN`, then to relative paths. |
 | `SIEM_NOTIFY_WORKER` | Delivery worker thread in the app process. Default `1`; `0` disables (use the `notify-run-once` CLI from cron). |
 | `SIEM_NOTIFY_MAX_ATTEMPTS` / `SIEM_NOTIFY_BACKOFF_BASE_SECONDS` / `SIEM_NOTIFY_BACKOFF_CAP_SECONDS` | Notification retry policy. Defaults `6` / `30` / `3600` (exponential backoff). |
@@ -625,12 +742,17 @@ export). Full guide: `docs/OPERATIONS.md`.
 | `SIEM_SILENCE_MULTIPLIER` | Silence threshold = expected heartbeat × this. Default `3`. |
 | `SIEM_ASSET_SEVERITY_FLOOR` | Severity floor for specified rules on very critical confirmed assets. Default `1`; `0` disables. |
 | `SIEM_ASSET_DEFAULT_HEARTBEAT_SECONDS` | Expected heartbeat for auto-discovered assets. Default `3600`. |
-| `SIEM_REQUIRE_MFA` | Who must enrol in TOTP MFA: `admin` (default), `off`, `admin_analyst` (recommended), `all`. Enforced only when `SIEM_ENCRYPTION_KEY` is set (forced enrolment, never lockout). Invalid values fall back to `off` with a startup warning. |
+| `SIEM_REQUIRE_MFA` | Who must enrol in TOTP MFA: `admin` (default), `off`, `admin_analyst` (recommended), `all`. Enforced only when `SIEM_ENCRYPTION_KEY` is set (forced enrolment, never lockout; without the key it is unenforced with a loud startup warning). An invalid value is a startup/config error (fail closed) — it never silently disables the requirement. |
 | `SIEM_ENCRYPTION_KEY_PREVIOUS` | Comma-separated retired encryption keys, decrypt-only, for rotation. |
 | `SIEM_SMTP_ALLOWED_HOSTS` | Exact SMTP hosts allowed to be internal/plaintext (deliberate relay exception). Default empty: SMTP must be public + TLS. |
 | `SIEM_LOGIN_IP_MAX_ATTEMPTS` | Per-IP login cap across usernames (spraying). Default `20` per 5 minutes. |
 | `SIEM_EXPORT_MAX_ROWS` | Incident CSV/PDF export row cap. Default `10000`; larger exports return 413. |
 | `SIEM_SSE_MAX_SECONDS` / `SIEM_SSE_POLL_SECONDS` | Live-stream lifetime cap / poll interval. Defaults `300` / `5`; clients reconnect. |
+| `SIEM_SSE_MAX_PER_USER` / `SIEM_SSE_MAX_TOTAL` | Concurrent live-stream caps (per process). Defaults `3` / `32`; excess streams get 503 with a poll fallback. |
+| `SIEM_BACKUP_ALLOW_HTTP` / `SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX` | Explicit waivers for the off-box backup guards. Unset (default) = https endpoint and encrypted backup required. |
+| `SIEM_DETECTION_DRAIN_SECONDS` | Background detection-queue drain interval. Default `30`. |
+| `SIEM_OVERVIEW_REFRESH_SECONDS` | Overview auto-refresh poll interval. Default `15`, clamped 5–300. |
+| `SIEM_RECENT_LIMIT` | Cap on detection window queries. Default `1000`. |
 | `SIEM_STEPUP_MINUTES` | Freshness window for the second-factor proof on sensitive actions. Default `10`. |
 | `SIEM_MFA_MAX_ATTEMPTS` / `SIEM_MFA_WINDOW_MINUTES` | Failed MFA code budget per user and per IP. Defaults `5` / `15`. |
 | `SIEM_MFA_PENDING_MINUTES` | Pending-login (password ok, code pending) lifetime. Default `10`. |
@@ -664,7 +786,7 @@ export). Full guide: `docs/OPERATIONS.md`.
 | Targets page | all + API-key management | assigned only, no keys | assigned only, no keys |
 | Assign targets to users, audit log | yes | no | no |
 | Global ingest counters | yes | no | no |
-| Model training, rule monitor/promote | yes | no | no |
+| Model training, rule Enabled/Monitor/Disabled | yes | no | no |
 | Notification channels | all + global channels | assigned targets, own channels | read-only, assigned targets |
 | Enrichment status + geo allowlist | yes | no (geo/reputation on assigned incidents, refresh allowed) | read-only on assigned incidents |
 | Entity pages + query syntax | all targets | assigned targets only | assigned targets only |
@@ -684,9 +806,28 @@ live stream.
 
 ## Honest limitations
 
-- Ingest and detection are synchronous and storage is SQLite: right-sized
-  for a few monitored properties on one instance, not a multi-node
-  cluster. Run exactly one dashboard instance per database.
+- Storage is SQLite and detection runs synchronously after the event
+  is durably accepted (detection-queue row committed first, retried
+  on failure/crash; queue depth is visible on System Health):
+  right-sized for a few monitored properties on one instance, not a
+  multi-node cluster. Run exactly one dashboard instance per
+  database. SSE caps, the ingest failure bucket and the 30-second
+  telemetry-availability display cache are per process.
+- **No precision/recall/F1 without ground truth**: the Analytics page
+  marks them unavailable rather than inventing numbers; rule quality
+  uses analyst verdicts (FP rate needs at least 5 decided
+  true/false-positive incidents). No automatic retraining or rule
+  promotion.
+- **One API key per target**, shown once, with instant rotation kill
+  and no scopes or expiry; `event_id` uniqueness is global, not
+  per-target. Changing either needs its own contract design.
+- The AI artifact is HMAC-signed, but it still contains a pickle:
+  data-directory write access remains code execution. The
+  statistical-baseline artifact uses a plain SHA-256 only (no pickle
+  payload). Audit checkpoints are unsigned unless
+  `SIEM_AUDIT_CHECKPOINT_KEY` is set. Thresholds are
+  environment-at-import (documented per rule in the catalog); there
+  is no runtime threshold editor.
 - The AI anomaly model must be trained on a clean live baseline (Admin
   Training page or `train-ai` CLI) before it flags anything; until then
   the dashboard says so. Training refuses on too little data rather
@@ -739,7 +880,7 @@ live stream.
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-411 tests cover ingest authentication/replay/idempotency, actor
+428 tests cover ingest authentication/replay/idempotency, actor
 `source_ip` validation and fallback, persistence across a simulated
 redeploy (admin, target, API key and events survive; `/setup` stays
 closed), backup/restore safety, detection rules, OWASP patterns, service
@@ -798,8 +939,12 @@ honesty states, lab/production AI isolation and validated promotion,
 score formulas, Analytics/data-quality counters, SMTP SSRF guard,
 DB-backed rate limiting, durable detection queue, security-default
 cookies/MFA, key rotation, keyset pagination, export caps, and
-schema v11–v14 migrations on disposable copies),
-RBAC/CSRF and the audit log.
+schema v11–v14 migrations on disposable copies), the pre-push audit
+fixes (lifecycle optimistic locking, HMAC-signed AI artifacts with
+legacy-artifact refusal, telemetry-cache and SSE caps, detection-queue
+drain/visibility, MFA fail-closed config and enrolment password,
+off-box backup https/encryption guards, connector redirect/host
+checks, newer-schema refusal), RBAC/CSRF and the audit log.
 
 ## Documentation
 
@@ -819,8 +964,7 @@ RBAC/CSRF and the audit log.
   sharing rules, indexes.
 - `docs/CASES_AND_SLA.md` — case
   fields, notes/links/export, SLA windows and breaches, assets,
-  severity floor, silence detection and maintenance windows
- .
+  severity floor, silence detection and maintenance windows.
 - `docs/OPERATIONS.md` — scheduled
   backups + rotation, encryption, off-box upload, verify-backup
   restore drill, Status page/API, graceful shutdown, retention
@@ -830,11 +974,14 @@ RBAC/CSRF and the audit log.
   Admin/CLI break-glass reset.
 - `docs/DIFFERENTIATORS.md` —
   cost-abuse, pipeline self-test, rule quality, tamper-evident
-  audit chain + checkpoints, web honeytokens, weekly digest
- .
-- `docs/PLAN_V4.md` — v4 improvement programme progress log.
-- `docs/SECURITY_REVIEW_V3.md` — every v3 route/table, authz
-  policy, data leaving the system, residual risks.
+  audit chain + checkpoints, web honeytokens, weekly digest.
+- `docs/PLAN_V4.md` — v4 improvement programme progress log,
+  including the pre-push audit, restyle commits and merge to `main`.
+- `docs/DECISIONS.md` — numbered decision log (current through v4).
+- `SECURITY.md` — security notes and go-live warnings.
+- `DESIGN.md` — binding design tokens and the v4 design record.
+- `docs/SECURITY_REVIEW_V3.md` — historical v3 security review
+  (superseded by v4; kept as an audit trail).
 - `docs/OWASP_COVERAGE.md` — OWASP Top 10 mapping and exact thresholds.
 - `docs/AI_ANOMALY.md` — Isolation Forest detector design and limits.
 - `docs/ANALYTICS.md` — detection quality, data-quality counters,
@@ -842,5 +989,7 @@ RBAC/CSRF and the audit log.
 - `docs/PARTB_INTEGRATION.md` — service adapters, per-service enablement
   and hardening checklists.
 - `docs/PART1_COMPLIANCE.md` — phase-by-phase Part 1 audit
-  (Done/Partial/Missing with evidence).
-- `docs/IMPLEMENTATION_REPORT.md` — original build report.
+  (Done/Partial/Missing with evidence; historical counts labelled).
+- `docs/PLAN_V3.md`, `docs/IMPLEMENTATION_REPORT.md`,
+  `docs/COMPETITOR_NOTES.md`, `docs/HUMAN_DESIGN_NOTES.md` —
+  historical records, superseded by v4 (see the banner in each).

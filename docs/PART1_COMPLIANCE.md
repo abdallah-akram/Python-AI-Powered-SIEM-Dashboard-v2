@@ -1,5 +1,11 @@
 # Part 1 compliance — dashboard + SIEM side only
 
+> Historical audit record (Part 1 through v3), kept for evidence.
+> Test counts and behaviour below are as of the phase named; the
+> current release is v4 (428 tests, schema v14 — see `README.md`
+> and `docs/PLAN_V4.md`). Rows that stated now-wrong current
+> instructions have been corrected in place and marked.
+
 Scope honoured throughout: **no Flask lab site, no real-website
 connector/shipper/plugin, no real database audit connection, no
 hosting/domain/deployment, no automatic blocking.** Part B stays
@@ -17,9 +23,9 @@ with an honest limit · **Missing** = not present.
 | Routes reachable without login listed | Done | Only `GET /health` (data-free) and `POST /api/v2/ingest` (API key + HMAC). Everything else: `login_required`/`role_required` in `siem_dashboard/app.py`; test `test_unauthenticated_rejected`, `test_sse_auth_and_snapshot`, `test_stats_endpoint_auth_and_shape` |
 | Bind address / `auth_enabled` | Done | Default `127.0.0.1`; non-localhost bind logs a loud warning (`main()`). There is no auth-disable flag at all in this repo, so auth cannot be switched off by config |
 | Dangerous UI actions | Done | Target create/rotate/revoke, audit log, lab actions are Admin-only server-side; triage/export Admin+Analyst; no `log_path`, no trust flags anywhere in the target form or handler |
-| Ingest routes / payload trust | Done | Single ingest route, no legacy route; payload `target_id`/`source_ip` ignored (test), XFF honoured only from `SIEM_TRUSTED_PROXIES` (test) |
+| Ingest routes / payload trust | Done | Single ingest route, no legacy route; payload `target_id` ignored (target comes from the key); actor `source_ip` accepted only after IPv4/IPv6 validation from the HMAC-authenticated connector, with the ingest connection address kept separately as `ingest_ip` (corrected in v4 docs — the original row said `source_ip` was ignored); XFF on the ingest connection honoured only from `SIEM_TRUSTED_PROXIES` (test) |
 | Redactor gaps | Done | `redactor.py` + `test_redactor_formats` (JSON, kv, JWT, Bearer/Basic, URL credentials, cookies, session ids) |
-| Size limits, CSV injection, model integrity, .gitignore | Done | 64 KB cap → 413 (test); CSV formula neutralisation (test); model SHA-256 verified, tamper refused (test); `.gitignore` covers `.env`, logs, DBs, models, backups, exports |
+| Size limits, CSV injection, model integrity, .gitignore | Done | 64 KB cap → 413 (test); CSV formula neutralisation (test); model artifact integrity verified, tamper refused (test; since the v4 pre-push audit the AI artifact is HMAC-SHA256 signed and unsigned legacy artifacts are refused when a signing key is configured); `.gitignore` covers `.env`, logs, DBs, models, backups, exports |
 
 ## Phase 1 — authentication and roles
 
@@ -77,9 +83,9 @@ with an honest limit · **Missing** = not present.
 
 | Requirement | Status | Evidence |
 |---|---|---|
-| Existing tests green + new coverage | Done | Full suite: see README test count (342 after Phase 10); `tests/test_part1.py` adds anomaly/tamper, guardrails/injection, SSE auth, events search, lab retrain/evaluate, PDF + role gate, append-only audit, lag/skew, retention, backup/restore |
+| Existing tests green + new coverage | Done | Full suite: see README test count (342 after Phase 10 at the time; 428 in v4); `tests/test_part1.py` adds anomaly/tamper, guardrails/injection, SSE auth, events search, lab retrain/evaluate, PDF + role gate, append-only audit, lag/skew, retention, backup/restore |
 | README + Part B deferred section | Done | README updated; Part B section retained |
-| Arabic guide update | Partial | The Arabic project guide is **not in this repo** (it lives with the original project), so it could not be updated here. This file is the Part 1 record to fold into it |
+| Arabic guide update | Superseded | Historical row: the application and documentation are English-only since v4 Phase 2 and the former Arabic guides were deleted (git history preserves them). No Arabic guide is maintained. |
 | No production claim beyond tested | Done | This document; Flask dev server, synchronous ingest, SQLite, and no load test remain explicit limits |
 
 ## Remaining honest gaps
@@ -103,7 +109,7 @@ The Part 1 gaps listed below were closed by the v3 build; this
 section supersedes the "Remaining honest gaps" where they
 conflict. Evidence: `docs/PLAN_V3.md` progress log per phase,
 `docs/DECISIONS.md`, `docs/SECURITY_REVIEW_V3.md`, full test
-suite (342 tests).
+suite (342 tests at the time; 428 in v4).
 
 | Capability | Status | Evidence |
 |---|---|---|

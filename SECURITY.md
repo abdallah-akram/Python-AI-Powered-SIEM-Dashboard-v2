@@ -1,4 +1,4 @@
-# Security notes — Dashboard v2
+# Security notes — Dashboard v2 (current release: v4, schema v14)
 
 - Monitor only websites you own or have written authorization to monitor.
 - The dashboard requires login for everything except API-key ingest and a
@@ -25,8 +25,11 @@
   signatures.
 - Log text is untrusted telemetry, never instructions to any explainer;
   incident severity is derived from facts (severity floor).
-- The system never blocks, locks out, or responds automatically. Triage
-  `CONTAINED` documents a human action.
+- The system never blocks, locks out, or responds automatically.
+  Resolving/closing an incident with a classification (False
+  Positive / Benign True Positive / Confirmed Security Incident)
+  and explanation documents a human decision; lifecycle transitions
+  are optimistic-locked against stale forms.
 - First run: with zero users the dashboard redirects to one-time
   `/setup` to create the first Admin. There is no default account or
   password in the repo. Complete setup immediately over HTTPS or an SSH
@@ -66,3 +69,15 @@
   host name. SMTP TLS is required. The only exception is an
   exact host named in `SIEM_SMTP_ALLOWED_HOSTS` for a deliberate
   internal relay.
+- AI model artifacts are HMAC-SHA256 signed (key derived from
+  `SIEM_SECRET_KEY`, else `SIEM_ENCRYPTION_KEY`); unsigned legacy
+  artifacts are refused when a signing key is configured. The
+  artifact still contains a pickle, so data-directory write access
+  is code execution. Keep `SIEM_SECRET_KEY` unchanged across
+  redeploys, and attach the persistent volume at `/data` before
+  redeploying or the deployment starts empty.
+- Off-box backup upload requires an https endpoint and an encrypted
+  backup; plaintext/http is refused unless explicitly waived
+  (`SIEM_BACKUP_ALLOW_HTTP=1` /
+  `SIEM_BACKUP_ALLOW_PLAINTEXT_OFFBOX=1`). Voluntary MFA enrolment
+  requires the current password.

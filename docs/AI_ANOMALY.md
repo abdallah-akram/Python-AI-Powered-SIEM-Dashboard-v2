@@ -70,10 +70,11 @@ production artifact, leaves the lab artifact in place, and does
 
 On a fresh deployment the `ai_anomaly` rule defaults to **Monitor**
 (shadow hits, no incidents), like the statistical rule. An Admin
-promotes it to Enforce after the monitor period; production training
-and lab promotion never auto-promote it. Existing deployments that
-already had a production AI artifact, training run or AI incident at
-first Phase 4 startup are grandfathered to Enforce once (audited);
+sets it Enabled after the monitor period; production training
+and lab promotion never change its state automatically. Existing
+deployments that already had a production AI artifact, training run
+or AI incident at first Phase 4 startup are grandfathered to
+Enabled once (audited);
 an Admin-set Monitor is never overridden, and a model trained after
 that first startup cannot bypass Monitor on a later restart.
 
@@ -126,14 +127,18 @@ events exist. No drift number is invented.
 ## Artifact integrity — honest limit
 
 The artifact is one JSON file with metadata and the model itself,
-plus a SHA-256 fingerprint verified **before** loading; a tampered
-file is refused. But the fingerprint is **unkeyed** and the AI
-artifact contains a pickle: anyone who can write to the data
-directory can replace the artifact and its fingerprint together, and
-loading it is then code execution. Treat write access to the data
-directory as code execution. Never load a model file from a source
-that is not yours. Keyed signing / pickle removal is deferred to a
-later phase decision.
+**HMAC-SHA256 signed** with a key derived from `SIEM_SECRET_KEY`
+(else `SIEM_ENCRYPTION_KEY`) and verified **before** loading; a
+tampered file is refused, and an unsigned legacy (hash-only)
+artifact is refused when a signing key is configured — scoring
+fails open to the other detectors and the refusal is audited.
+Retrain or re-promote after rotating the signing secret. With no
+key configured, legacy hash-only behaviour applies with a logged
+warning; the plain SHA-256 alone is only a corruption check, not
+authenticity. The artifact still contains a pickle, so treat write
+access to the data directory as code execution regardless. Never
+load a model file from a source that is not yours. Pickle removal
+is deferred to a later phase decision.
 
 ## Honest limits
 

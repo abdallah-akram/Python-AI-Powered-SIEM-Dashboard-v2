@@ -1,4 +1,4 @@
-# Decisions log (v3)
+# Decisions log (v3 + v4)
 
 Ambiguities resolved with the safest option; data-loss risks stop work and
 are reported instead. Format: decision — why — alternative rejected.
@@ -774,3 +774,36 @@ are reported instead. Format: decision — why — alternative rejected.
     tables, indexes) through the pre-migration backup; Admin,
     target, API key and incidents survive. Ingest contract and
     connector compatibility are unchanged.
+
+52. **Exact v3 design in v4 colours, organised text (2026-12-18).**
+    Owner decision after reviewing the v4 restyle and the rejected
+    solid-design experiment (`docs/HUMAN_DESIGN_NOTES.md`, historical):
+    the design, icons and cards are exactly the old v3 design; only
+    the colours differ — v4 charcoal/near-black field with cyan/teal
+    accents and red/amber/green semantics (`DESIGN.md` tokens).
+    Commits `3e6d4cf` (v3 card design, v4 colours), `e1489c9` (stat
+    cards take the old KPI card shape in v4 colours) and `9d9b2b0`
+    (exact v3 design and icons in v4 colours, organised text).
+    Grouped navigation (Monitor/Investigate/Detect/Manage/System),
+    English-only text and all v4 pages/functionality are kept; new
+    pages use the same v3 icon family and card shapes. This
+    supersedes the "quieter glass" shape notes in the v4 Phase 2
+    design section and the solid v5 experiment; the v4 colour and
+    shell decisions still stand.
+53. **Pre-push audit outcome and merge to main (2026-12-18).**
+    Pre-push audit verdict **PASS WITH WARNINGS**; the two Highs —
+    incident-lifecycle optimistic locking and HMAC-SHA256 signing of
+    AI model artifacts (unsigned legacy artifacts refused when a
+    signing key is configured) — were fixed in `37cb82b` with
+    regression tests. Remaining warnings are accepted documented
+    limitations (no precision/recall without ground truth, one API
+    key per target, global `event_id` uniqueness, pickle payload
+    under HMAC, unsigned audit checkpoints unless
+    `SIEM_AUDIT_CHECKPOINT_KEY` is set, per-process SSE/cache
+    bounds). The v4 programme (428 tests, schema v14) was merged to
+    GitHub `main` via **PR #1, merge commit `6f7717e`**. Redeploy
+    prerequisites stand: `/data` persistent volume first,
+    `SIEM_SECRET_KEY` unchanged, `SIEM_ENCRYPTION_KEY` only when
+    ready for forced Admin MFA enrolment, internal SMTP relays in
+    `SIEM_SMTP_ALLOWED_HOSTS`; `.env.example` remains deleted and no
+    secrets are committed.

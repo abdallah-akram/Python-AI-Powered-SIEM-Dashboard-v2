@@ -1,5 +1,10 @@
 # Security review — v3 (Phases 1-10)
 
+> **Historical document — superseded by v4.** Kept as an audit
+> trail; counts, page lists and behaviour described here are as of
+> the version named in the title, not current. For current state
+> see `README.md`, `docs/PLAN_V4.md` and `docs/DECISIONS.md`.
+
 Review of every route and table added or changed by the v3
 build, the authorization policy on each, what data can leave
 the system, and the residual risks an operator still owns.

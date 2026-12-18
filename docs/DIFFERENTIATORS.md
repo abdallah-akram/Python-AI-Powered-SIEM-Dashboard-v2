@@ -1,4 +1,4 @@
-# Differentiators (v3 Phase 10)
+# Differentiators: cost-abuse, self-test, rule quality, audit chain, honeytokens, digest
 
 Cost-abuse detection, pipeline self-test, rule-quality statistics,
 tamper-evident audit log, web honeytokens and a scoped weekly
@@ -70,11 +70,13 @@ deleted. Toggle: `SIEM_SELFTEST_ENABLED=0`.
 ## 10c Rule-quality statistics
 
 The Admin Rules page gains a **Rule quality** section: per rule
-fires (incidents + shadow hits), incidents, shadow hits, last
-fired, true positives (disposition `CONTAINED`), false positives
-(`FALSE_POSITIVE`), FP rate over decided incidents, undecided
-count, monitor/enforce mode and a plain suggestion. Suggestions
-are advice only — nothing auto-tunes, promotes or demotes.
+fires (deduped incidents + shadow hits; raw shadow hits shown
+separately), incidents, shadow hits, last fired, confirmed /
+false-positive / benign-true-positive verdicts from the resolution
+classification, FP rate over decided incidents (shown only with at
+least 5 decided true/false-positive incidents), undecided count,
+Enabled/Monitor/Disabled state and a plain suggestion. Suggestions
+are advice only — nothing auto-tunes or changes rule state.
 Statistics are global (Admin-only page; self-test excluded).
 Incidents carry the creating `rule_id` (additive column,
 backfilled from the risk ledger / title slug on upgrade).

@@ -75,7 +75,8 @@ user:"alice smith" service:frontend target:AlphaSite
 | `service:` | generic service | generic service | allowlisted names only |
 | `target:` / `target_id:` | target | target | numeric id or exact target name |
 | `category:` | web attack pattern (`category:sqli`) | attack type code (`category:A03` = Injection) | famous-name labels in the UI |
-| `disposition:` | — | `OPEN`/`INVESTIGATING`/`CONTAINED`/`FALSE_POSITIVE` | |
+| `disposition:` | — | `OPEN`/`INVESTIGATING`/`CONTAINED`/`FALSE_POSITIVE` | legacy disposition values, kept for compatibility |
+| `status:` | — | `NEW`/`ACKNOWLEDGED`/`INVESTIGATING`/`RESOLVED`/`CLOSED` | v4 incident lifecycle |
 | `after:` / `since:` | received at/after | first seen at/after | `-30m`, `-24h`, `-7d`, `-2w`, or ISO date/datetime |
 | `before:` / `until:` | received at/before | first seen at/before | same values |
 | `text:` | free text | free text | same as plain-text search |

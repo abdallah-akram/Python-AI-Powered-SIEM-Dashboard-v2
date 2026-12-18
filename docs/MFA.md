@@ -27,8 +27,9 @@ using target API keys + HMAC, unchanged.
    - `admin_analyst` — Admins and Analysts must enrol.
      **Recommended** for a real deployment.
    - `all` — every role, including Viewers.
-   An unrecognised value is treated as `off` with a startup
-   warning, so a typo cannot lock everyone out.
+   An unrecognised value is a **startup/config error** (fail
+   closed): the app refuses to start rather than silently turning
+   the requirement off. Use `off` to disable deliberately.
 
 A required user who has not enrolled is sent to enrolment right
 after password success and can reach **only** the enrolment page
@@ -39,7 +40,9 @@ expires after `SIEM_MFA_PENDING_MINUTES` (default 10).
 
 ## Enrolment
 
-Account security → **Start MFA enrolment**. The secret and the
+Account security → **Start MFA enrolment**. Voluntary enrolment
+asks for your **current password** first (forced enrolment after a
+successful password login does not ask again). The secret and the
 `otpauth://` setup URI are shown **once**:
 
 - In any authenticator app, choose "enter a setup key" and type
@@ -82,7 +85,7 @@ actions:
 - notification-channel create / test / delete (the actions that
   set or use channel secrets; enable/disable toggle is not
   gated);
-- rule promote **and** demote;
+- rule state changes (Enabled / Monitor / Disabled);
 - asset confirm/edit and maintenance-window create/delete.
 
 If the proof is stale you are sent to a confirmation page and
