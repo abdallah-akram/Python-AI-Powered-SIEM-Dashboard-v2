@@ -498,3 +498,75 @@ table td small{display:block;margin-top:4px;line-height:1.45}
 .kpihead{align-items:center}
 .ministat small{margin-top:4px}
 .controlbar .controlgroup{align-items:center}
+
+/* ---------- responsive pass (2026-12-18): phone / tablet / laptop ----------
+   Same v3 shapes, icons and charcoal/cyan colours; only layout behaviour
+   changes: grids may shrink below content size, long words/URLs wrap,
+   tables scroll inside their wrap, touch targets reach 44px on small
+   screens, and form fields use 16px text on phones (no focus zoom). */
+html,body{overflow-x:hidden}
+.appshell,.maincol,main,.card,.kpi,.ministat,.grid-main,.grid-3,.kpis,.minigrid,.mitre{min-width:0}
+.grid-main>*,.grid-3>*,.kpis>*,.minigrid>*,.rightcol>*{min-width:0}
+.card,.kpi,.ministat,.banner,.flash,.ticker,.story{overflow-wrap:anywhere}
+img,svg{max-width:100%}
+.tablewrap{max-width:100%;-webkit-overflow-scrolling:touch}
+td,th{overflow-wrap:anywhere}
+code{overflow-wrap:anywhere}
+input,select,textarea{max-width:100%}
+.filters>*{min-width:0}
+@media (max-width:1180px){
+  .minigrid{grid-template-columns:repeat(2,1fr)}
+}
+@media (max-width:860px){
+  .sidenav a{min-width:44px;min-height:44px;justify-content:center}
+  .chip{min-height:40px;align-items:center}
+  button,.button{min-height:44px}
+  button.small,.tablewrap .button.ghost{min-height:40px}
+  .searchbox{flex:1 1 100%}
+  .topbar{gap:10px}
+  .controlbar{gap:10px 16px;padding:14px}
+  .donut{width:148px;height:148px}
+  .chartwrap svg{height:200px}
+  .logincard{padding:24px 20px}
+  .kind-fields{padding:12px}
+  .filters label{flex:1 1 140px}
+  .rowactions button,.rowactions .button{flex:1 1 auto}
+}
+@media (max-width:560px){
+  body{padding:8px}
+  .maincol{padding:14px 10px}
+  .card{padding:16px}
+  .kpi,.ministat{padding:16px}
+  .kpi>b{font-size:2rem}
+  .ministat b{font-size:1.7rem}
+  .hero h1{font-size:1.45rem}
+  .minigrid{grid-template-columns:1fr}
+  .minigrid.two{grid-template-columns:1fr}
+  .mitre{grid-template-columns:repeat(2,1fr)}
+  input,select,textarea{font-size:16px}
+  .searchbox input{font-size:16px}
+  .filters{flex-direction:column;align-items:stretch}
+  .filters label{flex:none}
+  .filters button{width:100%}
+  .panelhead{flex-direction:column;align-items:flex-start;gap:6px}
+  .toplist .topname{flex-basis:52%}
+  .bars{gap:4px}
+  .barlab{font-size:.58rem}
+  .glassfoot{padding:12px}
+  .sideuser .who{display:none}
+}
+@media (max-width:860px){
+  .chip{min-height:44px}
+  .ticker a{display:inline-flex;align-items:center;min-height:40px}
+  .filters label,.filters input,.filters select{width:100%}
+  label input,label select,label textarea{width:100%}
+}
+@media (max-width:860px){
+  .sidebar{padding:12px;gap:10px}
+  .sidenav{flex-wrap:nowrap;overflow-x:auto;width:100%;padding-bottom:4px;
+    -webkit-overflow-scrolling:touch;scrollbar-width:thin}
+  .navgroup{flex-wrap:nowrap;flex:none}
+  .navgroup-label{display:none}
+  .sidenav a{flex:none}
+  .searchbox input{width:auto}
+}
