@@ -27,46 +27,66 @@ cards in v4 charcoal/cyan colours with organised text (see
 
 > Only monitor sites you own or have written permission to monitor.
 
-## Screenshots
+## Screenshots — step by step
 
 All screenshots use synthetic demo data (labelled `synthetic fixture` in the
-UI); live data and lab data are always kept separate.
+UI); live data and lab data are always kept separate. Follow the walkthrough
+in order, from sign-in to notifications.
 
-**Overview** — KPIs, critical open incidents, target connection health.
+### 1. Sign in
 
-![Overview](docs/images/overview.png)
+Every page requires a signed-in session; there is no default account or
+password. The first Admin is created once from the setup page.
 
-**Incidents** — search/filter by user, source IP, severity, attack type,
-service and target; CSV/PDF export.
+![1. Sign in](docs/images/login.png)
 
-![Incidents](docs/images/incidents.png)
+### 2. Overview
 
-**Incident detail** — what happened, explained risk score, MITRE label,
-plain-English explanation, event timeline, triage with history.
+KPIs, SOC priority cards, critical open incidents, and target connection
+health at a glance.
 
-![Incident detail](docs/images/incident-detail.png)
+![2. Overview](docs/images/overview.png)
 
-**Events** — every received event with its actor source IP, redacted
-evidence, and filters.
+### 3. Targets
 
-![Events](docs/images/events.png)
+Register a site, get its API key once, rotate or revoke it.
 
-**Targets** — register a site, get its API key once, rotate or revoke it.
+![3. Targets](docs/images/targets.png)
 
-![Targets](docs/images/targets.png)
+### 4. Events
 
-**Detection rules** — the 73-rule catalog with Enabled / Monitor /
-Disabled states and Insufficient Telemetry labelling.
+Every received event with its actor source IP, redacted evidence, and
+filters.
 
+![4. Events](docs/images/events.png)
 
-**Notifications** — telegram / webhook / email channels, grouped by
-kind, with delivery log and escalation.
+### 5. Incidents
 
+Search and filter by user, source IP, severity, attack type, service and
+target; CSV/PDF export.
 
-**Sign in** — every page requires a signed-in session; there is no default
-account or password.
+![5. Incidents](docs/images/incidents.png)
 
-![Sign in](docs/images/login.png)
+### 6. Incident detail
+
+What happened, explained risk score, MITRE label, plain-English
+explanation, event timeline, and triage with history.
+
+![6. Incident detail](docs/images/incident-detail.png)
+
+### 7. Detection rules
+
+The 73-rule catalog with Enabled / Monitor / Disabled states and
+Insufficient Telemetry labelling.
+
+![7. Detection rules](docs/images/detection-rules.png)
+
+### 8. Notifications
+
+Telegram / webhook / email channels, grouped by kind, with delivery log
+and escalation.
+
+![8. Notifications](docs/images/notifications.png)
 
 ## How it works
 
